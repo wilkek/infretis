@@ -17,7 +17,7 @@ import tomli
 import pathlib
 
 # if idle for more than this nr. of seconds we shut down the engine
-TIMEOUT = 600
+TIMEOUT = 3600
 START = "INFINITY_START"
 SLEEP = 1.5
 
