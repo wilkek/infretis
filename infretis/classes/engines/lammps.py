@@ -220,12 +220,14 @@ def get_atom_masses(lammps_data: Union[str, Path], atom_style) -> np.ndarray:
     Args:
         lammps_data: Path to the LAMMPS data file to read.
 
-        atom_style: The style used in lammps. Supports 'full' and 'charge'.
+        atom_style: The style used in lammps. Supports 'full', 'molecular',
+            'charge' and 'atomic'.
 
     Returns:
         An array with the masses read from the file.
     """
-    col = {"full": 2, "charge": 1}
+    # column of the atom type in the Atoms section
+    col = {"full": 2, "molecular": 2, "charge": 1, "atomic": 1}
     if atom_style not in col:
         raise NotImplementedError(f"Style {atom_style}' not supported yet.")
     n_atoms = 0
@@ -284,6 +286,41 @@ def shift_boxbounds(
     xyz -= box[:, 0]
     box[:, 1] -= box[:, 0]
     return xyz, box[:, 1].flatten()
+
+
+# Boltzmann constant (energy units / K), and the factor that converts velocities
+# drawn as sqrt(energy / (g/mol)) to the LAMMPS velocity units, for the unit
+# systems that the engine supports.
+#   real:  kcal/mol, Å/fs:  uconvert((u"kcal/g")^0.5, 1u"Å/fs") = 48.888...
+#   metal: eV, Å/ps:        sqrt(eV/amu) = 98.2269... Å/ps
+LAMMPS_UNITS = {
+    "real": {"kb": 1.987204259e-3, "vel": 1.0 / 48.88821290839617},
+    "metal": {"kb": 8.617333262e-5, "vel": 98.22694788464063},
+}
+
+
+# the variables of the input template (see check_lammps_input)
+LIBRARY_VARIABLES = (
+    "subcycles",
+    "timestep",
+    "nsteps",
+    "initconf",
+    "name",
+    "lammpsdata",
+    "temperature",
+    "seed",
+)
+
+
+def read_lammps_units(lmp_inp) -> str:
+    """Return the unit style set with `units` in a LAMMPS input (default lj)."""
+    units = "lj"
+    with open(lmp_inp) as rfile:
+        for line in rfile:
+            spl = line.split("#")[0].split()
+            if len(spl) >= 2 and spl[0] == "units":
+                units = spl[1]
+    return units
 
 
 def check_lammps_input(lmp_inp):
@@ -384,6 +421,8 @@ class LAMMPSEngine(EngineBase):
         exe_path: Path = Path(".").resolve(),
         sleep: float = 0.1,
         triclinic: bool = False,
+        library: bool = False,
+        lmp_args: str = "",
     ):
         """Initialize the LAMMPS simulation engine.
 
@@ -396,12 +435,22 @@ class LAMMPSEngine(EngineBase):
                 InfRetis step.
             temperature: The temperature of the simulation. Check that
                 this is specified correctly.
-            atom_style: The lammps atom_style, supported values are 'full' and
-                'real'.
+            atom_style: The lammps atom_style, supported values are 'full',
+                'molecular', 'charge' and 'atomic'.
             exe_path: The path to the directory where `input_path` is,
                 in case `input_path` is a relative path.
             sleep: A time in seconds used for waiting between attempts to read
                 the LAMMPS output.
+            triclinic: Not used, the box type is read from the data file.
+            library: Run LAMMPS through its Python module instead of as an
+                external program. Each worker process then keeps one LAMMPS
+                instance alive for all its path segments (no program start
+                per segment), runs `subcycles` steps at a time and stops
+                exactly at the end of the path. Needs the `lammps` Python
+                module; one process per worker, so no MPI (OpenMP, KOKKOS
+                or GPU packages via `lmp_args` work).
+            lmp_args: Command-line arguments for the LAMMPS instance in
+                library mode, e.g. "-sf omp -pk omp 4".
         """
         super().__init__("LAMMPS external engine", timestep, subcycles)
         self.lmp = shlex.split(lmp)
@@ -423,8 +472,17 @@ class LAMMPSEngine(EngineBase):
         data_info = check_lammps_data(self.input_files["data"])
         self.triclinic = data_info["triclinic"]
         self.temperature = temperature
-        self.kb = 1.987204259e-3  # kcal/(mol*K)
+        self.units = read_lammps_units(self.input_files["input"])
+        if self.units not in LAMMPS_UNITS:
+            raise NotImplementedError(
+                f"LAMMPS units '{self.units}' are not supported by the engine,"
+                f" use one of {list(LAMMPS_UNITS)}."
+            )
+        self.kb = LAMMPS_UNITS[self.units]["kb"]
         self._beta = 1 / (self.kb * self.temperature)
+        self.library = library
+        self.lmp_args = shlex.split(lmp_args)
+        self._lmp = None  # LAMMPS instance in library mode, made on first use
 
     def _propagate_from(
         self,
@@ -435,6 +493,10 @@ class LAMMPSEngine(EngineBase):
         msg_file: FileIO,
         reverse: bool = False,
     ) -> Tuple[bool, str]:
+        if self.library:
+            return self._propagate_from_library(
+                name, path, system, ens_set, msg_file, reverse=reverse
+            )
         status = f"propagating with LAMMPS (reverse = {reverse})"
         interfaces = ens_set["interfaces"]
         logger.debug(status)
@@ -518,7 +580,7 @@ class LAMMPSEngine(EngineBase):
                     # loop over the frames that are ready
                     for frame in range(len(trajectory)):
                         posvel = trajectory.pop(0)
-                        box = box_trajectory.pop()
+                        box = box_trajectory.pop(0)
                         pos = posvel[:, :3]
                         vel = posvel[:, 3:]
                         # shift the box bounds
@@ -600,6 +662,129 @@ class LAMMPSEngine(EngineBase):
         self._removefile(run_input)
         return success, status
 
+    def _get_lammps(self):
+        """The LAMMPS instance of this (worker) process, created on first use."""
+        if self._lmp is None:
+            from lammps import lammps  # pylint: disable=import-outside-toplevel
+
+            self._lmp = lammps(
+                cmdargs=["-log", "none", "-screen", "none"] + self.lmp_args
+            )
+        return self._lmp
+
+    def _propagate_from_library(
+        self,
+        name: str,
+        path: InfPath,
+        system: System,
+        ens_set: Dict[str, Any],
+        msg_file: FileIO,
+        reverse: bool = False,
+    ) -> Tuple[bool, str]:
+        """Propagate with a LAMMPS instance that is kept alive.
+
+        For every path segment the instance is cleared and the input
+        template is run with `run 0`, which sets up the system from the
+        initial configuration and writes frame 0 with the template's dump
+        command. Then `subcycles` steps are run at a time; each run writes
+        one frame, which is read and added to the path, until the path is
+        complete. The energies are taken from the thermo output of LAMMPS
+        (keywords ke, pe, etotal and temp).
+        """
+        status = f"propagating with LAMMPS library (reverse = {reverse})"
+        logger.debug(status)
+        success = False
+        left, _, right = ens_set["interfaces"]
+        initial_conf = system.config[0]
+        xyzi, veli, boxi, _ = self._read_configuration(initial_conf)
+        order = self.calculate_order(system, xyz=xyzi, vel=veli, box=boxi)
+        msg_file.write(
+            f'# Initial order parameter: {" ".join([str(i) for i in order])}'
+        )
+        traj_file = os.path.join(self.exe_dir, f"{name}.{self.ext}")
+        msg_file.write(f"# Trajectory file is: {traj_file}")
+        if not hasattr(self, "rgen"):
+            raise ValueError("Missing random generator!")
+        input_settings = {
+            "infretis_timestep": self.timestep,
+            "infretis_nsteps": 0,
+            "infretis_subcycles": self.subcycles,
+            "infretis_initconf": initial_conf,
+            "infretis_name": name,
+            "infretis_lammpsdata": self.input_files["data"],
+            "infretis_temperature": self.temperature,
+            "infretis_seed": self.rgen.integers(0, 1e7),
+        }
+        run_input = os.path.join(self.exe_dir, "run.inp")
+        write_for_run(self.input_files["input"], run_input, input_settings)
+
+        lmp = self._get_lammps()
+        ekin, vpot, etot, temp = [], [], [], []
+        step_nr = 0
+        cwd = os.getcwd()
+        # relative file names of the template (dump, data) as for the
+        # external program, which runs in exe_dir
+        os.chdir(self.exe_dir)
+        try:
+            lmp.command("clear")
+            # `clear` keeps variables, and an index variable that exists is
+            # not redefined, so remove the ones of the previous segment
+            for var in LIBRARY_VARIABLES:
+                lmp.command(f"variable {var} delete")
+            lmp.file(run_input)
+            traj_reader = ReadAndProcessOnTheFly(traj_file, lammpstrj_reader)
+            stop = False
+            while not stop:
+                frames, boxes = traj_reader.read_and_process_content()
+                if len(frames) != 1:
+                    raise RuntimeError(
+                        f"Expected one new frame in {traj_file} after "
+                        f"{step_nr} phase points, found {len(frames)}. "
+                        "The dump interval should be ${subcycles}."
+                    )
+                pos, box = shift_boxbounds(frames[0][:, :3], boxes[0])
+                vel = frames[0][:, 3:]
+                ekin.append(lmp.get_thermo("ke"))
+                vpot.append(lmp.get_thermo("pe"))
+                etot.append(lmp.get_thermo("etotal"))
+                temp.append(lmp.get_thermo("temp"))
+                order = self.calculate_order(system, xyz=pos, vel=vel, box=box)
+                msg_file.write(f'{step_nr} {" ".join([str(j) for j in order])}')
+                snapshot = {
+                    "order": order,
+                    "config": (traj_file, step_nr),
+                    "vel_rev": reverse,
+                }
+                phase_point = self.snapshot_to_system(system, snapshot)
+                status, success, stop, _ = self.add_to_path(
+                    path, phase_point, left, right
+                )
+                if not stop:
+                    lmp.command(f"run {self.subcycles} pre no post no")
+                    step_nr += 1
+            logger.debug(
+                "LAMMPS propagation ended at %i. Reason: %s", step_nr, status
+            )
+            # closes (and flushes) the dump files of this segment
+            lmp.command("clear")
+        except Exception as err:
+            # the instance may be in an undefined state, start a new one next time
+            try:
+                lmp.close()
+            except Exception:  # pylint: disable=broad-except
+                pass
+            self._lmp = None
+            raise RuntimeError(
+                f"LAMMPS (library) failed for {name} at phase point "
+                f"{step_nr}: {err}"
+            ) from err
+        finally:
+            os.chdir(cwd)
+        msg_file.write("# Propagation done.")
+        path.update_energies(ekin, vpot, etot, temp)
+        self._removefile(run_input)
+        return success, status
+
     def _extract_frame(self, traj_file: str, idx: int, out_file: str) -> None:
         """Extract a frame from a trajectory to a new file."""
         id_type, pos, vel, box = read_lammpstrj(traj_file, idx, self.n_atoms)
@@ -625,6 +810,11 @@ class LAMMPSEngine(EngineBase):
             outfile, id_type, pos, vel, box, triclinic=self.triclinic
         )
 
+    def _kinetic_energy(self, vel: np.ndarray) -> float:
+        """Kinetic energy (LAMMPS energy units) for velocities in LAMMPS units."""
+        scale = LAMMPS_UNITS[self.units]["vel"]
+        return kinetic_energy(vel, self.mass)[0] / scale**2
+
     def modify_velocities(
         self, system: System, vel_settings: Dict[str, Any]
     ) -> Tuple[float, float]:
@@ -646,19 +836,14 @@ class LAMMPSEngine(EngineBase):
             This method does **not** take care of constraints.
         """
         mass = self.mass
-        # energy is in units kcal/mol which we want to convert
-        # to units (g/mol)*Å^2/fs (units of m*v^2), the velocity
-        # units of lammps.
-        # using Unitful:
-        #   uconvert((u"kcal/g")^0.5, 1u"Å/fs") = 48.88821290839617
-        # so we need to scale the velocities by this factor
-        scale = 48.88821290839617
+        # velocities drawn with masses in g/mol and kT in energy units are in
+        # sqrt(energy/(g/mol)); convert them to the LAMMPS velocity units
+        scale = LAMMPS_UNITS[self.units]["vel"]
         pos = self.dump_frame(system)
         id_type, xyz, vel, box = read_lammpstrj(pos, 0, self.n_atoms)
-        kin_old = kinetic_energy(vel, mass)[0]
+        kin_old = self._kinetic_energy(vel)
         vel, _ = self.draw_maxwellian_velocities(vel, mass, self.beta)
-        # convert to correct units
-        vel /= scale
+        vel *= scale
         # reset momentum is not the default in LAMMPS
         if vel_settings.get("zero_momentum", False):
             vel = reset_momentum(vel, mass)
@@ -667,7 +852,7 @@ class LAMMPSEngine(EngineBase):
         write_lammpstrj(
             conf_out, id_type, xyz, vel, box, triclinic=self.triclinic
         )
-        kin_new = kinetic_energy(vel, mass)[0]
+        kin_new = self._kinetic_energy(vel)
         system.config = (conf_out, 0)
         system.ekin = kin_new
         if kin_old == 0.0:
