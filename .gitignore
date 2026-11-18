@@ -152,6 +152,7 @@ examples/
 !examples/lammps/H2/lammps_input/conf.lammpstrj
 !examples/lammps/H2/lammps_input/lammps.data
 !examples/lammps/H2/lammps_input/lammps.input
+!examples/gpumd/README.md
 !examples/cp2k/H2/runner.sh
 !examples/cp2k/H2/cp2k_input/conf.xyz
 !examples/cp2k/H2/cp2k_input/cp2k.inp
