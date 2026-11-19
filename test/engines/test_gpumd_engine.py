@@ -6,6 +6,7 @@ import sys
 
 import numpy as np
 import pytest
+from ase.io import read
 
 from infretis.classes.engines.factory import create_engine
 from infretis.classes.engines.gpumd import (
@@ -176,3 +177,40 @@ def test_check_structure(tmp_path):
     assert status == "UNP" and not success
     # phase points 10 .. 5 Å are fine, 4 Å is unphysical and not added
     assert path.length == 6
+    # the unphysical phase point and the one before are saved in the run directory
+    run_dir = tmp_path
+    bad = read(run_dir / "unphysical_frames.extxyz", ":")
+    pre = read(run_dir / "pre_break_frames.extxyz", ":")
+    assert len(bad) == 1 and len(pre) == 1
+    assert bad[0].info["step_nr"] == 6 and bad[0].info["worker"] == "worker0"
+    assert np.isclose(bad[0].positions[0, 0], 4.0)
+    assert np.isclose(pre[0].positions[0, 0], 5.0)
+    assert "phase point 6 unphysical, distance 4.0" in (run_dir / "unphysical_events.log").read_text()
+
+
+def test_ensemble_check(tmp_path):
+    """Three ensemble members with forces 0.1, 0.2, 0.3 eV/Å in x: sigma_F = 0.1."""
+    models = []
+    for i in range(3):
+        model = tmp_path / f"split{i}.txt"
+        model.write_text("nep4 1 H\n")
+        models.append(str(model))
+    engine = make_engine(
+        tmp_path, ensemble_models=models, ensemble_every=2, sigma_threshold=0.05, min_spacing=2
+    )
+    conf = write_h2(tmp_path, speed=0.01)
+    system = System()
+    system.config = (str(conf), 0)
+    path = Path(maxlen=11)
+    engine.propagate(path, {"ens_name": "001", "interfaces": [1.05, None, np.inf]}, system)
+    run_in = (pathlib.Path(engine.exe_dir) / "gpumd_run" / "run.in").read_text().splitlines()
+    assert run_in[:4] == ["potential nep.txt"] + [f"potential {m}" for m in models]
+    assert "dump_observer observe 2 2 0 1" in run_in
+    log = np.genfromtxt(tmp_path / "ensemble_log" / "worker0.dat", usecols=(1, 2))
+    # phase points 2, 4, 6, 8, 10 are checked
+    assert np.allclose(log[:, 0], [2, 4, 6, 8, 10])
+    assert np.allclose(log[:, 1], 0.1)
+    saved = read(tmp_path / "uncertain_frames" / "worker0.extxyz", ":")
+    # all checks are above the threshold; with min_spacing 2: checks 1, 3, 5
+    assert [a.info["step_nr"] for a in saved] == [2, 6, 10]
+    assert np.allclose(saved[0].arrays["sigma_f"], 0.1)

@@ -29,11 +29,27 @@ Several GPUs: if ``[runner] wmdrun`` is given, the entry of a worker is used as
 ``CUDA_VISIBLE_DEVICES`` for its GPUMD runs (e.g. ``wmdrun = ["0", "1", "0", "1"]``
 for four workers on two GPUs). Workers can share a GPU.
 
-Optionally (``check_structure = true``), the engine calls
-``order_function.check(positions, cell)`` for every phase point when the order
-parameter class has such a method. A non-empty list of problems ends the path
-with status ``"UNP"`` (unphysical), which infretis rejects; an order parameter
-attribute ``max_temperature`` (K) is checked in the same way.
+Structure check (``check_structure = true``): for every phase point the engine
+checks that positions, velocities and forces are finite, that the temperature is
+below the order parameter attribute ``max_temperature`` (K) if it has one, and
+calls ``order_function.check(positions, cell)`` if the order parameter class has
+such a method. A problem ends the path with status ``"UNP"`` (unphysical), which
+infretis rejects. The unphysical phase point is appended to
+``unphysical_frames.extxyz`` and the phase point before it to
+``pre_break_frames.extxyz`` (not for a temperature failure: earlier phase points
+may already be off), and the event is logged in ``unphysical_events.log``, all in
+the run directory (the parent of the worker directories).
+
+Ensemble check (``ensemble_models``): the given models are added as extra GPUMD
+potentials after the potential(s) of the template, which keep driving the MD,
+and ``dump_observer observe`` writes the forces of all models every
+``ensemble_every`` phase points. For these phase points the force uncertainty
+sigma_F (per atom: norm of the sample standard deviation, ddof=1, over the
+``ensemble_models``) is logged to ``ensemble_log/<worker>.dat``, and phase points
+with max sigma_F above ``sigma_threshold`` are saved to
+``uncertain_frames/<worker>.extxyz`` (at most one per ``min_spacing`` checks per
+worker). Phase point 0 is not checked (GPUMD evaluates the models only after a
+step); it is a phase point of an earlier path.
 """
 
 from __future__ import annotations
@@ -45,12 +61,16 @@ import shlex
 import shutil
 import signal
 import subprocess
+import time
 from pathlib import Path
 from time import sleep
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
+from ase import Atoms
+from ase import units as ase_units
 from ase.data import atomic_masses, atomic_numbers
+from ase.io import write
 
 from infretis.classes.engines.enginebase import EngineBase
 from infretis.classes.engines.engineparts import (
@@ -219,6 +239,10 @@ class GPUMDEngine(EngineBase):
         sleep: float = 0.05,
         masses: Optional[Dict[str, float]] = None,
         check_structure: bool = False,
+        ensemble_models: Optional[List[str]] = None,
+        ensemble_every: int = 5,
+        sigma_threshold: float = 0.6,
+        min_spacing: int = 2,
     ):
         """Initialize the GPUMD engine.
 
@@ -233,9 +257,16 @@ class GPUMDEngine(EngineBase):
             sleep: Seconds between two reads of the trajectory.
             masses: Masses (amu) per chemical symbol that replace the ASE
                 values, e.g. ``{H = 1.008}``.
-            check_structure: Call ``order_function.check`` (if it exists)
-                for every phase point and end the path with status UNP when
-                it reports problems.
+            check_structure: Check every phase point (finite values,
+                ``max_temperature`` and ``order_function.check`` of the order
+                parameter) and end the path with status UNP on a problem.
+            ensemble_models: Model files (relative to ``exe_path``) whose
+                force spread is logged every ``ensemble_every`` phase points.
+            ensemble_every: Phase points between two ensemble checks.
+            sigma_threshold: Max sigma_F (eV/Å) above which the phase point
+                is saved to uncertain_frames/.
+            min_spacing: Save at most one uncertain frame per this many
+                ensemble checks (per worker).
         """
         super().__init__("GPUMD external engine", timestep, subcycles)
         self.gpumd = shlex.split(gpumd)
@@ -246,12 +277,30 @@ class GPUMDEngine(EngineBase):
         self.input_path = (Path(exe_path) / input_path).resolve()
         self.input_files = {"input": self.input_path / "run.in"}
         self.template = self._read_template(self.input_files["input"])
+        self._n_template_potentials = sum(
+            1 for l in self.template.splitlines() if l.split()[:1] == ["potential"]
+        )
         self.temperature = temperature
         self.kb = KB
         self._beta = 1.0 / (self.kb * self.temperature)
         self.masses = dict(masses or {})
         self.check_structure = check_structure
         self.cuda_devices: Optional[str] = None
+        self.ensemble_models = [
+            str((Path(exe_path) / m).resolve()) for m in (ensemble_models or [])
+        ]
+        if len(self.ensemble_models) == 1:
+            raise ValueError("ensemble_models needs at least two models.")
+        for model in self.ensemble_models:
+            if not os.path.isfile(model):
+                raise FileNotFoundError(f"ensemble model {model} not found")
+        self.ensemble_every = int(ensemble_every)
+        self.sigma_threshold = float(sigma_threshold)
+        self.min_spacing = int(min_spacing)
+        # per worker process: number of ensemble checks, and the check at
+        # which the last uncertain frame was saved
+        self.n_checked = 0
+        self.last_saved = -self.min_spacing
 
     @staticmethod
     def _read_template(filename: Path) -> str:
@@ -286,19 +335,141 @@ class GPUMDEngine(EngineBase):
         temp = 2.0 * ekin / (3 * len(mass) * self.kb)
         return ekin, vpot, ekin + vpot, temp
 
-    def _structure_problems(self, frame: Dict[str, Any], mass: np.ndarray) -> List[str]:
-        """Problems that ``order_function.check`` (and max_temperature) report for a frame."""
-        problems: List[str] = []
-        if not np.isfinite(frame["pos"]).all() or not np.isfinite(frame["vel"]).all():
-            return ["non-finite positions or velocities"]
+    def _structure_problems(
+        self, frame: Dict[str, Any], mass: np.ndarray
+    ) -> Tuple[List[str], bool]:
+        """Problems of a phase point, and whether the phase point before it
+        is still trusted (False for a too high temperature)."""
+        values = [frame["pos"], frame["vel"]] + (
+            [frame["forces"]] if "forces" in frame else []
+        )
+        if not all(np.isfinite(v).all() for v in values):
+            return ["non-finite positions, velocities or forces"], True
         t_max = getattr(self.order_function, "max_temperature", None)
         if t_max is not None:
             temp = self._energies(frame, mass)[3]
             if temp > t_max:
-                problems.append(f"temperature {temp:.0f} K (> {t_max:.0f})")
+                return [f"temperature {temp:.0f} K (> {t_max:.0f})"], False
         if hasattr(self.order_function, "check"):
-            problems += list(self.order_function.check(frame["pos"], frame["cell"]) or [])
-        return problems
+            problems = list(
+                self.order_function.check(frame["pos"], frame["cell"]) or []
+            )
+            return problems, True
+        return [], True
+
+    def _frame_atoms(self, frame: Dict[str, Any], **info: Any) -> Atoms:
+        """An ASE Atoms object of a phase point, with its forces as nep_forces."""
+        atoms = Atoms(
+            frame["species"], positions=frame["pos"], cell=frame["cell"], pbc=True
+        )
+        atoms.set_masses(self._mass(frame["species"]))
+        atoms.set_velocities(frame["vel"] / ase_units.fs)
+        if "forces" in frame:
+            atoms.arrays["nep_forces"] = np.array(frame["forces"])
+        atoms.info.update(info)
+        return atoms
+
+    def _record_unphysical(
+        self,
+        frame: Dict[str, Any],
+        previous: Optional[Dict[str, Any]],
+        step_nr: int,
+        traj_file: str,
+        problems: List[str],
+    ) -> None:
+        """Save the unphysical phase point (and the one before it) and log the event."""
+        run_dir = os.path.dirname(os.path.abspath(self.exe_dir))
+        worker = os.path.basename(os.path.abspath(self.exe_dir))
+        traj = os.path.basename(traj_file)
+        reason = "; ".join(problems)
+        write(
+            os.path.join(run_dir, "unphysical_frames.extxyz"),
+            self._frame_atoms(frame, worker=worker, traj=traj, step_nr=step_nr, problems=reason),
+            append=True,
+        )
+        if previous is not None:
+            write(
+                os.path.join(run_dir, "pre_break_frames.extxyz"),
+                self._frame_atoms(previous, worker=worker, traj=traj, step_nr=step_nr - 1),
+                append=True,
+            )
+        with open(os.path.join(run_dir, "unphysical_events.log"), "a") as wfile:
+            wfile.write(
+                f"{time.ctime()} {worker} {traj}: phase point {step_nr} unphysical, "
+                f"{reason}"
+                f"{'' if previous is not None or step_nr == 0 else ' (earlier phase points not saved)'}"
+                f"{' (first phase point of the path)' if step_nr == 0 else ''}\n"
+            )
+
+    def _ensemble_check(
+        self,
+        frame: Dict[str, Any],
+        member_forces: List[np.ndarray],
+        step_nr: int,
+        traj_file: str,
+        mass: np.ndarray,
+    ) -> None:
+        """Log sigma_F of a phase point and save it if it is uncertain."""
+        run_dir = os.path.dirname(os.path.abspath(self.exe_dir))
+        worker = os.path.basename(os.path.abspath(self.exe_dir))
+        traj = os.path.basename(traj_file)
+        sigma = np.linalg.norm(np.std(member_forces, axis=0, ddof=1), axis=1)
+        temperature = self._energies(frame, mass)[3]
+        self.n_checked += 1
+        symbols = np.array(frame["species"])
+        elements = list(dict.fromkeys(frame["species"]))
+        per_species = [sigma[symbols == e].max() for e in elements]
+        os.makedirs(os.path.join(run_dir, "ensemble_log"), exist_ok=True)
+        log = os.path.join(run_dir, "ensemble_log", f"{worker}.dat")
+        new = not os.path.isfile(log)
+        with open(log, "a") as wfile:
+            if new:
+                wfile.write(
+                    "# traj step_nr sigma_f_max sigma_f_mean argmax T_K "
+                    + " ".join(f"max_{e}" for e in elements) + "\n"
+                )
+            wfile.write(
+                f"{traj} {step_nr} {sigma.max():.4f} {sigma.mean():.4f} "
+                f"{sigma.argmax()} {temperature:.1f} "
+                + " ".join(f"{x:.4f}" for x in per_species) + "\n"
+            )
+        if (
+            sigma.max() > self.sigma_threshold
+            and self.n_checked - self.last_saved >= self.min_spacing
+        ):
+            atoms = self._frame_atoms(
+                frame, worker=worker, traj=traj, step_nr=step_nr,
+                sigma_f_max=sigma.max(), sigma_f_mean=sigma.mean(),
+                sigma_f_argmax=int(sigma.argmax()), temperature=temperature,
+                time=time.time(),
+            )
+            atoms.arrays["sigma_f"] = sigma
+            os.makedirs(os.path.join(run_dir, "uncertain_frames"), exist_ok=True)
+            write(
+                os.path.join(run_dir, "uncertain_frames", f"{worker}.extxyz"),
+                atoms, append=True,
+            )
+            self.last_saved = self.n_checked
+
+    def _run_input(self, traj_file: str, nsteps: int) -> str:
+        """The run.in for one path segment."""
+        lines = self.template.replace(
+            "infretis_temperature", str(self.temperature)
+        ).splitlines()
+        if self.ensemble_models:
+            # the ensemble models go after the template potential(s), which drive the MD
+            last = max(i for i, l in enumerate(lines) if l.split()[:1] == ["potential"])
+            lines[last + 1 : last + 1] = [f"potential {m}" for m in self.ensemble_models]
+        lines.append(f"time_step {self.timestep}")
+        lines.append(
+            f"dump_xyz {self.subcycles} {os.path.abspath(traj_file)} "
+            "velocity force precision double"
+        )
+        if self.ensemble_models:
+            every = self.ensemble_every * self.subcycles
+            lines.append(f"dump_observer observe {every} {every} 0 1")
+        lines.append(f"run {nsteps}")
+        return "\n".join(lines) + "\n"
 
     def _propagate_from(
         self,
@@ -340,15 +511,8 @@ class GPUMDEngine(EngineBase):
             traj_file, species, frame0["pos"], frame0["vel"], frame0["cell"],
             energy=frame0["energy"],
         )
-        template = self.template.replace("infretis_temperature", str(self.temperature))
         with open(os.path.join(run_dir, "run.in"), "w") as wfile:
-            wfile.write(template)
-            wfile.write(f"time_step {self.timestep}\n")
-            wfile.write(
-                f"dump_xyz {self.subcycles} {os.path.abspath(traj_file)} "
-                "velocity force precision double\n"
-            )
-            wfile.write(f"run {path.maxlen * self.subcycles}\n")
+            wfile.write(self._run_input(traj_file, path.maxlen * self.subcycles))
 
         env = os.environ.copy()
         if self.cuda_devices is not None:
@@ -358,7 +522,9 @@ class GPUMDEngine(EngineBase):
         cmd2 = " ".join(self.gpumd)
         gpumd_was_terminated = False
         unphysical = False
+        stop = False
         step_nr = 0
+        previous: Optional[Dict[str, Any]] = None
         ekin, vpot, etot, temp = [], [], [], []
         with open(out_name, "wb") as fout, open(err_name, "wb") as ferr:
             exe = subprocess.Popen(
@@ -372,14 +538,52 @@ class GPUMDEngine(EngineBase):
                 preexec_fn=os.setsid,
             )
             traj_reader = ReadAndProcessOnTheFly(traj_file, gpumd_xyz_reader)
+            # dump_observer writes observer<k>.xyz for potential k; the
+            # ensemble members are the potentials after the template ones
+            members = range(
+                self._n_template_potentials,
+                self._n_template_potentials + len(self.ensemble_models),
+            )
+            obs_readers = {
+                k: ReadAndProcessOnTheFly(
+                    os.path.join(run_dir, f"observer{k}.xyz"), gpumd_xyz_reader
+                )
+                for k in members
+            }
+            obs_buffer: Dict[int, List[Dict[str, Any]]] = {k: [] for k in members}
+            obs_used = 0  # observer frames removed from the buffers
+
+            def member_forces(j: int) -> Optional[List[np.ndarray]]:
+                """Forces of the ensemble members in observer frame j (0-based)."""
+                nonlocal obs_used
+                gpumd_ended = False
+                while True:
+                    for k, reader in obs_readers.items():
+                        obs_buffer[k] += reader.read_and_process_content()
+                    if all(len(b) > j - obs_used for b in obs_buffer.values()):
+                        break
+                    if gpumd_ended:
+                        return None
+                    gpumd_ended = exe.poll() is not None
+                    sleep(min(self.sleep, 0.01))
+                forces = [obs_buffer[k][j - obs_used]["forces"] for k in members]
+                for k in members:
+                    del obs_buffer[k][: j - obs_used + 1]
+                obs_used = j + 1
+                return forces
+
             # read while GPUMD runs; when it has stopped, read once more
             # to get the frames written after the last read
             iterations_after_stop = 0
             while exe.poll() is None or iterations_after_stop <= 1:
                 for frame in traj_reader.read_and_process_content():
                     if self.check_structure:
-                        problems = self._structure_problems(frame, mass)
+                        problems, keep_previous = self._structure_problems(frame, mass)
                         if problems:
+                            self._record_unphysical(
+                                frame, previous if keep_previous else None,
+                                step_nr, traj_file, problems,
+                            )
                             msg_file.write(
                                 f"# Unphysical structure at phase point {step_nr}, "
                                 f"path rejected: {'; '.join(problems)}"
@@ -402,6 +606,21 @@ class GPUMDEngine(EngineBase):
                             (ekin, vpot, etot, temp), self._energies(frame, mass)
                         ):
                             lst.append(val)
+                        if (
+                            self.ensemble_models
+                            and step_nr > 0
+                            and step_nr % self.ensemble_every == 0
+                        ):
+                            forces = member_forces(step_nr // self.ensemble_every - 1)
+                            if forces is None:
+                                logger.warning(
+                                    "No ensemble forces for phase point %i of %s",
+                                    step_nr, name,
+                                )
+                            else:
+                                self._ensemble_check(
+                                    frame, forces, step_nr, traj_file, mass
+                                )
                         snapshot = {
                             "order": order,
                             "config": (traj_file, step_nr),
@@ -411,6 +630,7 @@ class GPUMDEngine(EngineBase):
                         status, success, stop, _ = self.add_to_path(
                             path, phase_point, left, right
                         )
+                        previous = frame
                     if stop:
                         if exe.poll() is None:
                             logger.debug("Terminating GPUMD execution")

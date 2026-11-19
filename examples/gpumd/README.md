@@ -14,7 +14,13 @@ input_path = "gpumd_input" # directory with the run.in template
 timestep = 1               # fs
 subcycles = 10
 temperature = 300          # K
-# check_structure = true   # call order_function.check() per phase point -> status UNP
+# check_structure = true   # finite values, order_function.max_temperature and
+#                          # order_function.check() per phase point -> status UNP;
+#                          # frames in unphysical_frames.extxyz / pre_break_frames.extxyz
+# ensemble_models = ["split1/nep.txt", "split2/nep.txt", "split3/nep.txt"]
+# ensemble_every = 5       # sigma_F of the ensemble every 5 phase points ->
+# sigma_threshold = 0.6    #   ensemble_log/<worker>.dat, frames above the threshold
+# min_spacing = 2          #   in uncertain_frames/<worker>.extxyz
 
 [runner]
 workers = 4
