@@ -61,12 +61,12 @@ def test_units_from_input(tmp_path):
 
 
 def test_unsupported_units(tmp_path):
-    config = h2_config(tmp_path, units="lj")
-    with pytest.raises(NotImplementedError, match="units 'lj'"):
+    config = h2_config(tmp_path, units="cgs")
+    with pytest.raises(NotImplementedError, match="units 'cgs'"):
         create_engine(config)
 
 
-@pytest.mark.parametrize("units", ["real", "metal"])
+@pytest.mark.parametrize("units", ["real", "metal", "lj"])
 def test_modify_velocities_temperature(tmp_path, units):
     """The drawn velocities have the engine temperature in the LAMMPS units."""
     config = h2_config(tmp_path, units=units)

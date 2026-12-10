@@ -536,6 +536,11 @@ def lammpstrj_reader(
     zlo zhi (?)
     ITEM: ATOMS id type x y z vx vy vz id
     n_atoms
+
+    Extra per-atom columns between `vz` and the trailing `id` (for
+    example the quaternion and angular momentum of oxDNA nucleotides)
+    are returned as well: every frame is an array of shape
+    (n_atoms, n_columns - 3), with the columns in the dump's order.
     """
     # the ready frames to be returned
     # which will be a list of np.arrays
@@ -547,6 +552,8 @@ def lammpstrj_reader(
     # It is a placeholder for now
     block_size = 4
     N_atoms = 0
+    # number of per-atom data columns (6 for id type x y z vx vy vz id)
+    n_data = 6
     coordinate_snapshot = np.zeros(1)
     if reader_class.file_object is None:
         return trajectory, box
@@ -567,7 +574,6 @@ def lammpstrj_reader(
             if not spl or line[-1] != "\n":
                 return trajectory, box
             N_atoms = int(spl[0])
-            coordinate_snapshot = np.zeros((N_atoms, 6), dtype=np.float64)
             box_snapshot = np.zeros((3, 3), dtype=np.float64)
             # Natoms + timestep_block
             # + N_atoms_block + box_block + atoms_header
@@ -583,15 +589,21 @@ def lammpstrj_reader(
             else:
                 # we may have either 2 or 3 columns in box output
                 box_snapshot[line_nr - 5] = spl + [0] * (3 - n_box_cols)
+        # the header of the atoms block: ITEM: ATOMS id type ... id
+        elif line_nr == 8:
+            if len(spl) < 5 or line[-1] != "\n":
+                return trajectory, box
+            n_data = len(spl) - 2 - 3
+            coordinate_snapshot = np.zeros((N_atoms, n_data), dtype=np.float64)
         # we are in the atoms block
         elif line_nr >= 9:
             # frame is not ready
-            if len(spl) != 9 or spl[0] != spl[-1]:
+            if len(spl) != n_data + 3 or spl[0] != spl[-1]:
                 return trajectory, box
             else:
                 # the atom number, which are not sorted by default in lammps
                 atom = int(spl[0]) - 1
-                coordinate_snapshot[atom, :] = spl[2:8]
+                coordinate_snapshot[atom, :] = spl[2 : 2 + n_data]
         # if we are done with one block
         # update the file object pointer to the new position
         # and append the box and trajectory
@@ -601,7 +613,7 @@ def lammpstrj_reader(
             reader_class.previous_position = reader_class.current_position
             reader_class.current_position = reader_class.file_object.tell()
             # allocate memory for next frame
-            coordinate_snapshot = np.zeros((N_atoms, 6), dtype=np.float64)
+            coordinate_snapshot = np.zeros((N_atoms, n_data), dtype=np.float64)
             box_snapshot = np.zeros((3, 3), dtype=np.float64)
     return trajectory, box
 

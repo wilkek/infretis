@@ -38,6 +38,7 @@ def write_lammpstrj(
     box: Optional[np.ndarray],
     append: bool = False,
     triclinic: bool = False,
+    extra: Optional[np.ndarray] = None,
 ) -> None:
     """Write a LAMMPS trajectory frame in .lammpstrj format.
 
@@ -53,6 +54,9 @@ def write_lammpstrj(
         append: If True, the `outfile` will be appended to,
             otherwise, `outfile` will be overwritten.
         triclinic: If true, write in triclinic box format.
+        extra: Extra per-atom columns written after the velocities,
+            for oxDNA the quaternion and the angular momentum
+            (see `OXDNA_EXTRA_COLUMNS`).
     """
     filemode = "a" if append else "w"
     box_header = "xy xz yz " if triclinic else ""
@@ -66,17 +70,62 @@ ITEM: BOX BOUNDS {box_header}pp pp pp\n"
         if box is not None:
             for box_vector in box:
                 to_write += " ".join(box_vector.astype(str)) + "\n"
-        to_write += "ITEM: ATOMS id type x y z vx vy vz\n"
-        for t, x, v in zip(id_type, pos, vel):
+        header = "ITEM: ATOMS id type x y z vx vy vz"
+        if extra is not None:
+            header += " " + OXDNA_EXTRA_COLUMNS
+        to_write += header + "\n"
+        if extra is None:
+            extra = np.zeros((pos.shape[0], 0))
+        for t, x, v, e in zip(id_type, pos, vel, extra):
             to_write += (
                 " ".join(t.astype(int).astype(str))
                 + " "
                 + " ".join(x.astype(str))
                 + " "
                 + " ".join(v.astype(str))
+                + ("" if e.size == 0 else " " + " ".join(e.astype(str)))
                 + "\n"
             )
         writefile.write(to_write)
+
+
+def read_lammpstrj_full(
+    infile: str, frame: int, n_atoms: int
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Read a single frame from a LAMMPS trajectory, with extra columns.
+
+    Args:
+        infile: The path to the file to read.
+        frame: The index of the frame to read from `infile`.
+        n_atoms: The number of atoms to read.
+
+    Returns:
+        A tuple containing:
+            - The id type for the particles.
+            - The positions.
+            - The velocities.
+            - The simulation box.
+            - The extra per-atom columns after the velocities (the
+              quaternion and angular momentum for oxDNA, see
+              `OXDNA_EXTRA_COLUMNS`), or None if there are none.
+
+    Note:
+        - The atoms are sorted according to their index, so that
+            (index-based) order calculations are correct.
+    """
+    block_size = n_atoms + 9
+    box = np.genfromtxt(infile, skip_header=block_size * frame + 5, max_rows=3)
+    posvel = np.genfromtxt(
+        infile, skip_header=block_size * frame + 9, max_rows=n_atoms
+    )
+    id_sorted = np.argsort(posvel[:, 0])
+    pos = posvel[id_sorted, 2:5]
+    vel = posvel[id_sorted, 5:8]
+    id_type = posvel[id_sorted, :2]
+    extra = None
+    if posvel.shape[1] >= 8 + N_OXDNA_EXTRA:
+        extra = posvel[id_sorted, 8 : 8 + N_OXDNA_EXTRA]
+    return id_type, pos, vel, box, extra
 
 
 def read_lammpstrj(
@@ -100,16 +149,7 @@ def read_lammpstrj(
         - The atoms are sorted according to their index, so that
             (index-based) order calculations are correct.
     """
-    block_size = n_atoms + 9
-    box = np.genfromtxt(infile, skip_header=block_size * frame + 5, max_rows=3)
-    posvel = np.genfromtxt(
-        infile, skip_header=block_size * frame + 9, max_rows=n_atoms
-    )
-    id_sorted = np.argsort(posvel[:, 0])
-    pos = posvel[id_sorted, 2:5]
-    vel = posvel[id_sorted, 5:8]
-    id_type = posvel[id_sorted, :2]
-    return id_type, pos, vel, box
+    return read_lammpstrj_full(infile, frame, n_atoms)[:4]
 
 
 def read_energies(filename: str) -> Dict[str, np.ndarray]:
@@ -221,13 +261,13 @@ def get_atom_masses(lammps_data: Union[str, Path], atom_style) -> np.ndarray:
         lammps_data: Path to the LAMMPS data file to read.
 
         atom_style: The style used in lammps. Supports 'full', 'molecular',
-            'charge' and 'atomic'.
+            'charge', 'atomic' and 'oxdna' (`hybrid bond ellipsoid oxdna`).
 
     Returns:
         An array with the masses read from the file.
     """
     # column of the atom type in the Atoms section
-    col = {"full": 2, "molecular": 2, "charge": 1, "atomic": 1}
+    col = {"full": 2, "molecular": 2, "charge": 1, "atomic": 1, "oxdna": 1}
     if atom_style not in col:
         raise NotImplementedError(f"Style {atom_style}' not supported yet.")
     n_atoms = 0
@@ -296,7 +336,156 @@ def shift_boxbounds(
 LAMMPS_UNITS = {
     "real": {"kb": 1.987204259e-3, "vel": 1.0 / 48.88821290839617},
     "metal": {"kb": 8.617333262e-5, "vel": 98.22694788464063},
+    "lj": {"kb": 1.0, "vel": 1.0},
 }
+
+# Extra dump columns of the oxDNA mode (`atom_style = "oxdna"`): the
+# quaternion (w, i, j, k) and the angular momentum of every nucleotide.
+# They follow `vx vy vz` in the dump of the input template, which needs
+# `compute quat all property/atom quatw quati quatj quatk`.
+OXDNA_EXTRA_COLUMNS = (
+    "c_quat[1] c_quat[2] c_quat[3] c_quat[4] angmomx angmomy angmomz"
+)
+N_OXDNA_EXTRA = 7
+
+
+def quat_to_rotmat(quat: np.ndarray) -> np.ndarray:
+    """Rotation matrices (body -> lab) of quaternions (w, i, j, k).
+
+    The columns of a matrix are the body axes (a1, a2, a3) of the
+    nucleotide, as in LAMMPS' `MathExtra::q_to_exyz`.
+    """
+    q = np.asarray(quat, dtype=float).reshape(-1, 4)
+    q = q / np.linalg.norm(q, axis=1, keepdims=True)
+    w, x, y, z = q.T
+    rot = np.empty((q.shape[0], 3, 3))
+    rot[:, 0, 0] = w * w + x * x - y * y - z * z
+    rot[:, 1, 0] = 2 * (x * y + w * z)
+    rot[:, 2, 0] = 2 * (x * z - w * y)
+    rot[:, 0, 1] = 2 * (x * y - w * z)
+    rot[:, 1, 1] = w * w - x * x + y * y - z * z
+    rot[:, 2, 1] = 2 * (y * z + w * x)
+    rot[:, 0, 2] = 2 * (x * z + w * y)
+    rot[:, 1, 2] = 2 * (y * z - w * x)
+    rot[:, 2, 2] = w * w - x * x - y * y + z * z
+    return rot
+
+
+def _data_sections(lines: List[str]) -> Dict[str, Tuple[int, int]]:
+    """Find the sections of a LAMMPS data file.
+
+    Returns:
+        {section name: (index of the first line of the body, number of
+        lines of the body)}; the body ends at the next blank line.
+    """
+    names = ("Atoms", "Velocities", "Ellipsoids", "Masses", "Bonds")
+    sections = {}
+    i = 0
+    while i < len(lines):
+        spl = lines[i].split()
+        if spl and spl[0] in names:
+            name = spl[0]
+            j = i + 1
+            while j < len(lines) and not lines[j].strip():
+                j += 1
+            first = j
+            while j < len(lines) and lines[j].strip():
+                j += 1
+            sections[name] = (first, j - first)
+            i = j
+        else:
+            i += 1
+    return sections
+
+
+def read_ellipsoid_inertia(
+    lammps_data: Union[str, Path], masses: np.ndarray
+) -> np.ndarray:
+    """Principal moments of inertia of the ellipsoids of a data file.
+
+    Args:
+        lammps_data: The data file, with an `Ellipsoids` section giving
+            the three diameters of every ellipsoidal atom.
+        masses: The masses of all atoms (n_atoms, 1), see
+            `get_atom_masses`.
+
+    Returns:
+        An (n_atoms, 3) array with the body-frame moments of inertia
+        m/5 (b^2 + c^2), m/5 (a^2 + c^2), m/5 (a^2 + b^2) for the
+        semi-axes (a, b, c); zero for atoms without ellipsoid.
+    """
+    with open(lammps_data) as rfile:
+        lines = rfile.readlines()
+    sections = _data_sections(lines)
+    inertia = np.zeros((masses.shape[0], 3))
+    if "Ellipsoids" not in sections:
+        return inertia
+    first, n_lines = sections["Ellipsoids"]
+    for line in lines[first : first + n_lines]:
+        spl = line.split()
+        idx = int(spl[0]) - 1
+        a, b, c = (float(spl[k]) / 2.0 for k in (1, 2, 3))
+        m = masses[idx, 0]
+        inertia[idx] = m / 5.0 * np.array([b * b + c * c, a * a + c * c, a * a + b * b])
+    return inertia
+
+
+def write_oxdna_data(
+    template: Union[str, Path],
+    outfile: Union[str, Path],
+    pos: np.ndarray,
+    vel: np.ndarray,
+    quat: np.ndarray,
+    angmom: np.ndarray,
+) -> None:
+    """Write a LAMMPS data file holding the given oxDNA phase point.
+
+    The template data file (`atom_style hybrid bond ellipsoid oxdna`,
+    with `Atoms`, `Velocities` and `Ellipsoids` sections, as written by
+    `write_data`) is copied with the positions, velocities, quaternions
+    and angular momenta replaced; image flags are reset to zero. All
+    other information (types, molecules, masses, shapes, bonds) is kept.
+    This is how a phase point is restored, since `read_dump` cannot set
+    orientations and angular momenta.
+    """
+    with open(template) as rfile:
+        lines = rfile.readlines()
+    sections = _data_sections(lines)
+    for name in ("Atoms", "Velocities", "Ellipsoids"):
+        if name not in sections:
+            raise ValueError(f"No {name} section in {template}")
+    fmt = "{:.17g}".format
+
+    first, n_lines = sections["Atoms"]
+    for k in range(first, first + n_lines):
+        spl = lines[k].split()
+        idx = int(spl[0]) - 1
+        # id type x y z mol ellipsoidflag density [ix iy iz]
+        spl[2:5] = [fmt(x) for x in pos[idx]]
+        if len(spl) >= 11:
+            spl[8:11] = ["0", "0", "0"]
+        lines[k] = " ".join(spl) + "\n"
+
+    first, n_lines = sections["Velocities"]
+    for k in range(first, first + n_lines):
+        spl = lines[k].split()
+        idx = int(spl[0]) - 1
+        # id vx vy vz lx ly lz
+        lines[k] = (
+            " ".join([spl[0]] + [fmt(x) for x in vel[idx]] + [fmt(x) for x in angmom[idx]])
+            + "\n"
+        )
+
+    first, n_lines = sections["Ellipsoids"]
+    for k in range(first, first + n_lines):
+        spl = lines[k].split()
+        idx = int(spl[0]) - 1
+        # id shapex shapey shapez quatw quati quatj quatk
+        spl[4:8] = [fmt(x) for x in quat[idx]]
+        lines[k] = " ".join(spl) + "\n"
+
+    with open(outfile, "w") as wfile:
+        wfile.writelines(lines)
 
 
 # the variables of the input template (see check_lammps_input)
@@ -323,7 +512,7 @@ def read_lammps_units(lmp_inp) -> str:
     return units
 
 
-def check_lammps_input(lmp_inp):
+def check_lammps_input(lmp_inp, oxdna: bool = False):
     """Check that the lammps input file contains the mandatory lines.
 
     We only check that each string of the mandatory list is contained
@@ -331,6 +520,10 @@ def check_lammps_input(lmp_inp):
 
     Note that it cannot correct for exotic situations such as e.g. line breaks
     in the lammps input file.
+
+    In oxDNA mode the phase point is restored with `read_data ${initconf}`
+    (a data file the engine writes for every propagation) instead of
+    `read_dump`, and the dump holds the quaternions and angular momenta.
     """
     mandatory = [
         "variable subcycles index infretis_subcycles",
@@ -349,6 +542,12 @@ def check_lammps_input(lmp_inp):
         "timestep ${timestep}",
         "run ${nsteps}",
     ]
+    if oxdna:
+        mandatory[8] = (
+            "dump 1 all custom ${subcycles} ${name}.lammpstrj"  # nocomma
+            f" id type x y z vx vy vz {OXDNA_EXTRA_COLUMNS} id"
+        )
+        mandatory[9] = "read_data ${initconf}"
 
     with open(lmp_inp) as rfile:
         for line in rfile:
@@ -423,6 +622,7 @@ class LAMMPSEngine(EngineBase):
         triclinic: bool = False,
         library: bool = False,
         lmp_args: str = "",
+        frozen: Optional[List[int]] = None,
     ):
         """Initialize the LAMMPS simulation engine.
 
@@ -436,7 +636,15 @@ class LAMMPSEngine(EngineBase):
             temperature: The temperature of the simulation. Check that
                 this is specified correctly.
             atom_style: The lammps atom_style, supported values are 'full',
-                'molecular', 'charge' and 'atomic'.
+                'molecular', 'charge', 'atomic' and 'oxdna'. The last one
+                is the oxDNA mode for `atom_style hybrid bond ellipsoid
+                oxdna`: the dump and the configuration files carry the
+                quaternion and angular momentum of every nucleotide
+                (`OXDNA_EXTRA_COLUMNS`), phase points are restored with
+                a data file (`read_data ${initconf}`), velocity
+                generation draws the angular momenta from the ellipsoid
+                inertia, and the order parameter gets `system.quat` and
+                `system.angmom`.
             exe_path: The path to the directory where `input_path` is,
                 in case `input_path` is a relative path.
             sleep: A time in seconds used for waiting between attempts to read
@@ -451,6 +659,10 @@ class LAMMPSEngine(EngineBase):
                 or GPU packages via `lmp_args` work).
             lmp_args: Command-line arguments for the LAMMPS instance in
                 library mode, e.g. "-sf omp -pk omp 4".
+            frozen: Atom ids (1-based, as in LAMMPS) of atoms that are
+                not integrated (e.g. a tethered nucleotide); their
+                velocities and angular momenta are set to zero when
+                velocities are generated.
         """
         super().__init__("LAMMPS external engine", timestep, subcycles)
         self.lmp = shlex.split(lmp)
@@ -464,10 +676,17 @@ class LAMMPSEngine(EngineBase):
             "data": self.input_path / "lammps.data",
             "input": self.input_path / "lammps.input",
         }
-        check_lammps_input(self.input_files["input"])
         self.atom_style = atom_style
+        self.oxdna = atom_style.lower() == "oxdna"
+        check_lammps_input(self.input_files["input"], oxdna=self.oxdna)
         self.mass = get_atom_masses(self.input_files["data"], self.atom_style)
         self.n_atoms = self.mass.shape[0]
+        self.inertia = (
+            read_ellipsoid_inertia(self.input_files["data"], self.mass)
+            if self.oxdna
+            else np.zeros((self.n_atoms, 3))
+        )
+        self.frozen = np.array(frozen or [], dtype=int) - 1
         # check lammps.data settings for box info
         data_info = check_lammps_data(self.input_files["data"])
         self.triclinic = data_info["triclinic"]
@@ -483,6 +702,53 @@ class LAMMPSEngine(EngineBase):
         self.library = library
         self.lmp_args = shlex.split(lmp_args)
         self._lmp = None  # LAMMPS instance in library mode, made on first use
+
+    def calculate_order(
+        self,
+        system: System,
+        xyz: Optional[np.ndarray] = None,
+        vel: Optional[np.ndarray] = None,
+        box: Optional[np.ndarray] = None,
+        extra: Optional[np.ndarray] = None,
+    ) -> List[float]:
+        """Calculate the order parameter, see `EngineBase.calculate_order`.
+
+        In oxDNA mode the quaternions and angular momenta of the frame
+        (`extra`, the columns after the velocities, read from the
+        configuration file when not given) are stored in `system.quat`
+        and `system.angmom` for the order parameter.
+        """
+        if self.oxdna:
+            if any((xyz is None, vel is None, box is None)):
+                _, xyz, vel, box, extra = read_lammpstrj_full(
+                    system.config[0], 0, self.n_atoms
+                )
+                xyz, box = shift_boxbounds(xyz, box)
+            if extra is not None:
+                system.quat = extra[:, :4]
+                angmom = extra[:, 4:7]
+                system.angmom = angmom * -1.0 if system.vel_rev else angmom
+        return super().calculate_order(system, xyz=xyz, vel=vel, box=box)
+
+    def _initial_data_file(self, name: str, initial_conf: str) -> str:
+        """Write the data file that restores an oxDNA phase point.
+
+        Returns the path of the file, which is given to the input
+        template as `infretis_initconf` (read with `read_data`).
+        """
+        _, pos, vel, _, extra = read_lammpstrj_full(
+            initial_conf, 0, self.n_atoms
+        )
+        if extra is None:
+            raise ValueError(
+                f"No quaternions and angular momenta in {initial_conf}; "
+                f"the oxDNA mode needs the columns {OXDNA_EXTRA_COLUMNS}."
+            )
+        data_file = os.path.join(self.exe_dir, f"{name}_init.data")
+        write_oxdna_data(
+            self.input_files["data"], data_file, pos, vel, extra[:, :4], extra[:, 4:7]
+        )
+        return data_file
 
     def _propagate_from(
         self,
@@ -504,9 +770,8 @@ class LAMMPSEngine(EngineBase):
         left, _, right = interfaces
         initial_conf = system.config[0]
 
-        xyzi, veli, boxi, _ = self._read_configuration(initial_conf)
         # shift box such that lower bounds are zero
-        order = self.calculate_order(system, xyz=xyzi, vel=veli, box=boxi)
+        order = self.calculate_order(system)
         msg_file.write(
             f'# Initial order parameter: {" ".join([str(i) for i in order])}'
         )
@@ -518,11 +783,14 @@ class LAMMPSEngine(EngineBase):
             seed = self.rgen.integers(0, 1e7)
         else:
             raise ValueError("Missing random generator!")
+        init_data = (
+            self._initial_data_file(name, initial_conf) if self.oxdna else None
+        )
         input_settings = {
             "infretis_timestep": self.timestep,
             "infretis_nsteps": path.maxlen * self.subcycles,
             "infretis_subcycles": self.subcycles,
-            "infretis_initconf": initial_conf,
+            "infretis_initconf": init_data or initial_conf,
             "infretis_name": name,
             "infretis_lammpsdata": self.input_files["data"],
             "infretis_temperature": self.temperature,
@@ -582,12 +850,13 @@ class LAMMPSEngine(EngineBase):
                         posvel = trajectory.pop(0)
                         box = box_trajectory.pop(0)
                         pos = posvel[:, :3]
-                        vel = posvel[:, 3:]
+                        vel = posvel[:, 3:6]
+                        extra = posvel[:, 6:] if self.oxdna else None
                         # shift the box bounds
                         pos, box = shift_boxbounds(pos, box)
                         # calculate order, check for crossings, etc
                         order = self.calculate_order(
-                            system, xyz=pos, vel=vel, box=box
+                            system, xyz=pos, vel=vel, box=box, extra=extra
                         )
                         msg_file.write(
                             f'{step_nr} {" ".join([str(j) for j in order])}'
@@ -660,6 +929,8 @@ class LAMMPSEngine(EngineBase):
         temp: Union[np.ndarray, list[float]] = energy.get("Temp", [])
         path.update_energies(ekin[:end], vpot[:end], etot[:end], temp[:end])
         self._removefile(run_input)
+        if init_data is not None:
+            self._removefile(init_data)
         return success, status
 
     def _get_lammps(self):
@@ -696,8 +967,7 @@ class LAMMPSEngine(EngineBase):
         success = False
         left, _, right = ens_set["interfaces"]
         initial_conf = system.config[0]
-        xyzi, veli, boxi, _ = self._read_configuration(initial_conf)
-        order = self.calculate_order(system, xyz=xyzi, vel=veli, box=boxi)
+        order = self.calculate_order(system)
         msg_file.write(
             f'# Initial order parameter: {" ".join([str(i) for i in order])}'
         )
@@ -705,11 +975,14 @@ class LAMMPSEngine(EngineBase):
         msg_file.write(f"# Trajectory file is: {traj_file}")
         if not hasattr(self, "rgen"):
             raise ValueError("Missing random generator!")
+        init_data = (
+            self._initial_data_file(name, initial_conf) if self.oxdna else None
+        )
         input_settings = {
             "infretis_timestep": self.timestep,
             "infretis_nsteps": 0,
             "infretis_subcycles": self.subcycles,
-            "infretis_initconf": initial_conf,
+            "infretis_initconf": init_data or initial_conf,
             "infretis_name": name,
             "infretis_lammpsdata": self.input_files["data"],
             "infretis_temperature": self.temperature,
@@ -743,12 +1016,15 @@ class LAMMPSEngine(EngineBase):
                         "The dump interval should be ${subcycles}."
                     )
                 pos, box = shift_boxbounds(frames[0][:, :3], boxes[0])
-                vel = frames[0][:, 3:]
+                vel = frames[0][:, 3:6]
+                extra = frames[0][:, 6:] if self.oxdna else None
                 ekin.append(lmp.get_thermo("ke"))
                 vpot.append(lmp.get_thermo("pe"))
                 etot.append(lmp.get_thermo("etotal"))
                 temp.append(lmp.get_thermo("temp"))
-                order = self.calculate_order(system, xyz=pos, vel=vel, box=box)
+                order = self.calculate_order(
+                    system, xyz=pos, vel=vel, box=box, extra=extra
+                )
                 msg_file.write(f'{step_nr} {" ".join([str(j) for j in order])}')
                 snapshot = {
                     "order": order,
@@ -783,13 +1059,18 @@ class LAMMPSEngine(EngineBase):
         msg_file.write("# Propagation done.")
         path.update_energies(ekin, vpot, etot, temp)
         self._removefile(run_input)
+        if init_data is not None:
+            self._removefile(init_data)
         return success, status
 
     def _extract_frame(self, traj_file: str, idx: int, out_file: str) -> None:
         """Extract a frame from a trajectory to a new file."""
-        id_type, pos, vel, box = read_lammpstrj(traj_file, idx, self.n_atoms)
+        id_type, pos, vel, box, extra = read_lammpstrj_full(
+            traj_file, idx, self.n_atoms
+        )
         write_lammpstrj(
-            out_file, id_type, pos, vel, box, triclinic=self.triclinic
+            out_file, id_type, pos, vel, box, triclinic=self.triclinic,
+            extra=extra if self.oxdna else None,
         )
 
     def _read_configuration(
@@ -803,17 +1084,48 @@ class LAMMPSEngine(EngineBase):
         return pos, vel, box, None
 
     def _reverse_velocities(self, filename: str, outfile: str) -> None:
-        """Reverse the velocities of a configuration."""
-        id_type, pos, vel, box = read_lammpstrj(filename, 0, self.n_atoms)
+        """Reverse the velocities (and angular momenta) of a configuration."""
+        id_type, pos, vel, box, extra = read_lammpstrj_full(
+            filename, 0, self.n_atoms
+        )
         vel *= -1.0
+        if extra is not None and self.oxdna:
+            extra[:, 4:7] *= -1.0
         write_lammpstrj(
-            outfile, id_type, pos, vel, box, triclinic=self.triclinic
+            outfile, id_type, pos, vel, box, triclinic=self.triclinic,
+            extra=extra if self.oxdna else None,
         )
 
-    def _kinetic_energy(self, vel: np.ndarray) -> float:
-        """Kinetic energy (LAMMPS energy units) for velocities in LAMMPS units."""
+    def _kinetic_energy(
+        self, vel: np.ndarray, extra: Optional[np.ndarray] = None
+    ) -> float:
+        """Kinetic energy (LAMMPS energy units) for velocities in LAMMPS units.
+
+        In oxDNA mode the rotational kinetic energy of the angular
+        momenta in `extra` (quaternion and angular momentum columns)
+        is included.
+        """
         scale = LAMMPS_UNITS[self.units]["vel"]
-        return kinetic_energy(vel, self.mass)[0] / scale**2
+        kin = kinetic_energy(vel, self.mass)[0] / scale**2
+        if self.oxdna and extra is not None:
+            kin += self._rotational_energy(extra[:, :4], extra[:, 4:7])
+        return kin
+
+    def _rotational_energy(self, quat: np.ndarray, angmom: np.ndarray) -> float:
+        """Rotational kinetic energy 1/2 sum_k L_k^2 / I_k (body frame)."""
+        rot = quat_to_rotmat(quat)
+        # lab -> body: multiply with the transpose
+        l_body = np.einsum("nji,nj->ni", rot, angmom)
+        has = self.inertia > 0
+        return 0.5 * float(np.sum(l_body[has] ** 2 / self.inertia[has]))
+
+    def _draw_angular_momenta(self, quat: np.ndarray) -> np.ndarray:
+        """Draw angular momenta (lab frame) from the Maxwell-Boltzmann
+        distribution for the ellipsoid inertia at the engine temperature."""
+        sigma = np.sqrt(self.inertia / self._beta)
+        l_body = self.rgen.normal(loc=0.0, scale=1.0, size=sigma.shape) * sigma
+        rot = quat_to_rotmat(quat)
+        return np.einsum("nij,nj->ni", rot, l_body)
 
     def modify_velocities(
         self, system: System, vel_settings: Dict[str, Any]
@@ -840,19 +1152,31 @@ class LAMMPSEngine(EngineBase):
         # sqrt(energy/(g/mol)); convert them to the LAMMPS velocity units
         scale = LAMMPS_UNITS[self.units]["vel"]
         pos = self.dump_frame(system)
-        id_type, xyz, vel, box = read_lammpstrj(pos, 0, self.n_atoms)
-        kin_old = self._kinetic_energy(vel)
+        id_type, xyz, vel, box, extra = read_lammpstrj_full(
+            pos, 0, self.n_atoms
+        )
+        if not self.oxdna:
+            extra = None
+        kin_old = self._kinetic_energy(vel, extra)
         vel, _ = self.draw_maxwellian_velocities(vel, mass, self.beta)
         vel *= scale
         # reset momentum is not the default in LAMMPS
         if vel_settings.get("zero_momentum", False):
             vel = reset_momentum(vel, mass)
+        if extra is not None:
+            extra = extra.copy()
+            extra[:, 4:7] = self._draw_angular_momenta(extra[:, :4])
+        if self.frozen.size:
+            vel[self.frozen] = 0.0
+            if extra is not None:
+                extra[self.frozen, 4:7] = 0.0
 
         conf_out = os.path.join(self.exe_dir, f"genvel.{self.ext}")
         write_lammpstrj(
-            conf_out, id_type, xyz, vel, box, triclinic=self.triclinic
+            conf_out, id_type, xyz, vel, box, triclinic=self.triclinic,
+            extra=extra,
         )
-        kin_new = self._kinetic_energy(vel)
+        kin_new = self._kinetic_energy(vel, extra)
         system.config = (conf_out, 0)
         system.ekin = kin_new
         if kin_old == 0.0:
