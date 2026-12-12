@@ -121,10 +121,13 @@ Not a separate page: the **Rates page gets a temperature axis**.
 
 - Project: a list of temperatures, optionally grouped in **phases** (a phase = a temperature
   window with its own host structure / data file and, in crystal mode, its own detected network).
-- Every state and every run exists once per temperature (`transitions/<run>/T300/`,
-  `md/<state>/T300/`). Each temperature gets its own MD, its own λ_A (80/20 rule) and its own
-  interfaces: nothing is copied between temperatures (time resolution and interface placement
-  depend on T). Box per temperature: own data file or a scale factor (thermal expansion).
+- Every state and every run exists once per temperature. **Implemented as one complete project per
+  temperature** in `<project>/temperatures/T<value>/` (a copy of `system.json` with only the engine
+  temperature changed, `temperature_of` pointing back; the project itself is the first member), instead
+  of a T level inside every run folder: every page and button works on a member unchanged. Each
+  temperature gets its own MD, its own λ_A (80/20 rule) and its own interfaces: nothing is copied between
+  temperatures (time resolution and interface placement depend on T). Box per temperature: own data file
+  or a scale factor (thermal expansion) — later.
 - MD and RETIS pages: temperature selector; the run list becomes a grid runs × temperatures
   with the usual status colours.
 - Rates page:
@@ -230,7 +233,7 @@ Tests: `test/tools/designer/test_modules.py` (18 tests; the whole designer suite
 | 3a | `arrhenius.py` (fits, extrapolation, branching) | done |
 | 1b | landing page + Home button + module switches in `server.py` / `index.html` | landing page (recent projects with facts, new project, open a folder, forget), ⌂ Home, remembered project/page/run/state done; module switches come with the first module (3b); templates (oxDNA / crystal) later |
 | 2b | Rates page uses `network.py` (populations, F, detailed balance) | done (`state_network.py`): F ± error per state in the panel and the state boxes, groups + pairwise ΔF + missing arrows while incomplete, detailed-balance check; MFPTs not shown yet |
-| 3b | temperature axis: generate per-T folders, selector, Arrhenius plots | after 2b |
+| 3b | temperature axis: generate per-T folders, selector, Arrhenius plots | done (`temperature.py`): 🌡 dialog adds temperatures, toolbar selector switches, Rates card: k(T) with error bars + weighted fit per arrow (E_a as E_a/k_B, in k_BT_base, eV for K), F of the states per T, prediction of rates and F at any T. Later: phases, branching-fraction fits on the page, state/background plots vs T, drawing edits synced to members |
 | 4 | CV cache + CV page + free energy | ready to start: [0-] weights available since the inftools upstream merge (fb0aa26) |
 | 5 | predictive power page | after 4, needs cv-profet location |
 | 6 | crystal mode: level 1 drawing → level 2 spglib detection → `DefectHop` OP → level 3 | last |

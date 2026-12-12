@@ -341,3 +341,78 @@ def test_home_start_remember_endpoints(tmp_path):
     assert h["recent"][0]["name"] == "p1" and h["recent"][0]["runs"] == 1 and h["recent"][0]["exists"]
     S.api_forget({"project": proj})
     assert S.api_home(str(tmp_path))["recent"] == []
+
+
+# ------------------------------------------------------------------ temperature series
+
+def _ts_project(tmp_path, engine=None):
+    import json as _json
+
+    base = tmp_path / "proj"
+    base.mkdir()
+    sysd = {"name": "proj", "workdir": str(base),
+            "engine": engine or {"class": "lammps", "settings": {"atom_style": "oxdna", "temperature": 0.1}},
+            "settings": {}, "states": [{"id": "a", "name": "A"}, {"id": "b", "name": "B"}],
+            "transitions": [{"id": "t1", "from": "a", "targets": ["b"]}, {"id": "t2", "from": "b", "targets": ["a"]}]}
+    (base / "system.json").write_text(_json.dumps(sysd))
+    return str(base)
+
+
+def test_temperature_members_and_arrhenius_series(tmp_path):
+    from infretis.tools.designer import temperature as TS
+
+    base = _ts_project(tmp_path)
+    made = TS.add_members(base, [0.09, 0.11])
+    assert [m["name"] for m in made] == ["T0.09", "T0.11"]
+    assert [m["T"] for m in TS.members(base)] == [0.09, 0.1, 0.11]
+    assert TS.base_of(made[0]["workdir"]) == base and TS.base_of(base) == base
+    with pytest.raises(ValueError):
+        TS.add_members(base, [0.1])                       # the project's own temperature
+    with pytest.raises(ValueError):
+        TS.add_members(made[0]["workdir"], [0.2])         # only in the project itself
+    assert "temperature" in TS._load(base)["modules"]
+    assert not TS.kelvin(TS._load(base))
+    # rates: A->B with E_a/k_B = 2 (reduced), B->A with 1, prefactors 1e3 and 1e2
+    import json as _json
+
+    def status_fn(system, workdir):
+        T = TS.engine_T(system)
+        k = {"A": 1e3 * np.exp(-2.0 / T), "B": 1e2 * np.exp(-1.0 / T)}
+        out = {}
+        for frm, to, i in (("A", "B", 1), ("B", "A", 2)):
+            out[f"{frm}_to_{to}"] = {"transition": f"t{i}", "from": frm, "to": [to], "exists": True, "started": True,
+                                     "rate": {"per_phase_point": k[frm], "per_time": k[frm], "time_unit": "tu", "rel_err": 0.05}}
+        return out
+
+    r = TS.series(base, at=0.2, status_fn=status_fn)
+    fits = {(a["source"], a["target"]): a["fit"] for a in r["arrows"]}
+    assert fits[("A", "B")]["Ea_over_kB"] == pytest.approx(2.0, rel=1e-6)
+    assert fits[("B", "A")]["k0"] == pytest.approx(1e2, rel=1e-6)
+    assert fits[("A", "B")]["Ea_kTbase"] == pytest.approx(20.0, rel=1e-6)
+    assert "Ea_eV" not in fits[("A", "B")]
+    # free energy at each T: F(B) - F(A) = -ln(k_AB / k_BA) = (2 - 1)/T - ln 10
+    for T in (0.09, 0.1, 0.11):
+        g = r["fe"][TS.fmt_T(T)]["groups"][0]
+        assert g["F"]["B"] - g["F"]["A"] == pytest.approx(1.0 / T - np.log(10), abs=1e-6)
+    pa = {(p["source"], p["target"]): p for p in r["at"]["rates"]}
+    assert pa[("A", "B")]["k"] == pytest.approx(1e3 * np.exp(-2.0 / 0.2), rel=1e-6) and pa[("A", "B")]["extrapolated"]
+    g = r["at"]["fe"]["groups"][0]
+    assert g["F"]["B"] - g["F"]["A"] == pytest.approx(1.0 / 0.2 - np.log(10), abs=1e-6)
+
+
+def test_temperature_kelvin_units(tmp_path):
+    from infretis.tools.designer import temperature as TS
+
+    base = _ts_project(tmp_path, {"class": "ase", "settings": {"temperature": 300}})
+    TS.add_members(base, [350])
+    sysd = TS._load(base)
+    assert TS.kelvin(sysd) and TS.engine_T(sysd) == 300
+
+    def status_fn(system, workdir):
+        T = TS.engine_T(system)
+        k = 1e12 * np.exp(-0.3 / (8.617333262145e-5 * T))
+        return {"A_to_B": {"transition": "t1", "from": "A", "to": ["B"], "exists": True, "started": True,
+                           "rate": {"per_phase_point": k, "per_time": k, "time_unit": "fs", "rel_err": 0.1}}}
+
+    f = TS.series(base, status_fn=status_fn)["arrows"][0]["fit"]
+    assert f["Ea_eV"] == pytest.approx(0.3, rel=1e-6)

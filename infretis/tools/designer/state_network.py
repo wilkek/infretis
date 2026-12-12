@@ -143,8 +143,13 @@ def pair_differences(edges: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def analyse_states(system: Dict[str, Any], status: Dict[str, Any]) -> Dict[str, Any]:
     """Everything the Rates page shows about the free energies of the states (JSON-ready)."""
-    states = _state_names(system)
     edges, missing, unit = edges_from_status(system, status)
+    return analyse_edges(_state_names(system), edges, missing, unit)
+
+
+def analyse_edges(states: List[str], edges: List[Dict[str, Any]], missing: List[Dict[str, Any]],
+                  unit: str) -> Dict[str, Any]:
+    """As analyse_states, from edges given directly (e.g. rates predicted at another temperature)."""
     out: Dict[str, Any] = {"states": states, "unit_F": "k_BT", "rate_unit": unit, "missing": missing,
                            "edges": [{k: e[k] for k in ("source", "target", "rate", "run") if k in e} | {"sigma": e.get("sigma")}
                                      for e in edges],

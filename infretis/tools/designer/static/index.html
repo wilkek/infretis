@@ -355,6 +355,8 @@
 <header>
   <span class="brand" role="img" aria-label="InfRETISsimo" title="InfRETISsimo: the rate-system designer of infretis"><svg class="clef" viewBox="-16 -23 32 46" aria-hidden="true"><defs><linearGradient id="clefgrad" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#4f46e5"/><stop offset="1" stop-color="#7c3aed"/></linearGradient></defs><g fill="none" stroke="url(#clefgrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path transform="rotate(-60)" d="M0,0 C5,-7.5 13.5,-7.5 13.5,0 C13.5,7.5 5,7.5 0,0 C-5,-7.5 -13.5,-7.5 -13.5,0 C-13.5,7.5 -5,7.5 0,0"/><path d="M4.5,-21 C2,-9 -1,7 -2.5,16 C-3.2,20.5 -8.5,20.5 -8,16.5"/></g><circle cx="-7.2" cy="16.8" r="2.3" fill="#7c3aed"/></svg><strong>RETISsimo</strong></span><span class="hint" style="font-style:italic">compose your rate network</span>
   <button id="btn-home" title="the start page: recent projects, a new project, open a folder">⌂ Home</button>
+  <button id="btn-temps" title="temperature series: the same rate network at several temperatures (each temperature is a project of its own), Arrhenius fits on the Rates page">🌡 Temperatures…</button>
+  <select id="tsel" hidden title="switch to another temperature of this series"></select>
   <input type="text" id="sysname" placeholder="project name (new or existing folder)" size="30" title="name of the project: it becomes a new folder (the production work directory) inside the folder the designer was started in">
   <input type="text" id="workdir" placeholder="work directory" size="30" title="where system.json and the run directories go; follows the project name, or type any folder">
   <span id="workdir-info" class="hint"></span>
@@ -1835,7 +1837,7 @@ function shownChanged() {
 async function refreshAll() {
   await refreshMd(); await refreshStatus(); STATUS_AT = new Date(); await refreshStateFE();
   const lk = engineLocked(); if (lk !== LOCKED) { LOCKED = lk; renderEngineForm(); }
-  updateRunButtons(); draw(); renderOutput(); renderInspector(); refreshOutsource();
+  updateRunButtons(); draw(); renderOutput(); renderInspector(); refreshOutsource(); refreshTemps();
   if (PAGE === "md") { if (shownChanged()) renderMdPage(); else renderMdTabs(); }
   else if (PAGE === "retis") { if (shownChanged()) renderRetisPage(false); else renderRetisTabs(); }
 }
@@ -1888,6 +1890,81 @@ function renderRatesPanel(box) {
   box.append(tb);
   if (Object.keys(STATUS || {}).length) box.append(el("div", { class: "row" }, analyseAllButton()));
   box.append(freeEnergyCard());
+  if (TEMPS && TEMPS.members.length > 1) box.append(tempSeriesCard());
+}
+// ---------- temperature series (temperature.py): members = projects in <project>/temperatures/T<value>/
+let TEMPS = null, TSERIES = null, TS_AT = "";
+async function refreshTemps() {
+  try { sync(); TEMPS = await api("/api/temperatures", { system: sys }); } catch (e) { TEMPS = null; }
+  const sel = $("#tsel"); if (!sel) return;
+  const ms = (TEMPS && TEMPS.members) || [];
+  sel.hidden = ms.length < 2; sel.innerHTML = "";
+  ms.forEach(m => { const o = el("option", { value: m.workdir }, "T = " + m.T + (m.base ? " (project)" : "")); if (m.open) o.selected = true; sel.append(o); });
+}
+$("#tsel").onchange = async () => { const m = ((TEMPS || {}).members || []).find(x => x.workdir === $("#tsel").value); if (m && !m.open) { TSERIES = null; await openRecent(m.workdir); } };
+async function tempsDialog() {
+  if (!needName()) return; await refreshTemps();
+  const t = TEMPS || { members: [] };
+  const ov = el("div", { id: "overlay" }), close = () => ov.remove();
+  const dlg = el("div", { class: "dlg home", style: "min-width:min(760px, 94vw)" });
+  dlg.append(el("div", { class: "row", style: "justify-content:space-between" }, el("h2", {}, "Temperature series"), el("button", { onclick: close }, "×")),
+    el("div", { class: "hint" }, "The same rate network at several temperatures. Each temperature is a project of its own in <project>/temperatures/T<value>/: a copy of this drawing and its settings with only the engine temperature changed. It gets its own state MDs, its own λ_A and interfaces and its own runs (nothing is copied between temperatures). Open it with the selector in the toolbar and run it as usual (Run MD, Generate runs, Run RETIS, Analyse). The Rates page then fits ln k against 1/T for every arrow."));
+  if (!t.members.length) dlg.append(el("div", { class: "bad" }, t.problem || "save the project first (its system.json is copied for every temperature)"));
+  else {
+    const tb = el("table", {}, el("tr", {}, el("th", {}, "T (" + (t.T_unit || "") + ")"), el("th", {}, "folder"), el("th", {}, "runs"), el("th", {}, "")));
+    t.members.forEach(m => tb.append(el("tr", {}, el("td", { class: "num" }, String(m.T) + (m.base ? " (project)" : "")), el("td", { class: "hint" }, m.workdir), el("td", { class: "num" }, String(m.runs)),
+      el("td", {}, m.open ? el("span", { class: "hint" }, "open now") : el("button", { onclick: async () => { close(); TSERIES = null; await openRecent(m.workdir); } }, "Open")))));
+    dlg.append(tb);
+    const inp = el("input", { type: "text", size: 30, placeholder: "e.g. " + (t.kelvin ? "280, 320, 340" : "0.09, 0.11") });
+    const add = el("button", { class: "primary", onclick: async () => {
+      const Ts = inp.value.split(/[ ,;]+/).filter(Boolean).map(Number);
+      if (!Ts.length || Ts.some(x => !(x > 0))) { log("temperatures: positive numbers, separated by commas", "warn"); return; }
+      try { const r = await api("/api/add_temperatures", { system: sys, temperatures: Ts }); if (!(sys.modules || []).includes("temperature")) sys.modules = (sys.modules || []).concat(["temperature"]);
+        log("added " + r.made.map(m => "T = " + m.T).join(", ") + ": open each with the 🌡 selector, then Run MD, Generate runs, Run RETIS", "ok"); close(); await refreshTemps(); tempsDialog(); }
+      catch (e) { log(e.message.split("\n")[0], "bad"); }
+    } }, "Add");
+    inp.onkeydown = ev => { if (ev.key === "Enter") add.onclick(); };
+    dlg.append(el("h3", {}, "Add temperatures"), el("div", { class: "row" }, inp, add), el("div", { class: "hint" }, "Temperatures in the engine's unit (" + (t.T_unit || "") + "). Edits of the drawing later are not copied to existing temperatures."));
+  }
+  ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
+}
+$("#btn-temps").onclick = () => tempsDialog();
+function tempSeriesCard() {
+  const box = el("div", { class: "fecard" }, el("h3", {}, "Temperature series"));
+  const atIn = el("input", { type: "text", size: 8, value: TS_AT, placeholder: "T" });
+  const go = el("button", { class: "primary", onclick: async () => {
+    TS_AT = atIn.value.trim(); busy(true, "rates of all temperatures");
+    try { sync(); TSERIES = await api("/api/temperature_series", { system: sys, at: TS_AT || null }); } catch (e) { log(e.message.split("\n")[0], "bad"); }
+    busy(false); renderInspector();
+  } }, TSERIES ? "Update" : "Fit over temperatures");
+  box.append(el("div", { class: "row" }, go, el("span", { class: "hint" }, "predict at T ="), atIn),
+    el("div", { class: "hint" }, TEMPS.members.length + " temperatures: " + TEMPS.members.map(m => m.T).join(", ") + " (" + TEMPS.T_unit + ")"));
+  const ts = TSERIES; if (!ts) return box;
+  if (ts.problem) box.append(el("div", { class: "bad" }, ts.problem));
+  const unitE = ts.kelvin ? "eV" : "energy units (k_B = 1)";
+  const sigTxt = (x, e, d = 3) => x === null || x === undefined ? "–" : (+x).toPrecision(d) + (e !== null && e !== undefined ? " ± " + (+e).toPrecision(2) : "");
+  // per arrow: k(T) points with error bars, the fit line, E_a
+  (ts.arrows || []).forEach(a => {
+    const f = a.fit, pts = a.points.map(p => [1 / p.T, p.k]), bars = a.points.filter(p => p.sigma).map(p => [1 / p.T, Math.max(p.k - p.sigma, p.k * 0.05), p.k + p.sigma]);
+    const series = [{ pts, color: "#2563eb", dots: true, noline: true, r: 3, bars }];
+    if (f) { const xs = pts.map(p => p[0]); const lo = Math.min(...xs), hi = Math.max(...xs), span = (hi - lo) || hi * 0.1; const line = []; for (let i = 0; i <= 20; i++) { const x = lo - 0.1 * span + 1.2 * span * i / 20; line.push([x, Math.exp(f.lnk0 - f.Ea_over_kB * x)]); } series.push({ pts: line, color: "#ea580c", dash: "4 3" }); }
+    box.append(linePlot({ W: 420, H: 190, title: a.source + " → " + a.target, subtitle: f ? "E_a = " + (ts.kelvin ? sigTxt(f.Ea_eV, f.Ea_eV_err) + " eV" : sigTxt(f.Ea_over_kB, f.Ea_over_kB_err) + " " + unitE) : a.points.length + " temperature(s): a fit needs two", series, logy: true, xlabel: "1 / T", ylabel: "k" }));
+    if (f) box.append(el("div", { class: "hint" }, "E_a/k_B = " + sigTxt(f.Ea_over_kB, f.Ea_over_kB_err) + (ts.kelvin ? " K" : "") + " = " + sigTxt(f.Ea_kTbase, f.Ea_kTbase_err) + " k_BT at T = " + ts.T_base + " · k₀ = " + sigTxt(f.k0) + " /" + (ts.rate_unit || "") + " · R² = " + (f.r2 != null ? f.r2.toFixed(3) : "–") + " · " + f.n + " temperatures" + (f.weighted ? ", weighted by the rate errors" : "")));
+  });
+  if (!(ts.arrows || []).length) box.append(el("div", { class: "hint" }, "No arrow has a rate at any temperature yet."));
+  // free energies of the states per temperature
+  const Tk = Object.keys(ts.fe || {}), names = sys.states.map(s => s.name);
+  const ftab = el("table", {}, el("tr", {}, el("th", {}, "F (k_BT)"), ...Tk.map(T => el("th", {}, "T = " + T))));
+  names.forEach(n => ftab.append(el("tr", {}, el("td", {}, n), ...Tk.map(T => { const fe = ts.fe[T], g = (fe.groups || []).find(x => x.states.includes(n)); return el("td", { class: "num" }, g ? fF(g.F[n], g.F_err && g.F_err[n]) + (fe.complete ? "" : " *") : "–"); }))));
+  box.append(el("div", { class: "hint" }, el("b", {}, "Free energy of the states per temperature"), " (* within a group only: not all rates there yet)"), ftab);
+  if (ts.at) {
+    const ptab = el("table", {}, el("tr", {}, el("th", {}, "arrow"), el("th", {}, "k at T = " + ts.at.T), el("th", {}, "1σ band")));
+    ts.at.rates.forEach(p => ptab.append(el("tr", {}, el("td", {}, p.source + " → " + p.target), el("td", { class: "num" }, p.k.toExponential(3) + (p.extrapolated ? " (extrapolated)" : "")), el("td", { class: "num hint" }, p.k_lo != null ? p.k_lo.toExponential(2) + " – " + p.k_hi.toExponential(2) : "–"))));
+    box.append(el("div", { class: "hint" }, el("b", {}, "Predicted at T = " + ts.at.T), " from the fits"), ptab);
+    const g = (ts.at.fe.groups || []);
+    if (g.length) { const t2 = el("table", {}, el("tr", {}, el("th", {}, "state"), el("th", {}, "F (k_BT)"))); g.forEach(gr => gr.states.forEach(n => t2.append(el("tr", {}, el("td", {}, n), el("td", { class: "num" }, fF(gr.F[n], gr.F_err && gr.F_err[n]) + (ts.at.fe.complete ? "" : " *")))))); box.append(t2); }
+  }
+  return box;
 }
 // ---------- free energy of the states from the rates (state_network.py): -k_BT ln p of the stationary populations
 let STATE_FE = null;
@@ -1995,9 +2072,10 @@ function linePlot(o) {
   const clip = v => Math.max(T, Math.min(T + ph, v));
   o.series.forEach(sr => {
     let seg = [];
-    const flush = () => { if (seg.length > 1) g.append(svgEl("polyline", { points: seg.join(" "), fill: "none", stroke: sr.color, "stroke-width": sr.width || 1.3, "stroke-dasharray": sr.dash || "" })); else if (seg.length === 1) { const [cx, cy] = seg[0].split(","); g.append(svgEl("circle", { cx, cy, r: 1.8, fill: sr.color })); } seg = []; };
-    sr.pts.forEach(p => { if (ok(p) && p[0] >= x0 - 1e-12 && p[0] <= x1 + 1e-12) { seg.push(X(p[0]).toFixed(1) + "," + clip(Y(p[1])).toFixed(1)); if (sr.dots) g.append(svgEl("circle", { cx: X(p[0]), cy: Y(p[1]), r: 1.8, fill: sr.color })); } else flush(); });
+    const flush = () => { if (seg.length > 1 && !sr.noline) g.append(svgEl("polyline", { points: seg.join(" "), fill: "none", stroke: sr.color, "stroke-width": sr.width || 1.3, "stroke-dasharray": sr.dash || "" })); else if (seg.length === 1) { const [cx, cy] = seg[0].split(","); g.append(svgEl("circle", { cx, cy, r: 1.8, fill: sr.color })); } seg = []; };
+    sr.pts.forEach(p => { if (ok(p) && p[0] >= x0 - 1e-12 && p[0] <= x1 + 1e-12) { seg.push(X(p[0]).toFixed(1) + "," + clip(Y(p[1])).toFixed(1)); if (sr.dots) g.append(svgEl("circle", { cx: X(p[0]), cy: Y(p[1]), r: sr.r || 1.8, fill: sr.color })); } else flush(); });
     flush();
+    (sr.bars || []).forEach(([x, lo, hi]) => { if (!(x >= x0 && x <= x1) || !(hi > lo) || (o.logy && !(lo > 0))) return; g.append(svgEl("line", { x1: X(x), x2: X(x), y1: clip(Y(lo)), y2: clip(Y(hi)), stroke: sr.color, "stroke-width": 1 })); });
   });
   (o.hlines || []).forEach(h => { if (h.y === null || h.y === undefined || (o.logy && h.y <= 0)) return; const py = Y(h.y); g.append(svgEl("line", { x1: L, x2: L + pw, y1: py, y2: py, stroke: h.color || "#111827", "stroke-dasharray": h.dash || "4 3" })); if (h.label) g.append(svgEl("text", { x: L + pw - 3, y: py - 3, "text-anchor": "end", class: "nm" }, h.label)); });
   let lastX = -1e9, lift = 0;

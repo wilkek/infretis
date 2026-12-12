@@ -51,8 +51,10 @@ def _wls(x: np.ndarray, y: np.ndarray, sy: Optional[np.ndarray], scale_by_chi2: 
 
 
 def fit(T: Sequence[float], k: Sequence[float], sigma: Optional[Sequence[Optional[float]]] = None,
-        scale_by_chi2: bool = True) -> Dict[str, Any]:
-    """Arrhenius fit of rates k(T) with optional absolute 1σ errors. Rates must be > 0."""
+        scale_by_chi2: bool = True, kb: float = KB) -> Dict[str, Any]:
+    """Arrhenius fit of rates k(T) with optional absolute 1σ errors. Rates must be > 0.
+    ``kb``: Boltzmann constant in energy / temperature unit (default eV/K; 1 for reduced units, then E_a is
+    E_a/k_B in the temperature unit)."""
     T = np.asarray(T, dtype=float)
     k = np.asarray(k, dtype=float)
     if np.any(k <= 0) or np.any(T <= 0):
@@ -60,17 +62,17 @@ def fit(T: Sequence[float], k: Sequence[float], sigma: Optional[Sequence[Optiona
     sy = None
     if sigma is not None and all(s is not None and s > 0 for s in sigma):
         sy = np.asarray(sigma, dtype=float) / k
-    r = _wls(1.0 / (KB * T), np.log(k), sy, scale_by_chi2)
+    r = _wls(1.0 / (kb * T), np.log(k), sy, scale_by_chi2)
     cov = r["cov"]
     return {"Ea": -r["b"], "Ea_err": float(np.sqrt(cov[1, 1])), "lnk0": r["a"], "lnk0_err": float(np.sqrt(cov[0, 0])),
             "k0": float(np.exp(r["a"])), "cov_lnk0_Ea": float(-cov[0, 1]), "r2": r["r2"], "chi2_red": r["chi2_red"],
-            "n": r["n"], "T_range": [float(T.min()), float(T.max())], "weighted": sy is not None,
+            "n": r["n"], "T_range": [float(T.min()), float(T.max())], "weighted": sy is not None, "kb": kb,
             "_cov": cov.tolist()}
 
 
 def predict(f: Dict[str, Any], T: float) -> Dict[str, Any]:
     """Rate at temperature T from a fit, with log-normal 1σ band and whether T is an extrapolation."""
-    x = 1.0 / (KB * float(T))
+    x = 1.0 / (f.get("kb", KB) * float(T))
     lnk = f["lnk0"] - f["Ea"] * x
     cov = np.asarray(f["_cov"])
     J = np.array([1.0, x])                 # d lnk / d(a, b), b = −E_a

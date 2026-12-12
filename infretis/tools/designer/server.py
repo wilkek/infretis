@@ -658,6 +658,46 @@ def api_forget(body: Dict[str, Any]) -> Dict[str, Any]:
     return {"forgotten": body["project"]}
 
 
+def api_temperatures(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """The temperature series the open project belongs to: its members, and which one is open."""
+    from infretis.tools.designer import temperature as TS
+
+    wd = _workdir(gen.normalize(body["system"]), default_workdir)
+    if not os.path.isfile(os.path.join(wd, "system.json")):
+        return {"members": [], "base": None, "open": wd}
+    base = TS.base_of(wd)
+    try:
+        ms = TS.members(base)
+    except ValueError as err:
+        return {"members": [], "base": base, "open": wd, "problem": str(err)}
+    for m in ms:
+        tdir = os.path.join(m["workdir"], "transitions")
+        m["runs"] = len([d for d in os.listdir(tdir) if os.path.isfile(os.path.join(tdir, d, "infretis.toml"))]) \
+            if os.path.isdir(tdir) else 0
+        m["open"] = os.path.realpath(m["workdir"]) == os.path.realpath(wd)
+    sysb = json.load(open(os.path.join(base, "system.json"), encoding="utf-8"))
+    return {"members": ms, "base": base, "open": wd, "kelvin": TS.kelvin(sysb),
+            "T_unit": "K" if TS.kelvin(sysb) else "reduced units"}
+
+
+def api_add_temperatures(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    from infretis.tools.designer import temperature as TS
+
+    wd = _workdir(gen.normalize(body["system"]), default_workdir)
+    if not os.path.isfile(os.path.join(wd, "system.json")):
+        raise ValueError("save the project first (its system.json is copied for every temperature)")
+    return {"made": TS.add_members(TS.base_of(wd), [float(x) for x in body.get("temperatures") or []])}
+
+
+def api_temperature_series(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Rates per arrow and temperature, Arrhenius fits, free energies per temperature, prediction at body['at']."""
+    from infretis.tools.designer import temperature as TS
+
+    wd = _workdir(gen.normalize(body["system"]), default_workdir)
+    at = body.get("at")
+    return json_safe(TS.series(TS.base_of(wd), float(at) if at not in (None, "") else None))
+
+
 def api_adjust_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """Change the infinit rounds still to come and maxlength of a stopped or failed run (RETIS sheet).
 
@@ -1218,6 +1258,12 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_retis_page(body, self.workdir, progress), "retis_page")})
                 else:
                     self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
+            elif self.path == "/api/temperatures":
+                self._json(HTTPStatus.OK, api_temperatures(body, self.workdir))
+            elif self.path == "/api/add_temperatures":
+                self._json(HTTPStatus.OK, api_add_temperatures(body, self.workdir))
+            elif self.path == "/api/temperature_series":
+                self._json(HTTPStatus.OK, api_temperature_series(body, self.workdir))
             elif self.path == "/api/home":
                 self._json(HTTPStatus.OK, api_home(self.workdir))
             elif self.path == "/api/start":
