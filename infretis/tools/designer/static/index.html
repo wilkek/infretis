@@ -312,10 +312,10 @@
   section.canvas { container-type:size; }
   @container (max-width: 760px) { .legend .keys { display:none; } }
   @container (max-height: 420px) { .legend { display:none; } }
-  /* the legend comes out of the paperclip at the bottom left as a speech bubble; a click on the clip opens or
+  /* the legend comes out of the paperclip at the bottom left as a speech bubble to its right; a click on the clip opens or
      closes it (remembered in localStorage) */
-  .legend { bottom:58px; transform-origin:18px calc(100% + 34px); transition:transform .2s ease, opacity .2s ease, visibility 0s linear 0s; }
-  .legend::after { content:""; position:absolute; left:18px; bottom:-7px; width:12px; height:12px; background:#fff; border-right:1px solid var(--line); border-bottom:1px solid var(--line); transform:rotate(45deg); }
+  .legend { left:60px; bottom:8px; max-width:min(640px, calc(100% - 350px)); min-width:min(300px, calc(100% - 80px)); transform-origin:-30px calc(100% - 21px); transition:transform .2s ease, opacity .2s ease, visibility 0s linear 0s; }
+  .legend::after { content:""; position:absolute; left:-7px; bottom:15px; width:12px; height:12px; background:#fff; border-left:1px solid var(--line); border-bottom:1px solid var(--line); transform:rotate(45deg); }
   body.legend-folded .legend { opacity:0; transform:scale(.12); visibility:hidden; pointer-events:none; transition:transform .2s ease, opacity .2s ease, visibility 0s linear .2s; }
   .legend-clip { position:absolute; left:8px; bottom:8px; z-index:3; width:42px; height:42px; padding:0; border-radius:50%; display:flex; align-items:center; justify-content:center; background:rgba(255,255,255,.92); border:1px solid var(--line); box-shadow:var(--shadow-sm); }
   .legend-clip svg { width:24px; height:30px; }
@@ -433,7 +433,8 @@ const svgNS = "http://www.w3.org/2000/svg";
 let ENGINES = {}, DEFAULTS = {}, PARTITIONS = [], SETTINGS_HELP = {};
 let sys = { name: "", workdir: "", engine: { class: "ase", settings: {}, files: {} }, settings: {}, states: [], transitions: [] };
 let selected = null;      // {type:"state"|"edge", id}
-let ZOOM = +(localStorage.getItem("designer.zoom") || 0) || 0.85;   // canvas zoom (viewBox), a bit out by default
+let ZOOM = +(localStorage.getItem("designer.zoom") || 0) || 0.85;
+let VIEW_TOP = 0;   // svg units above y = 0 in view: the toolbar covers the top of the canvas, the drawing starts below it   // canvas zoom (viewBox), a bit out by default
 let multi = [];           // ids of several states selected with the lasso (moved and deleted together)
 function selectedStates() { return multi.length ? multi.map(stateById).filter(Boolean) : (selected && selected.type === "state" ? [stateById(selected.id)].filter(Boolean) : []); }
 let mode = "select";      // select | connect | connect2
@@ -686,7 +687,7 @@ function draw() {
   if (!sys.states.length) {
     const w = ($("#svg").clientWidth || 800) / ZOOM, h = ($("#svg").clientHeight || 500) / ZOOM;
     [["Draw the rate scheme here", 0], ["1. drop the structure file of every (meta)stable state here (or + State and upload it)", 26], ["2. + Arrow from the start state to the end state: one arrow = one RETIS run", 48], ["3. detect the order parameter of every arrow, then Generate runs", 70]].forEach(([txt, dy], i) => {
-      const tx = document.createElementNS(svgNS, "text"); tx.setAttribute("x", w / 2); tx.setAttribute("y", h / 2 - 40 + dy); tx.setAttribute("text-anchor", "middle"); tx.setAttribute("class", "placeholder"); if (i) tx.setAttribute("font-size", "13"); tx.textContent = txt; ph.append(tx);
+      const tx = document.createElementNS(svgNS, "text"); tx.setAttribute("x", w / 2); tx.setAttribute("y", (h - VIEW_TOP) / 2 - 40 + dy); tx.setAttribute("text-anchor", "middle"); tx.setAttribute("class", "placeholder"); if (i) tx.setAttribute("font-size", "13"); tx.textContent = txt; ph.append(tx);
     });
   }
   sys.transitions.forEach(t => {
@@ -2121,11 +2122,18 @@ try { setLegendFolded(localStorage.getItem("designer.legendFolded") === "1", fal
   img.onload = () => { const b = $("#legend-clip"); b.innerHTML = ""; b.append(img); b.style.borderRadius = "10px"; };
   img.src = "/legend_icon"; })();
 $("#fold-right").onclick = () => toggleFold("designer.foldRight");
+// height (px) of the canvas top that the toolbar covers (it wraps onto more lines in a narrow window)
+function toolbarInset() {
+  const tb = $(".toolbar"), svg = $("#svg");
+  if (!tb || !tb.offsetParent || !svg) return 0;
+  return Math.max(0, tb.getBoundingClientRect().bottom - svg.getBoundingClientRect().top + 8);
+}
 function applyZoom() {
   const svg = $("#svg"), w = svg.clientWidth, h = svg.clientHeight;
   $("#zoom-val").textContent = Math.round(ZOOM * 100) + "%";
   if (!w || !h) return;
-  svg.setAttribute("viewBox", "0 0 " + (w / ZOOM).toFixed(1) + " " + (h / ZOOM).toFixed(1));
+  VIEW_TOP = toolbarInset() / ZOOM;
+  svg.setAttribute("viewBox", "0 " + (-VIEW_TOP).toFixed(1) + " " + (w / ZOOM).toFixed(1) + " " + (h / ZOOM).toFixed(1));
   if (!sys.states.length) draw();   // the hint text sits in the middle of the view
 }
 function setZoom(z) { ZOOM = Math.min(2.5, Math.max(0.3, Math.round(z * 100) / 100)); localStorage.setItem("designer.zoom", String(ZOOM)); applyZoom(); }
@@ -2133,13 +2141,13 @@ function setZoom(z) { ZOOM = Math.min(2.5, Math.max(0.3, Math.round(z * 100) / 1
 function fitZoom() {
   const svg = $("#svg"), w = svg.clientWidth, h = svg.clientHeight; if (!w || !h || !sys.states.length) return;
   const mx = Math.max(...sys.states.map(s => s.x + boxW(s) / 2)) + 50, my = Math.max(...sys.states.map(s => s.y + 34)) + 90;
-  setZoom(Math.min(w / mx, h / my, 1.5));
+  setZoom(Math.min(w / mx, (h - toolbarInset()) / my, 1.5));
 }
 $("#zoom-in").onclick = () => setZoom(ZOOM * 1.15);
 $("#zoom-out").onclick = () => setZoom(ZOOM / 1.15);
 $("#zoom-fit").onclick = fitZoom;
 $("section.canvas").addEventListener("wheel", ev => { if (!ev.ctrlKey) return; ev.preventDefault(); setZoom(ZOOM * (ev.deltaY < 0 ? 1.1 : 1 / 1.1)); }, { passive: false });
-if (window.ResizeObserver) new ResizeObserver(() => applyZoom()).observe($("#svg")); else window.addEventListener("resize", applyZoom);
+if (window.ResizeObserver) { const ro = new ResizeObserver(() => applyZoom()); ro.observe($("#svg")); ro.observe($(".toolbar")); } else window.addEventListener("resize", applyZoom);
 applyFolds();
 $("#engine").addEventListener("change", renderSteps);
 document.addEventListener("change", ev => { if (ev.target.closest && ev.target.closest("aside.left")) renderSteps(); });
