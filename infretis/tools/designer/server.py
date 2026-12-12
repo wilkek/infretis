@@ -712,6 +712,27 @@ def api_arrhenius_plot(body: Dict[str, Any], default_workdir: str) -> Dict[str, 
     return {**AP.save(ts, base, at), "workdir": base}
 
 
+def restart_self(delay: float = 0.5) -> None:
+    """Replace this server process by a fresh one with the same arguments (same pid, so ``infretissimo status``
+    stays right): the newest code is loaded, as with ``infretissimo encore``. Background jobs of the designer
+    (analysis, generate) are cut off; the SLURM jobs of the runs go on."""
+    def _go():
+        time.sleep(delay)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        argv = list(getattr(sys, "orig_argv", []) or [sys.executable] + sys.argv)
+        print(f"===== restart in place {time.strftime('%Y-%m-%d %H:%M:%S')} (button) =====", flush=True)
+        os.execv(sys.executable, [sys.executable] + argv[1:])
+    threading.Thread(target=_go, daemon=True).start()
+
+
+def api_restart_server() -> Dict[str, Any]:
+    with JOBS_LOCK:
+        running = [j.get("label") for j in JOBS.values() if not j.get("done")]
+    restart_self()
+    return {"restarting": True, "pid": os.getpid(), "cut_off": running}
+
+
 PLOT_TYPES = {".pdf": "application/pdf", ".png": "image/png", ".svg": "image/svg+xml", ".csv": "text/csv"}
 
 
@@ -1307,6 +1328,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, api_add_temperatures(body, self.workdir))
             elif self.path == "/api/temperature_series":
                 self._json(HTTPStatus.OK, api_temperature_series(body, self.workdir))
+            elif self.path == "/api/restart_server":
+                self._json(HTTPStatus.OK, api_restart_server())
             elif self.path == "/api/arrhenius_plot":
                 self._json(HTTPStatus.OK, api_arrhenius_plot(body, self.workdir))
             elif self.path == "/api/home":

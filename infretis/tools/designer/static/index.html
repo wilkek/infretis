@@ -371,7 +371,8 @@
   <input type="text" id="workdir" placeholder="work directory" size="30" title="where system.json and the run directories go; follows the project name, or type any folder">
   <span id="workdir-info" class="hint"></span>
   <button id="btn-load" title="load system.json from the work directory">Load</button>
-  <button id="btn-save" title="save the drawing and settings as system.json in the work directory">Save</button>
+  <button id="btn-restart-server" title="restart the designer server with the newest code (as infretissimo encore); the SLURM jobs of the runs go on, the page reloads by itself">⟳ Server</button>
+  <span id="save-state" class="hint" title="everything is saved by itself as system.json in the project folder, about a second after a change (Ctrl+S: at once)"></span>
   <span style="flex:1"></span>
   <button id="btn-auto" title="pick an order parameter for every arrow without one">Detect all order parameters</button>
   <span class="split"><button id="btn-generate" class="primary" title="write the folders: md/<state>/ (an MD job per state) and one run directory per arrow">Generate runs</button><button id="btn-regen" class="primary" title="Regenerate: apply updated settings to runs that have started, start runs anew, or write the state MDs anew">▾</button>
@@ -883,7 +884,7 @@ function draw() {
 }
 // keyboard: Delete removes the selection, Escape leaves a tool / clears the selection
 window.addEventListener("keydown", ev => {
-  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") { ev.preventDefault(); $("#btn-save").onclick(); return; }   // Ctrl+S saves (also from an input)
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "s") { ev.preventDefault(); commitProjectName(true); return; }   // Ctrl+S saves (also from an input)
   const tag = (ev.target.tagName || "").toLowerCase(); if (tag === "input" || tag === "textarea" || tag === "select") return;
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z") { ev.preventDefault(); if (ev.shiftKey) redo(); else undo(); return; }
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "y") { ev.preventDefault(); redo(); return; }
@@ -966,11 +967,12 @@ $("#files-up").onclick = () => { if (filesParent) listFiles(filesParent); };
 // a folder double-clicked in the file browser becomes the project: its name is the project name, its parent
 // the place where a new project name makes a sibling folder; system.json in it is loaded, else its toml / engine files are read
 async function openProject(dir) {
+  SAVE_DIR = null;   // nothing is saved while the other project is read in
   const name = dir.replace(/\/+$/, "").split("/").pop(); projectParent = dir.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
   $("#sysname").value = name; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo();
   const r = await api("/api/system?workdir=" + encodeURIComponent(dir));
-  if (r.system) { await $("#btn-load").onclick(); $("#sysname").value = name; sys.name = name; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo(); }   // the folder names the project, whatever name its system.json carries
-  else { log("project folder " + dir + " (no system.json yet: Save / Generate write into it)", "ok"); await autoRead(dir, false); renderEngineForm(); renderTomlInfo(); renderSteps(); }
+  if (r.system) { await $("#btn-load").onclick(); $("#sysname").value = name; sys.name = name; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo(); markSaved(dir); }   // the folder names the project, whatever name its system.json carries
+  else { SAVE_DIR = dir; LAST_SAVED = null; log("project folder " + dir + ": everything is saved there by itself", "ok"); await autoRead(dir, false); renderEngineForm(); renderTomlInfo(); renderSteps(); }
   listFiles(dir); rememberHere();
 }
 $("#files-refresh").onclick = () => listFiles(filesDir);
@@ -996,7 +998,7 @@ function workdirInfo() {
   clearTimeout(wdTimer);
   wdTimer = setTimeout(async () => {
     const wd = $("#workdir").value; const info = $("#workdir-info"); if (!wd) { info.textContent = ""; return; }
-    try { const r = await api("/api/files?dir=" + encodeURIComponent(wd)); info.textContent = wd === BASE ? "give a project name: it becomes a folder here (new, or an existing one to write into)" : !r.exists ? "new folder: Save / Generate create it with everything as drawn (clone of what is loaded)" : r.files.some(f => f.name === "system.json") ? "existing project: Load opens it, Save / Generate write into it" : "existing folder: Save / Generate write into it"; }
+    try { const r = await api("/api/files?dir=" + encodeURIComponent(wd)); info.textContent = wd === BASE ? "give a project name: it becomes a folder here (new, or an existing one to write into)" : (wd === SAVE_DIR ? "the project folder: everything is saved here by itself" : !r.exists ? "new folder: press Enter to make it, with everything as drawn (a copy of what is open)" : r.files.some(f => f.name === "system.json") ? "existing project: Load opens it; Enter writes this drawing over it (asks first)" : "existing folder: press Enter to save the project into it"); }
     catch (e) { info.textContent = ""; }
   }, 250);
 }
@@ -1243,7 +1245,8 @@ function hopsRow(t) {
   });
   return box;
 }
-async function saveQuiet() { if (!($("#sysname").value.trim() || ($("#workdir").value && $("#workdir").value !== BASE))) return; sync(); try { await api("/api/system", { system: sys }); } catch (e) { log(e.message, "bad"); } }
+async function saveQuiet() { return autoSaveNow(); }
+async function saveQuietOld() { if (!($("#sysname").value.trim() || ($("#workdir").value && $("#workdir").value !== BASE))) return; sync(); try { await api("/api/system", { system: sys }); } catch (e) { log(e.message, "bad"); } }
 function renderEditor() {
   const box = $("#inspector"); box.innerHTML = "";
   if (multi.length > 1) {
@@ -1351,7 +1354,60 @@ function renderEditor() {
 }
 
 // ---------- header actions
-$("#btn-save").onclick = async () => { if (!needName()) return; sync(); busy(true, "saving"); try { const r = await api("/api/system", { system: sys }); log("saved " + r.saved, "ok"); listFiles(filesDir); workdirInfo(); } catch (e) { log(e.message, "bad"); } busy(false); };
+// ---------- autosave: system.json is written by itself about a second after every change (drawing, settings,
+// engine, order parameters). SAVE_DIR is the project folder it goes to: set when a project is opened or when a
+// typed project name / folder is committed (Enter or leaving the field), never while typing. A folder that
+// already holds another project's system.json is only written after a yes.
+let SAVE_DIR = null, LAST_SAVED = null, PENDING_SNAP = null, SAVING = false;
+function saveSnap() { const c = JSON.parse(JSON.stringify(sys)); delete c.name; delete c.workdir; return JSON.stringify(c); }
+function saveStateText(text, cls) { const s = $("#save-state"); if (s) { s.textContent = text; s.className = "hint " + (cls || ""); } }
+function markSaved(dir) { SAVE_DIR = dir; LAST_SAVED = saveSnap(); PENDING_SNAP = null; saveStateText("saved ✓ " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }), "ok"); }
+async function autoSaveNow() {
+  if (!SAVE_DIR || SAVING) return;
+  SAVING = true; saveStateText("saving…");
+  const snap = saveSnap();
+  try {
+    const body = JSON.parse(JSON.stringify(sys)); body.workdir = SAVE_DIR; body.name = SAVE_DIR.replace(/\/+$/, "").split("/").pop();
+    await api("/api/system", { system: body });
+    LAST_SAVED = snap; PENDING_SNAP = null;
+    saveStateText("saved ✓ " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }), "ok");
+  } catch (e) { saveStateText("not saved: " + e.message.split("\n")[0], "bad"); }
+  SAVING = false;
+}
+setInterval(() => {   // save once a change has settled (the same state at two checks in a row), not during a drag
+  if (!SAVE_DIR) { saveStateText(sys.states.length || sys.transitions.length ? "not saved yet: give the project a name (Enter)" : "", "warn"); return; }
+  if (BUSY || SAVING || drag || skipDragging) return;
+  const snap = saveSnap(); if (snap === LAST_SAVED) return;
+  if (snap !== PENDING_SNAP) { PENDING_SNAP = snap; saveStateText("changed…"); return; }
+  autoSaveNow();
+}, 700);
+// a typed project name or folder becomes the save folder when it is committed (Enter, leaving the field, Ctrl+S)
+async function commitProjectName(now) {
+  const wd = $("#workdir").value.trim();
+  if (!wd || (wd === BASE && !$("#sysname").value.trim())) { if (now) needName(); return; }   // the start folder itself only by name
+  if (wd !== SAVE_DIR) {
+    try {
+      const r = await api("/api/system?workdir=" + encodeURIComponent(wd));
+      if (r.system && !confirm(wd + " already holds a project (system.json). Write this drawing over it?")) { log("not saved into " + wd + ": it holds another project", "warn"); return; }
+    } catch (e) { /* a new folder */ }
+    sync(); SAVE_DIR = wd; LAST_SAVED = null; await autoSaveNow(); listFiles(filesDir); workdirInfo(); rememberHere(); log("project folder " + wd + ": everything is saved there by itself", "ok");
+  } else if (now) await autoSaveNow();
+}
+$("#sysname").addEventListener("change", () => commitProjectName(false));
+// restart the server in place (newest code); unsaved changes are saved first, then the page waits and reloads
+$("#btn-restart-server").onclick = async () => {
+  if (!confirm("Restart the designer server with the newest code?\n\nThe SLURM jobs of the runs go on. Analyses or Generate still running in the designer are cut off. The page reloads by itself.")) return;
+  if (SAVE_DIR && saveSnap() !== LAST_SAVED) await autoSaveNow();
+  let r; try { r = await api("/api/restart_server", {}); } catch (e) { log("restart: " + e.message.split("\n")[0], "bad"); return; }
+  busy(true, "restarting the server" + (r.cut_off && r.cut_off.length ? " (cut off: " + r.cut_off.join(", ") + ")" : ""));
+  await new Promise(res => setTimeout(res, 1500));
+  for (let i = 0; i < 60; i++) {
+    try { const x = await fetch("/api/engines", { cache: "no-store" }); if (x.ok) { location.reload(); return; } } catch (e) { /* still starting */ }
+    await new Promise(res => setTimeout(res, 1000));
+  }
+  busy(false); log("the server did not come back within a minute: infretissimo status / log", "bad");
+};
+$("#workdir").addEventListener("change", () => commitProjectName(false));
 // ---------- λ statistics of the state MD (per run: its order parameter on the MD of each of its states)
 let MDSTATS = {};          // run name -> {transition, keys: {a, b0, ...: {state_id, trace, hist, p5..p95}}, interfaces, proposed}
 const MDCOL = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c", "#0891b2"];
@@ -1578,9 +1634,9 @@ $("#btn-md").onclick = async () => {
   } catch (e) { log(e.message, "bad"); }
   busy(false); await refreshAll(); renderInspector();
 };
-$("#btn-load").onclick = async () => { busy(true, "loading"); try { const r = await api("/api/system?workdir=" + encodeURIComponent($("#workdir").value)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("loaded " + r.workdir + " — type a new project name to continue in a new folder (everything is kept)", "ok"); workdirInfo(); await refreshAll(); } } catch (e) { log(e.message, "bad"); } busy(false); };
+$("#btn-load").onclick = async () => { SAVE_DIR = null; busy(true, "loading"); try { const r = await api("/api/system?workdir=" + encodeURIComponent($("#workdir").value)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("loaded " + r.workdir + " — type a new project name to continue in a new folder (everything is kept)", "ok"); workdirInfo(); await refreshAll(); } } catch (e) { log(e.message, "bad"); } busy(false); };
 $("#btn-auto").onclick = async () => { sync(); busy(true, "detecting order parameters"); try { const r = await api("/api/auto", { system: sys }); sys = r.system; resetUndo(); log("order parameters chosen for " + r.chosen.length + " transitions", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); draw(); renderInspector(); };
-$("#btn-generate").onclick = async () => { if (!needName()) return; sync(); busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
+$("#btn-generate").onclick = async () => { if (!needName()) return; sync(); busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; markSaved(sys.workdir || $("#workdir").value); log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
 $("#btn-submit").onclick = async () => {
   if (!needName()) return; sync(); busy(true, "checking the jobs");
   const show = r => Object.entries(r).filter(([k]) => k !== "_new").map(([k, v]) => k + ": " + v).join("\n");
@@ -2540,7 +2596,7 @@ function summaryTable(pg) {
   row("rate", sm.rate ? sm.rate.toExponential(3) + " / phase point" + (pg.dt ? " = " + (sm.rate / pg.dt).toExponential(3) + " / " + pg.time_unit : "") : "0 so far", re.rate);
   return tb;
 }
-function needName() { if ($("#sysname").value.trim() || ($("#workdir").value && $("#workdir").value !== BASE)) return true; log("give a project name first (it becomes the folder the runs go to)", "warn"); $("#sysname").focus(); return false; }
+function needName() { if ($("#sysname").value.trim() || ($("#workdir").value && $("#workdir").value !== BASE)) return true; log("give a project name first (it becomes the folder the runs go to; Enter saves it there)", "warn"); $("#sysname").focus(); return false; }
 function sync() { sys.name = $("#sysname").value; sys.workdir = $("#workdir").value; }
 
 (async () => {
@@ -2610,11 +2666,13 @@ async function openRecent(path) {
   REMEMBER_ON = true; rememberHere(); busy(false);
 }
 function newProject(name, folder) {
+  SAVE_DIR = null; LAST_SAVED = null;
   sys = { name: "", workdir: "", engine: { class: "ase", settings: {}, files: {} }, settings: {}, states: [], transitions: [] };
   resetUndo(); STATUS = {}; RATES = {}; MD = {}; MDSTATS = {}; STATE_FE = null; RETIS_TAB = null; MD_TAB = null;
   projectParent = folder.replace(/\/+$/, "") || BASE; autoWorkdir = null; $("#workdir").value = projectParent; $("#sysname").value = name; sys.name = name;
   projectFolder(); listFiles(projectParent); renderEngineForm(); renderTomlInfo(); select(null); showPage("scheme"); draw(); renderInspector(); updateRunButtons(); renderSteps();
-  log("new project " + name + " in " + $("#workdir").value + ": pick the engine, draw the states and arrows (Save writes system.json)", "ok");
+  log("new project " + name + " in " + $("#workdir").value + ": pick the engine, draw the states and arrows (saved there by itself)", "ok");
+  commitProjectName(true);
 }
 async function showHome(reason) {
   let h; try { h = await api("/api/home", {}); } catch (e) { log(e.message, "bad"); return; }
@@ -2641,7 +2699,7 @@ async function showHome(reason) {
   const make = el("button", { class: "primary", onclick: () => { const n = nm.value.trim(); if (!n) { nm.focus(); return; } close(); newProject(n, fd.value.trim() || h.base); } }, "Create");
   nm.onkeydown = ev => { if (ev.key === "Enter") make.onclick(); };
   dlg.append(el("h3", {}, "New project"), el("div", { class: "row" }, nm, el("span", { class: "hint" }, "in"), fd, make),
-    el("div", { class: "hint" }, "Its folder is <folder>/<name>; it is created when you Save or Generate."));
+    el("div", { class: "hint" }, "Its folder is <folder>/<name>; it is made at once, and everything is saved there by itself."));
   // open any folder
   const op = el("input", { type: "text", size: 72, placeholder: "/path/to/a/project/folder" });
   const go = el("button", { onclick: async () => { const p = op.value.trim(); if (!p) { op.focus(); return; } close(); await openRecent(p); } }, "Open");
