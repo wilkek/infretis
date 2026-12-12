@@ -115,6 +115,20 @@ One module, `network.py`, used by the Rates page for every project type. **Done 
 - Later: rate from network to network (e.g. effective A→C rate through intermediates), kMC
   cross-check.
 
+### 2.1 Rates page view clean-up (user feedback 2026-12-12, not started)
+
+- The network drawing on the Rates page is cluttered: labels (rates, F, errors) overlap
+  each other and the arrows. Place labels so they do not overlap (offset along/away from
+  the arrow, collision check, smaller secondary text, details on hover/click).
+- Arrows without a rate: show no "0" (leave the arrow unlabelled or dashed/grey).
+- A nicer free-energy display than numbers in the state boxes, for example a free-energy
+  landscape/level diagram: states as horizontal levels at their F (± error band),
+  connected through the barriers.
+- Show barriers, not only states: an effective barrier per arrow from the rate,
+  ΔF‡_ij = −k_BT ln(k_ij / k_0) (k_0 chosen/explained, e.g. from the TST prefactor or
+  relative to the fastest arrow), or with a temperature series the Arrhenius E_a per
+  arrow (3b); drawn as the tops between levels in the diagram above.
+
 ## 3. Temperature series + Arrhenius (module `temperature`)
 
 Not a separate page: the **Rates page gets a temperature axis**.
@@ -233,6 +247,7 @@ Tests: `test/tools/designer/test_modules.py` (18 tests; the whole designer suite
 | 3a | `arrhenius.py` (fits, extrapolation, branching) | done |
 | 1b | landing page + Home button + module switches in `server.py` / `index.html` | landing page (recent projects with facts, new project, open a folder, forget), ⌂ Home, remembered project/page/run/state done; module switches come with the first module (3b); templates (oxDNA / crystal) later |
 | 2b | Rates page uses `network.py` (populations, F, detailed balance) | done (`state_network.py`): F ± error per state in the panel and the state boxes, groups + pairwise ΔF + missing arrows while incomplete, detailed-balance check; MFPTs not shown yet |
+| 2c | Rates page view clean-up: no overlapping labels, no "0" rates, free-energy level diagram with barriers (§2.1) | noted 2026-12-12, not started |
 | 3b | temperature axis: generate per-T folders, selector, Arrhenius plots | done (`temperature.py`): 🌡 dialog adds temperatures, toolbar selector switches, Rates card: k(T) with error bars + weighted fit per arrow (E_a as E_a/k_B, in k_BT_base, eV for K), F of the states per T, prediction of rates and F at any T. Later: phases, branching-fraction fits on the page, state/background plots vs T, drawing edits synced to members |
 | 4 | CV cache + CV page + free energy | ready to start: [0-] weights available since the inftools upstream merge (fb0aa26) |
 | 5 | predictive power page | after 4, needs cv-profet location |
