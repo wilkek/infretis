@@ -66,6 +66,8 @@
       linear-gradient(90deg, rgba(0,0,0,.04) 1px, transparent 1px) 0 0/24px 24px,
       linear-gradient(rgba(0,0,0,.04) 1px, transparent 1px) 0 0/24px 24px; cursor:default; }
   section.canvas { position:relative; }
+  /* staff paper (the music theme): five lines per staff, a bar line per measure; toggled by ♫ in the toolbar */
+  svg#svg.staff { background: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20width%3D%22480%22%20height%3D%2296%22%3E%3Cg%20stroke%3D%22%23334155%22%20stroke-opacity%3D%220.13%22%20stroke-width%3D%221%22%3E%3Cline%20x1%3D%220%22%20x2%3D%22480%22%20y1%3D%2224.5%22%20y2%3D%2224.5%22/%3E%3Cline%20x1%3D%220%22%20x2%3D%22480%22%20y1%3D%2234.5%22%20y2%3D%2234.5%22/%3E%3Cline%20x1%3D%220%22%20x2%3D%22480%22%20y1%3D%2244.5%22%20y2%3D%2244.5%22/%3E%3Cline%20x1%3D%220%22%20x2%3D%22480%22%20y1%3D%2254.5%22%20y2%3D%2254.5%22/%3E%3Cline%20x1%3D%220%22%20x2%3D%22480%22%20y1%3D%2264.5%22%20y2%3D%2264.5%22/%3E%3Cline%20x1%3D%220.5%22%20x2%3D%220.5%22%20y1%3D%2224%22%20y2%3D%2264%22/%3E%3C/g%3E%3C/svg%3E") 0 0/480px 96px; }
   .toolbar { position:absolute; top:8px; left:8px; display:flex; gap:6px; background:rgba(255,255,255,.9); padding:6px; border-radius:6px; border:1px solid var(--line); }
   .toolbar button.active { background:#dbeafe; border-color:var(--accent); }
   .state rect { fill:#fff; stroke:#334155; stroke-width:1.5; rx:8; }
@@ -408,6 +410,7 @@
       <button id="tool-endstate" title="with an arrow selected: click further states to give the arrow more heads (one run that may end in any of them)">+ Arrow head</button>
       <button id="tool-delete">Delete</button>
       <button id="tool-undo" title="undo the last scheme edit (move, add, delete); Ctrl+Z, redo with Ctrl+Y" disabled>Undo</button>
+      <button id="tool-staff" title="staff paper: the drawing on music lines (on/off)">♫</button>
       <span class="hint" id="tool-hint">drag states; click to select</span>
     </div>
     <svg id="svg" xmlns="http://www.w3.org/2000/svg">
@@ -1688,11 +1691,13 @@ function activeCard(v) {
   const plotBox = el("div", {});
   const drawPlot = () => {
     plotBox.innerHTML = "";
-    const series = rows.filter(r => r.t).map(r => ({ pts: r.t.map((x, k) => [x, r.l[k]]), color: st.sel == null || st.sel === r.pn ? ensColor(r.ens, n) : "#d1d5db", width: st.sel === r.pn ? 2.4 : 1.1 }));
+    const top = r => { let k = 0; r.l.forEach((v, i) => { if (v > r.l[k]) k = i; }); return [r.t[k], r.l[k]]; };
+    const series = rows.filter(r => r.t && r.t.length).map(r => ({ pts: r.t.map((x, k) => [x, r.l[k]]), color: st.sel == null || st.sel === r.pn ? ensColor(r.ens, n) : "#d1d5db", width: st.sel === r.pn ? 2.4 : 1.1, notes: [top(r)] }));
     if (st.sel != null) series.sort((a, b) => (a.width > b.width) - (b.width > a.width));   // the chosen one on top
     plotBox.append(linePlot({ W: 920, H: 340, title: "λ along the active paths", subtitle: n + " ensembles" + (st.sel != null ? ` — path ${st.sel} highlighted (click its row again to clear)` : " — colour: [0-] blue … last ensemble red"),
       series, xlabel: "frame of the path (time step × " + (d.subcycles || "subcycles") + ")", ylabel: "λ",
-      hlines: (d.interfaces || []).map((y, k) => ({ y, color: k === 0 || k === d.interfaces.length - 1 ? "#64748b" : "#e5e7eb", dash: k === 0 || k === d.interfaces.length - 1 ? "4 3" : "" })) }));
+      // the interfaces are the lines of the staff (λ_A and λ_B drawn heavier), each path's highest λ is its note
+      hlines: (d.interfaces || []).map((y, k) => { const edge = k === 0 || k === d.interfaces.length - 1; return { y, color: edge ? "#334155" : "#94a3b8", width: edge ? 1.8 : 1, dash: "", label: k === 0 ? "λ_A" : k === d.interfaces.length - 1 ? "λ_B" : "" }; }) }));
   };
   drawPlot();
   const t = el("table", {}, el("tr", {}, ...["ensemble", "λ_i", "path", "frames", "λ min", "λ max", "start → end", "", "export"].map(x => el("th", {}, x))));
@@ -2134,14 +2139,19 @@ function linePlot(o) {
   if (o.ylabel) g.append(svgEl("text", { x: 11, y: T + ph / 2, "text-anchor": "middle", transform: `rotate(-90 11 ${T + ph / 2})` }, o.ylabel));
   let shade = null; if (o.skip) { shade = svgEl("rect", { x: L, y: T, width: 0, height: ph, fill: "#94a3b8", "fill-opacity": 0.2 }); g.append(shade); }
   const clip = v => Math.max(T, Math.min(T + ph, v));
+  // horizontal lines (interfaces, thresholds) behind the data
+  (o.hlines || []).forEach(h => { if (h.y === null || h.y === undefined || (o.logy && h.y <= 0)) return; const py = Y(h.y); g.append(svgEl("line", { x1: L, x2: L + pw, y1: py, y2: py, stroke: h.color || "#111827", "stroke-width": h.width || 1, "stroke-dasharray": h.dash === undefined ? "4 3" : h.dash })); if (h.label) g.append(svgEl("text", { x: L + pw - 3, y: py - 3, "text-anchor": "end", class: "nm" }, h.label)); });
   o.series.forEach(sr => {
     let seg = [];
     const flush = () => { if (seg.length > 1 && !sr.noline) g.append(svgEl("polyline", { points: seg.join(" "), fill: "none", stroke: sr.color, "stroke-width": sr.width || 1.3, "stroke-dasharray": sr.dash || "" })); else if (seg.length === 1) { const [cx, cy] = seg[0].split(","); g.append(svgEl("circle", { cx, cy, r: 1.8, fill: sr.color })); } seg = []; };
     sr.pts.forEach(p => { if (ok(p) && p[0] >= x0 - 1e-12 && p[0] <= x1 + 1e-12) { seg.push(X(p[0]).toFixed(1) + "," + clip(Y(p[1])).toFixed(1)); if (sr.dots) g.append(svgEl("circle", { cx: X(p[0]), cy: Y(p[1]), r: sr.r || 1.8, fill: sr.color })); } else flush(); });
     flush();
+    // note heads (music theme): a tilted filled oval with a stem, up when the note sits low in the plot, else down
+    (sr.notes || []).forEach(([x, y]) => { if (!(x >= x0 && x <= x1) || !ok([x, y])) return; const cx = X(x), cy = clip(Y(y)), up = cy > T + ph / 2;
+      g.append(svgEl("ellipse", { cx, cy, rx: 5.2, ry: 3.6, fill: sr.noteColor || sr.color, transform: `rotate(-22 ${cx} ${cy})` }));
+      g.append(svgEl("line", { x1: up ? cx + 4.8 : cx - 4.8, x2: up ? cx + 4.8 : cx - 4.8, y1: cy, y2: up ? cy - 26 : cy + 26, stroke: sr.noteColor || sr.color, "stroke-width": 1.2 })); });
     (sr.bars || []).forEach(([x, lo, hi]) => { if (!(x >= x0 && x <= x1) || !(hi > lo) || (o.logy && !(lo > 0))) return; g.append(svgEl("line", { x1: X(x), x2: X(x), y1: clip(Y(lo)), y2: clip(Y(hi)), stroke: sr.color, "stroke-width": 1 })); });
   });
-  (o.hlines || []).forEach(h => { if (h.y === null || h.y === undefined || (o.logy && h.y <= 0)) return; const py = Y(h.y); g.append(svgEl("line", { x1: L, x2: L + pw, y1: py, y2: py, stroke: h.color || "#111827", "stroke-dasharray": h.dash || "4 3" })); if (h.label) g.append(svgEl("text", { x: L + pw - 3, y: py - 3, "text-anchor": "end", class: "nm" }, h.label)); });
   let lastX = -1e9, lift = 0;
   (o.vlines || []).slice().sort((p, q) => p.x - q.x).forEach(v => { if (v.x === null || v.x === undefined || v.x < x0 || v.x > x1) return; const px = X(v.x); lift = px - lastX < 40 ? (lift ? 0 : 10) : 0; lastX = px; g.append(svgEl("line", { x1: px, x2: px, y1: T, y2: T + ph, stroke: v.color || "#111827", "stroke-dasharray": v.dash || "4 3" })); if (v.label) g.append(svgEl("text", { x: px + 2, y: T + 9 + lift, class: "nm" }, v.label)); });
   if (o.legend) { let ly = T + 10; o.series.filter(sr => sr.label).forEach(sr => { g.append(svgEl("line", { x1: L + pw - 90, x2: L + pw - 76, y1: ly - 3, y2: ly - 3, stroke: sr.color, "stroke-width": 2 })); g.append(svgEl("text", { x: L + pw - 72, y: ly, class: "nm" }, sr.label)); ly += 12; }); }
@@ -2599,6 +2609,10 @@ async function showHome(reason) {
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
 $("#btn-home").onclick = () => showHome();
+// staff paper behind the drawing (default on; remembered in the browser)
+function applyStaff() { const on = localStorage.getItem("designer.staff") !== "off"; $("#svg").classList.toggle("staff", on); $("#tool-staff").classList.toggle("on", on); }
+$("#tool-staff").onclick = () => { localStorage.setItem("designer.staff", localStorage.getItem("designer.staff") === "off" ? "on" : "off"); applyStaff(); };
+applyStaff();
 // work directory = <start folder>/<project name>: a new folder, or an existing one that is written into (Load opens its system.json)
 function projectFolder() {
   const wd = $("#workdir").value, sl = slug($("#sysname").value), root = projectParent || BASE;
