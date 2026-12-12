@@ -80,6 +80,8 @@
   .edge.selected path { stroke:var(--accent); stroke-width:3; }
   .edge.noop path { stroke-dasharray:6 4; }
   .edge text { font-size:11px; fill:#475569; pointer-events:none; }
+  .edge rect.lbox { fill:#fff; fill-opacity:.9; stroke:#cbd5e1; stroke-width:.8; }
+  .edge.selected rect.lbox { stroke:var(--accent); }
   .edge path.hit { stroke:transparent; stroke-width:14; }
   .edge path.trunk { stroke-width:3.5; }
   .edge.selected path.trunk { stroke-width:4.5; }
@@ -743,6 +745,26 @@ function rateText(info) {
   return r.per_time !== undefined ? `k = ${r.per_time.toExponential(2)} /${r.time_unit}` : `k = ${r.per_phase_point.toExponential(2)} /phase point`;
 }
 function bez(p, s) { const u = 1 - s; return { x: u * u * p.x1 + 2 * u * s * p.mx + s * s * p.x2, y: u * u * p.y1 + 2 * u * s * p.my + s * s * p.y2 }; }
+// the text of an arrow in a small light box on its outer side (the side it bends to), long text broken into
+// lines; the box keeps ``off`` px between its nearest edge and the arrow whatever the arrow's direction
+function wrapWords(text, maxc) {
+  const out = []; let cur = "";
+  String(text).split(/\s+/).forEach(w => { if (cur && (cur + " " + w).length > maxc) { out.push(cur); cur = w; } else cur = cur ? cur + " " + w : w; });
+  if (cur) out.push(cur); return out;
+}
+function sideText(g, path, s, items, off = 7) {
+  items = items.filter(l => l && l.text); if (!items.length) return;
+  const lines = items.flatMap(l => wrapWords(l.text, 26).map(text => ({ text, cls: l.cls })));
+  const lh = 14, pad = 5, cw = l => /\brate\b/.test(l.cls || "") && !/pending|off/.test(l.cls || "") ? 7.1 : 6.5;   // bold rate lines are wider
+  const w = Math.max(...lines.map(l => l.text.length * cw(l))) + 2 * pad, h = lines.length * lh + 2 * pad - 2;
+  const p = bez(path, s); let nx = -path.uy, ny = path.ux;
+  if (path.bend < 0 || (path.bend === 0 && ny > 0)) { nx = -nx; ny = -ny; }
+  const dist = off + Math.abs(nx) * w / 2 + Math.abs(ny) * h / 2, cx = p.x + nx * dist, cy = p.y + ny * dist;
+  const r = document.createElementNS(svgNS, "rect"); r.setAttribute("class", "lbox");
+  r.setAttribute("x", cx - w / 2); r.setAttribute("y", cy - h / 2); r.setAttribute("width", w); r.setAttribute("height", h); r.setAttribute("rx", 5);
+  g.append(r);
+  lines.forEach((l, k) => textAt(g, { x: cx, y: cy - h / 2 + pad + lh * (k + 0.5) - 1 }, l.text, l.cls));
+}
 function rateLabel(g, p, s, text, pending, cls) { if (text) textAt(g, labelPos(p, s, 13), text, "rate" + (pending ? " pending" : "") + (cls ? " " + cls : "")); }
 // point on the border of a state box (140 x 64) in the direction (ux, uy) from its centre
 // state boxes are as wide as their text (name, structure line), 150-260 px
@@ -756,6 +778,16 @@ function arrowPath(a, b, bend, insetA = true, insetB = true) {
   const x1 = p.x, y1 = p.y, x2 = q.x, y2 = q.y;
   const mx = (x1 + x2) / 2 - uy * bend, my = (y1 + y2) / 2 + ux * bend;
   return { d: `M${x1},${y1} Q${mx},${my} ${x2},${y2}`, mx, my, x1, y1, x2, y2, ux, uy, bend };
+}
+// every arrow head in the colour of its arrow (run state, selection): one marker per colour, made on first use
+function colorArrowHeads(root) {
+  const defs = $("#svg defs"), base = document.getElementById("arrow");
+  root.querySelectorAll("path[marker-end]").forEach(p => {
+    const c = getComputedStyle(p).stroke; if (!c || c === "none") return;
+    const id = "ah-" + c.replace(/[^0-9a-zA-Z]/g, "");
+    if (!document.getElementById(id)) { const m = base.cloneNode(true); m.id = id; m.querySelector("path").setAttribute("fill", c); defs.append(m); }
+    p.setAttribute("marker-end", "url(#" + id + ")");
+  });
 }
 // a point beside the arc at parameter s, ``off`` px on its outer (bent) side; for a straight line: above it
 function labelPos(path, s, off) {
@@ -795,18 +827,18 @@ function draw() {
       const p = document.createElementNS(svgNS, "path"); p.setAttribute("d", trunk.d); p.setAttribute("class", "trunk");
       const dot = document.createElementNS(svgNS, "circle"); dot.setAttribute("cx", fork.x); dot.setAttribute("cy", fork.y); dot.setAttribute("r", 5); dot.setAttribute("class", "fork");
       g.append(hit, p, dot);
-      labelAt = labelPos(trunk, 0.5, -12);   // op label below the trunk; the run tag above it
-      textAt(g, labelPos(trunk, 0.5, 12), "1 run \u2192 " + targets.length + " end states", "tag");
+      labelAt = trunk;   // the trunk carries the order parameter and the run tag, on its outer side
     }
     targets.forEach((tgt, k) => {
-      const path = multi ? arrowPath(fork, tgt, 10, false, true) : arrowPath(a, tgt, 18); const { d, mx, my } = path;
+      const path = multi ? arrowPath(fork, tgt, 10, false, true) : arrowPath(a, tgt, 28); const { d, mx, my } = path;
       const hit = document.createElementNS(svgNS, "path"); hit.setAttribute("d", d); hit.setAttribute("class", "hit");
       const p = document.createElementNS(svgNS, "path"); p.setAttribute("d", d); p.setAttribute("marker-end", marker);
       g.append(hit, p);
-      if (!multi) labelAt = labelPos(path, 0.45, 12);
-      // rate of this arrow from the last Status, written near its head; a run that does not give one shows why
+      // the text of an arrow is one block on its outer side (the side it bends to): the rate (or why there is
+      // none) next to the arrow, the order parameter beyond it; the reverse arrow bends the other way
+      const lines = [];
       const why = arrowNote(t, fwd);
-      if (why) rateLabel(g, path, 0.78, why[0], false, why[1]);
+      if (why) lines.push({ text: why[0], cls: "rate " + (why[1] || "") });
       else if (fwd) {
         let txt = rateText(fwd), pending = !(fwd.rate);
         if (fwd.rate && targets.length > 1) {   // branching run: the share of this end state
@@ -814,13 +846,16 @@ function draw() {
           if (f !== null && f !== undefined) { const r = fwd.rate; const v = r.per_time !== undefined ? r.per_time * f : r.per_phase_point * f; txt = `k = ${v.toExponential(2)} /${r.per_time !== undefined ? r.time_unit : "phase point"} (${(100 * f).toFixed(0)} %)`; }
           else txt = rateText(fwd) + " (share unknown)";
         }
-        rateLabel(g, path, 0.78, txt, pending);
+        lines.push({ text: txt, cls: "rate" + (pending ? " pending" : "") });
       }
+      if (!multi) lines.push({ text: t.op ? t.op.label : "no order parameter yet", cls: "op" });
+      sideText(g, path, multi ? 0.6 : 0.5, lines);
     });
-    textAt(g, labelAt, t.op ? t.op.label : "no order parameter yet", "op");
+    if (multi) sideText(g, labelAt, 0.5, [{ text: t.op ? t.op.label : "no order parameter yet", cls: "op" }, { text: "1 run \u2192 " + targets.length + " end states", cls: "tag" }]);
     g.onclick = ev => { ev.stopPropagation(); if (PAGE === "rates") { RETIS_TAB = runName(t); showPage("retis"); return; } if (mode === "endstate") return; select({ type: "edge", id: t.id }); };
     edges.append(g);
   });
+  colorArrowHeads(edges);
   sys.states.forEach(s => {
     const g = document.createElementNS(svgNS, "g");
     g.setAttribute("class", "state" + (s.xyz ? "" : " noxyz") + (mdClass(s) ? " md-" + mdClass(s) : "") + (selected && selected.type === "state" && selected.id === s.id ? " selected" : "") + (multi.includes(s.id) ? " multi" : "") + (connectFrom && connectFrom.id === s.id ? " selected" : ""));
