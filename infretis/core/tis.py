@@ -63,9 +63,9 @@ def run_md(md_items: Dict[str, Any]) -> Dict[str, Any]:
     """
     # perform the hw move:
     picked = md_items["picked"]
-    subcycles0 = np.sum([i.steps for i in ENGINES["engine"]])
+    subcycles0 = np.sum([i.steps for j in ENGINES.values() for i in j])
     _, trials, status = select_shoot(picked)
-    subcycles1 = np.sum([i.steps for i in ENGINES["engine"]])
+    subcycles1 = np.sum([i.steps for j in ENGINES.values() for i in j])
 
     # Record data
     for trial, ens_num in zip(trials, picked.keys()):
@@ -85,6 +85,10 @@ def run_md(md_items: Dict[str, Any]) -> Dict[str, Any]:
                 minus=minus,
             )
             picked[ens_num]["traj"] = trial
+        else:
+            # passed to REPEX class, where it is then processed if rejected
+            # paths are to be stored
+            picked[ens_num]["rej_traj"] = trial
 
     md_items.update(
         {
@@ -578,8 +582,9 @@ def wire_fencing(
             succ_seg += 1
             new_segment = trial_seg.copy()
     if succ_seg == 0:
-        # No usable segments were generated.
-        trial_path.status = "NSG"
+        # No usable segments were generated
+        trial_path = trial_seg
+        trial_path.status = status
         success = False
     else:
         success, trial_path, _ = extender(
@@ -677,8 +682,10 @@ def extender(
 
     # Extender
     if interfaces[0] <= sh_pt.order[0] < interfaces[-1]:
+        # maxlen: subtract source_seg length, subtract 1 for forward extension
+        # and add 2 for the overlap with source_seg at start and end
         back_segment = source_seg.empty_path(
-            maxlen=ens_set["tis_set"]["maxlength"]
+            maxlen=ens_set["tis_set"]["maxlength"] - source_seg.length + 1
         )
         logger.debug("Trying to extend backwards")
         source_seg_copy = source_seg.copy()
@@ -686,7 +693,15 @@ def extender(
         if not shoot_backwards(
             back_segment, source_seg_copy, sh_pt, ens_set, engine, start_cond
         ):
-            # too long, wrong interface or a failed MD
+            # too long, wrong interface or a failed MD: an incomplete path is
+            # never extended further. The backward part has only its share of
+            # maxlength (maxlen above): when it used that up, the path is BTX.
+            if (
+                source_seg_copy.status == "BTL"
+                and back_segment.length + source_seg.length - 1
+                >= ens_set["tis_set"]["maxlength"]
+            ):
+                source_seg_copy.status = "BTX"
             return False, source_seg_copy, source_seg_copy.status
         trial_path = paste_paths(
             back_segment,
@@ -699,8 +714,9 @@ def extender(
 
     sh_pt = trial_path.phasepoints[-1].copy()
     if interfaces[0] <= sh_pt.order[0] < interfaces[-1]:
+        # subtract source_seg length, add 1 for overlap with source_seg
         forth_segment = source_seg.empty_path(
-            maxlen=ens_set["tis_set"]["maxlength"]
+            maxlen=ens_set["tis_set"]["maxlength"] - trial_path.length + 1
         )
         success_forth, _ = engine.propagate(forth_segment, ens_set, sh_pt)
 
@@ -708,17 +724,13 @@ def extender(
             trial_path.phasepoints[:-1] + forth_segment.phasepoints
         )
         if not success_forth:
-            # the forward part did not reach a state: too long, or the MD
-            # failed (e.g. LAMMPS out of memory)
-            too_long = (
-                forth_segment.length >= ens_set["tis_set"]["maxlength"] - 1
-            )
+            # the forward part did not reach a state: too long (its share of
+            # maxlength, see maxlen above), or the MD failed (e.g. LAMMPS out
+            # of memory)
+            too_long = forth_segment.length >= forth_segment.maxlen - 1
             trial_path.status = "FTX" if too_long else "ERR"
             return False, trial_path, trial_path.status
 
-    if trial_path.length >= ens_set["tis_set"]["maxlength"]:
-        trial_path.status = "FTX"  # exceeds "memory".
-        return False, trial_path, trial_path.status
     trial_path.status = "ACC"
     return True, trial_path, trial_path.status
 
@@ -943,7 +955,9 @@ def retis_swap_zero(
     path_tmp = path_old1.empty_path(maxlen=maxlen1 - 1)
     if allowed:
         logger.info("Propagating for [0^-]")
-        engine0.propagate(path_tmp, ens_set0, shpt_copy, reverse=True)
+        success, status = engine0.propagate(
+            path_tmp, ens_set0, shpt_copy, reverse=True
+        )
     else:
         logger.info("Not propagating for [0^-]")
         path_tmp.append(shpt_copy)
@@ -960,7 +974,7 @@ def retis_swap_zero(
     logger.info("Point is %s", phase_point.order)
     engine1.dump_phasepoint(phase_point, "second")
     path0.append(phase_point)
-    if path0.length == maxlen0:
+    if path0.length >= maxlen0:
         path0.status = "BTX"
     elif path0.length < 3:
         path0.status = "BTS"
@@ -971,6 +985,9 @@ def retis_swap_zero(
         path0.status = "0-L"
     else:
         path0.status = "ACC"
+    # if propagation did not succeeed for some reason, reject the swap
+    if not success:
+        return False, [path0, path_old0], path0.status
 
     # 2. Generate path for [0^+] from [0^-]:
     logger.info("Creating path for [0^+] from [0^-]")
@@ -989,7 +1006,9 @@ def retis_swap_zero(
         logger.info("Initial point is %s", system.order)
         # nsembles[1]['system'] = system
         logger.info("Propagating for [0^+]")
-        engine1.propagate(path_tmp, ens_set1, system, reverse=False)
+        success, status = engine1.propagate(
+            path_tmp, ens_set1, system, reverse=False
+        )
         # Ok, now we need to just add the SECOND LAST point from [0^-] as
         # the first point for the path:
         path1 = path_tmp.empty_path(maxlen=maxlen1)
@@ -1020,6 +1039,8 @@ def retis_swap_zero(
     else:
         path1.status = "ACC"
     logger.info("Done with swap zero!")
+    if not success:
+        return False, [path0, path1], path1.status
 
     # Final checks:
     accept = path0.status == "ACC" and path1.status == "ACC"
@@ -1266,11 +1287,22 @@ def quantis_swap_zero(
     V0_r1 = tmp_path0.phasepoints[0].vpot
     V1_r1 = old_path1.phasepoints[0].vpot
     V1_r0 = tmp_path1.phasepoints[0].vpot
-    logger.info(f"V0r0 {V0_r0:.4e} V0r1 {V0_r1:.4e} dV0 {V0_r0 - V0_r1:.4e}")
-    logger.info(f"V1r0 {V1_r0:.4e} V1r1 {V1_r1:.4e} dV1 {V1_r0 - V1_r1:.4e}")
-    deltaV0 = V0_r0 - V0_r1
-    deltaV1 = V1_r0 - V1_r1
-    pacc = min(1.0, np.exp(deltaV0 * engine0.beta - deltaV1 * engine1.beta))
+    energies = [V0_r0, V0_r1, V1_r0, V1_r1]
+    if None not in energies:
+        logger.info(
+            f"V0r0 {V0_r0:.4e} V0r1 {V0_r1:.4e} dV0 {V0_r0 - V0_r1:.4e}"
+        )
+        logger.info(
+            f"V1r0 {V1_r0:.4e} V1r1 {V1_r1:.4e} dV1 {V1_r0 - V1_r1:.4e}"
+        )
+        deltaV0 = V0_r0 - V0_r1
+        deltaV1 = V1_r0 - V1_r1
+        pacc = min(
+            1.0, np.exp(deltaV0 * engine0.beta - deltaV1 * engine1.beta)
+        )
+    else:
+        pacc = 0.0
+        logger.info("Some energies are missing, setting pacc = 0.")
     rand = ens_set0["rgen"].random()
     if ens_set0["tis_set"]["accept_all"]:
         logger.info(f"Accepting all zero swaps! Actual Pacc = {pacc}")

@@ -941,7 +941,11 @@ class PackedStore:
         return "".join(lines).encode("utf-8")
 
     def output(self, step: int, data: Dict[str, Any]) -> Path:
-        """Same interface as :py:meth:`.PathStorage.output`."""
+        """Same interface as :py:meth:`.PathStorage.output` (accepted paths only)."""
+        if data.get("status", "ACC") != "ACC":
+            raise NotImplementedError(
+                "the packed store keeps accepted paths only ([output] keep_status)"
+            )
         return self.store(data["path"], step)
 
     def import_dir(self, pdir: str, pn: Optional[int] = None) -> Optional[Path]:
