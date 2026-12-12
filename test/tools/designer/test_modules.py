@@ -416,3 +416,63 @@ def test_temperature_kelvin_units(tmp_path):
 
     f = TS.series(base, status_fn=status_fn)["arrows"][0]["fit"]
     assert f["Ea_eV"] == pytest.approx(0.3, rel=1e-6)
+
+
+# ------------------------------------------------------------------ codepin (frozen code of the jobs)
+
+def _repo(path, name, text):
+    import subprocess
+    root = path / name
+    (root / name).mkdir(parents=True)
+    (root / name / "__init__.py").write_text(text)
+    for args in (["init", "-q"], ["add", "."],
+                 ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "c"]):
+        subprocess.run(["git", "-C", str(root), *args], check=True)
+    return root
+
+
+def test_codepin_frozen_copy_is_fixed(tmp_path):
+    from infretis.tools.designer import codepin as C
+    a = _repo(tmp_path, "infretis", "V = 1\n")
+    b = _repo(tmp_path, "inftools", "W = 1\n")
+    store = tmp_path / "run_code"
+    roots = C.frozen([str(a), str(b)], root=str(store))
+    assert [os.path.basename(r) for r in roots] == ["infretis", "inftools"]
+    assert all(str(store) in r for r in roots)
+    assert open(os.path.join(roots[0], "infretis", "__init__.py")).read() == "V = 1\n"
+    # an uncommitted edit of the checkout does not reach the copy, and the copy is reused
+    (a / "infretis" / "__init__.py").write_text("V = 2\n")
+    assert C.frozen([str(a), str(b)], root=str(store)) == roots
+    assert open(os.path.join(roots[0], "infretis", "__init__.py")).read() == "V = 1\n"
+    # a commit gives a new copy; the old one stays as it is
+    import subprocess
+    subprocess.run(["git", "-C", str(a), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qam", "d"], check=True)
+    new = C.frozen([str(a), str(b)], root=str(store))
+    assert new[0] != roots[0] and new[1] != roots[1]
+    assert open(os.path.join(new[0], "infretis", "__init__.py")).read() == "V = 2\n"
+    assert open(os.path.join(roots[0], "infretis", "__init__.py")).read() == "V = 1\n"
+    # not a git checkout: used as it is
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert C.frozen([str(plain)], root=str(store)) == [str(plain)]
+
+
+def test_codepin_regenerate_keeps_the_code_of_a_run():
+    from infretis.tools.designer import codepin as C
+    old = "a\nexport PYTHONPATH=/x/run_code/infretis-1_inftools-2/infretis:/y${PYTHONPATH:+:$PYTHONPATH}\nb\n"
+    new = "A\nexport PYTHONPATH=/x/run_code/infretis-3_inftools-4/infretis:/y${PYTHONPATH:+:$PYTHONPATH}\nb\n"
+    assert C.keep_pinned(new, old) == new.replace("infretis-3_inftools-4", "infretis-1_inftools-2")
+    # a run that ran from the live checkout moves to the frozen copy
+    live = "a\nexport PYTHONPATH=/x/infretis_packed:/y${PYTHONPATH:+:$PYTHONPATH}\n"
+    assert C.keep_pinned(new, live) == new
+
+
+def test_codepin_code_line(monkeypatch, tmp_path):
+    from infretis.tools.designer import generate as G
+    monkeypatch.setenv("INFRETISSIMO_RUN_CODE", "live")
+    assert "live checkout" in G.code_line()
+    monkeypatch.delenv("INFRETISSIMO_RUN_CODE")
+    monkeypatch.setattr(G, "code_roots", lambda: [str(_repo(tmp_path, "infretis", "V = 1\n"))])
+    P.set_setting("run_code_dir", str(tmp_path / "store"))
+    line = G.code_line()
+    assert "frozen copy" in line and str(tmp_path / "store") in line

@@ -678,9 +678,18 @@ def code_line() -> str:
     """Shell line of run.sh / md.sh: the jobs run the same infretis / inftools as the designer (the packed-store
     versions, which keep a run in a few files) and the designer's own helpers (place_interfaces, probe), whatever
     the environment line sets up."""
-    roots = ":".join(code_roots())
-    return ("# the infretis / inftools of the designer (packed path storage: few files per run)\n"
-            f"export PYTHONPATH={roots}${{PYTHONPATH:+:$PYTHONPATH}}")
+    live = code_roots()
+    note = "frozen copy of the committed code (codepin.py): later edits of the designer's checkout never reach this run"
+    if os.environ.get("INFRETISSIMO_RUN_CODE", "").lower() == "live":
+        roots, note = live, "live checkout (INFRETISSIMO_RUN_CODE=live): edits there reach this run at its next start"
+    else:
+        from . import codepin
+        try:
+            roots = codepin.frozen(live)
+        except Exception as exc:    # noqa: BLE001 - no git, no space: run with the checkout, say so
+            roots, note = live, f"live checkout, the frozen copy failed ({exc})"
+    return (f"# the infretis / inftools of the designer (packed path storage: few files per run); {note}\n"
+            f"export PYTHONPATH={':'.join(roots)}${{PYTHONPATH:+:$PYTHONPATH}}")
 
 
 def storage_for(config: Dict[str, Any]) -> Tuple[str, str]:

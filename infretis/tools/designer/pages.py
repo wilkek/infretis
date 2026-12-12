@@ -910,6 +910,9 @@ def _regen_run_plan(system: Dict[str, Any], spec: Dict[str, Any], tdir: str, mod
         shutil.rmtree(scratch, ignore_errors=True)
     with open(os.path.join(tdir, "run.sh"), encoding="utf-8") as fh:
         old_sh = fh.read()
+    # a started run keeps its frozen code (codepin): regenerating changes settings, never the code it runs with
+    from . import codepin
+    run_sh = codepin.keep_pinned(run_sh, old_sh)
     item["_run_sh"] = run_sh if run_sh != old_sh else None
     if item["_run_sh"]:
         diff = [ln for ln in run_sh.splitlines() if ln not in old_sh.splitlines()]
