@@ -231,12 +231,12 @@ Tests: `test/tools/designer/test_modules.py` (18 tests; the whole designer suite
 | 1b | landing page + Home button + module switches in `server.py` / `index.html` | next |
 | 2b | Rates page uses `network.py` (populations, F, detailed balance) | next |
 | 3b | temperature axis: generate per-T folders, selector, Arrhenius plots | after 2b |
-| 4 | CV cache + CV page + free energy | after inftools upstream merge (#68) |
+| 4 | CV cache + CV page + free energy | ready to start: [0-] weights available since the inftools upstream merge (fb0aa26) |
 | 5 | predictive power page | after 4, needs cv-profet location |
 | 6 | crystal mode: level 1 drawing → level 2 spglib detection → `DefectHop` OP → level 3 | last |
 
-Dependency on an open decision: the infretis/inftools upstream merges (inftools #68 for the
-[0-] weights of step 4).
+Upstream infretis main (2026.1.1) and inftools main are merged into `packed_store_gui`
+(36f4a66, fb0aa26, 2026-12-12).
 
 ## 8. Open questions
 
