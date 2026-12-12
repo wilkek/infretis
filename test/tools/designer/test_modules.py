@@ -322,3 +322,22 @@ def test_state_free_energies_branching_and_incomplete():
     # an arrow that does not occur is not missing
     status["A_to_D"]["excluded"] = True
     assert "A → D" not in {m["arrow"] for m in SN.analyse_states(_sn_system(["A", "B", "C", "D"], arrows), status)["missing"]}
+
+
+# ------------------------------------------------------------------ landing page endpoints
+
+def test_home_start_remember_endpoints(tmp_path):
+    from infretis.tools.designer import server as S
+
+    proj = _project(tmp_path / "p1")
+    (tmp_path / "p1" / "transitions" / "A_to_B").mkdir(parents=True)
+    (tmp_path / "p1" / "transitions" / "A_to_B" / "infretis.toml").write_text("")
+    assert S.api_start({})["reason"] == "first start"
+    assert S.api_remember({"project": str(tmp_path), "page": "md"}) == {"remembered": False}   # not a project
+    assert S.api_remember({"project": proj, "page": "retis", "selection": {"run": "A_to_B", "state": None}})["remembered"]
+    st = S.api_start({})
+    assert st["project"] == proj and st["page"] == "retis" and st["selection"] == {"run": "A_to_B"}
+    h = S.api_home(str(tmp_path))
+    assert h["recent"][0]["name"] == "p1" and h["recent"][0]["runs"] == 1 and h["recent"][0]["exists"]
+    S.api_forget({"project": proj})
+    assert S.api_home(str(tmp_path))["recent"] == []

@@ -586,6 +586,78 @@ def api_state_network(body: Dict[str, Any]) -> Dict[str, Any]:
     return json_safe(state_network.analyse_states(gen.normalize(body["system"]), body.get("status") or {}))
 
 
+def _project_facts(path: str, jobs: List[str]) -> Dict[str, Any]:
+    """Name, engine, states, runs and SLURM jobs of a project for the landing page (cheap: no sacct)."""
+    out: Dict[str, Any] = {"name": os.path.basename(path.rstrip("/"))}
+    try:
+        with open(os.path.join(path, "system.json"), encoding="utf-8") as fh:
+            sysd = json.load(fh)
+        out["states"] = len(sysd.get("states") or [])
+        out["arrows"] = len(sysd.get("transitions") or [])
+        eng = sysd.get("engine") or {}
+        out["engine"] = eng.get("class", "")
+        if eng.get("class") == "lammps" and str((eng.get("settings") or {}).get("atom_style", "")) == "oxdna":
+            out["engine"] = "oxDNA (LAMMPS)"
+        out["modules"] = list(sysd.get("modules") or [])
+    except (OSError, ValueError):
+        pass
+    tdir = os.path.join(path, "transitions")
+    try:
+        out["runs"] = sum(os.path.isfile(os.path.join(tdir, d, "infretis.toml")) for d in os.listdir(tdir))
+    except OSError:
+        out["runs"] = 0
+    out["outsourced"] = os.path.islink(tdir)
+    real = os.path.realpath(path)
+    roots = [real] + ([os.path.realpath(tdir)] if out["outsourced"] else [])
+    out["jobs"] = sum(any(w == r or w.startswith(r + os.sep) for r in roots) for w in jobs)
+    return out
+
+
+def api_home(default_workdir: str) -> Dict[str, Any]:
+    """The landing page: recent projects (newest first) with their facts."""
+    from infretis.tools.designer import prefs
+
+    try:
+        out = subprocess.run(["squeue", "--me", "-h", "-o", "%Z"], capture_output=True, text=True, timeout=30).stdout
+        jobs = [os.path.realpath(x.strip()) for x in out.splitlines() if x.strip()]
+    except (OSError, subprocess.SubprocessError):
+        jobs = []
+    rec = []
+    for r in prefs.recent():
+        if r["exists"]:
+            r.update(_project_facts(r["path"], jobs))
+        else:
+            r["name"] = os.path.basename(r["path"].rstrip("/"))
+        rec.append(r)
+    return {"recent": rec, "base": default_workdir}
+
+
+def api_start(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Which project the page opens (prefs.start_project): the one named, else the last one, else the landing page."""
+    from infretis.tools.designer import prefs
+
+    return prefs.start_project(body.get("explicit"))
+
+
+def api_remember(body: Dict[str, Any]) -> Dict[str, Any]:
+    """The open project, its page and selection (run, state), so that the next start returns there."""
+    from infretis.tools.designer import prefs
+
+    project = body.get("project") or ""
+    if not prefs.is_project(project):
+        return {"remembered": False}
+    page = body.get("page")
+    prefs.remember(project, page if page in prefs.PAGES else None, body.get("selection"))
+    return {"remembered": True}
+
+
+def api_forget(body: Dict[str, Any]) -> Dict[str, Any]:
+    from infretis.tools.designer import prefs
+
+    prefs.forget(body["project"])
+    return {"forgotten": body["project"]}
+
+
 def api_adjust_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """Change the infinit rounds still to come and maxlength of a stopped or failed run (RETIS sheet).
 
@@ -1146,6 +1218,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_retis_page(body, self.workdir, progress), "retis_page")})
                 else:
                     self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
+            elif self.path == "/api/home":
+                self._json(HTTPStatus.OK, api_home(self.workdir))
+            elif self.path == "/api/start":
+                self._json(HTTPStatus.OK, api_start(body))
+            elif self.path == "/api/remember":
+                self._json(HTTPStatus.OK, api_remember(body))
+            elif self.path == "/api/forget":
+                self._json(HTTPStatus.OK, api_forget(body))
             elif self.path == "/api/state_network":
                 self._json(HTTPStatus.OK, api_state_network(body))
             elif self.path == "/api/analyse_all":

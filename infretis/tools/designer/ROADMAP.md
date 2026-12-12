@@ -228,7 +228,7 @@ Tests: `test/tools/designer/test_modules.py` (18 tests; the whole designer suite
 | 1c | `outsource.py` (RETIS runs only, path asked each time; bring back; space warning) | done, with GUI: toolbar button 'Outsource runs…' / 'Runs outsourced ↗', dialog with path field + live check, space banner (/api/outsource_status, /api/outsource_plan, /api/outsource, /api/bring_back) |
 | 2a | `network.py` (rate matrix, populations, detailed balance, D_pw + exact D, MFPT, bootstrap) | done; exact D checked against the alternating chain of the SI and against the eigenvalue of K(q) |
 | 3a | `arrhenius.py` (fits, extrapolation, branching) | done |
-| 1b | landing page + Home button + module switches in `server.py` / `index.html` | next |
+| 1b | landing page + Home button + module switches in `server.py` / `index.html` | landing page (recent projects with facts, new project, open a folder, forget), ⌂ Home, remembered project/page/run/state done; module switches come with the first module (3b); templates (oxDNA / crystal) later |
 | 2b | Rates page uses `network.py` (populations, F, detailed balance) | done (`state_network.py`): F ± error per state in the panel and the state boxes, groups + pairwise ΔF + missing arrows while incomplete, detailed-balance check; MFPTs not shown yet |
 | 3b | temperature axis: generate per-T folders, selector, Arrhenius plots | after 2b |
 | 4 | CV cache + CV page + free energy | ready to start: [0-] weights available since the inftools upstream merge (fb0aa26) |

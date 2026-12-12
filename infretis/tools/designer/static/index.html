@@ -122,6 +122,7 @@
   .failbox.seen { border-color:#e5e7eb; background:#f8fafc; }
   #space-warn { margin:0; border-radius:0; border-left:0; border-right:0; display:flex; gap:10px; align-items:center; }
   #space-warn[hidden] { display:none; }
+  .dlg.home td { padding:6px 8px; } .dlg.home h3 { margin:14px 0 4px; }
   .fecard { margin-top:14px; border-top:1px solid var(--line); padding-top:6px; } .fecard table { margin:4px 0 8px; } .fecard ul { margin:2px 0 6px 18px; padding:0; }
   .infobox { border:1px solid #fde68a; background:#fffbeb; border-radius:8px; padding:8px 10px; margin:8px 0; }
   pre.log { max-height:260px; overflow:auto; background:#0f172a; color:#e2e8f0; padding:8px; border-radius:6px; font-size:11px; white-space:pre-wrap; }
@@ -353,6 +354,7 @@
 <body>
 <header>
   <span class="brand" role="img" aria-label="InfRETISsimo" title="InfRETISsimo: the rate-system designer of infretis"><svg class="clef" viewBox="-16 -23 32 46" aria-hidden="true"><defs><linearGradient id="clefgrad" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#4f46e5"/><stop offset="1" stop-color="#7c3aed"/></linearGradient></defs><g fill="none" stroke="url(#clefgrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path transform="rotate(-60)" d="M0,0 C5,-7.5 13.5,-7.5 13.5,0 C13.5,7.5 5,7.5 0,0 C-5,-7.5 -13.5,-7.5 -13.5,0 C-13.5,7.5 -5,7.5 0,0"/><path d="M4.5,-21 C2,-9 -1,7 -2.5,16 C-3.2,20.5 -8.5,20.5 -8,16.5"/></g><circle cx="-7.2" cy="16.8" r="2.3" fill="#7c3aed"/></svg><strong>RETISsimo</strong></span><span class="hint" style="font-style:italic">compose your rate network</span>
+  <button id="btn-home" title="the start page: recent projects, a new project, open a folder">⌂ Home</button>
   <input type="text" id="sysname" placeholder="project name (new or existing folder)" size="30" title="name of the project: it becomes a new folder (the production work directory) inside the folder the designer was started in">
   <input type="text" id="workdir" placeholder="work directory" size="30" title="where system.json and the run directories go; follows the project name, or type any folder">
   <span id="workdir-info" class="hint"></span>
@@ -681,6 +683,7 @@ function showPage(p) {
   if (p !== "scheme" && mode !== "select") setMode("select");
   if (p === "md") renderMdPage(); else if (p === "retis") renderRetisPage(false);
   else { draw(); renderInspector(); }
+  rememberHere();
   if (p === "rates" && !STATE_FE && Object.keys(STATUS || {}).length) refreshStateFE().then(() => { if (PAGE === "rates") { draw(); renderInspector(); } });
   renderSteps();
 }
@@ -918,7 +921,7 @@ async function openProject(dir) {
   const r = await api("/api/system?workdir=" + encodeURIComponent(dir));
   if (r.system) { await $("#btn-load").onclick(); $("#sysname").value = name; sys.name = name; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo(); }   // the folder names the project, whatever name its system.json carries
   else { log("project folder " + dir + " (no system.json yet: Save / Generate write into it)", "ok"); await autoRead(dir, false); renderEngineForm(); renderTomlInfo(); renderSteps(); }
-  listFiles(dir);
+  listFiles(dir); rememberHere();
 }
 $("#files-refresh").onclick = () => listFiles(filesDir);
 $("#files-use").onclick = () => { if (filesDir) openProject(filesDir); };
@@ -2137,7 +2140,7 @@ function renderRetisTabs() {
   retisList().forEach(v => { const t = sys.transitions.find(x => x.id === v.transition); tabs.append(el("div", { class: "tab" + (v.name === RETIS_TAB ? " on" : ""), title: runState(v), onclick: () => { RETIS_TAB = v.name; renderRetisPage(false); } }, el("span", { class: "dot " + runDot(v, t) }), v.name, hintMark(v))); });
 }
 async function renderRetisPage(compute) {
-  const body = $("#retis-body");
+  const body = $("#retis-body"); rememberHere();
   if (!STATUS || !Object.keys(STATUS).length) await refreshStatus();
   const list = retisList();
   if (!list.length) { $("#retis-tabs").innerHTML = ""; body.innerHTML = ""; body.append(el("div", { class: "hint" }, "No runs yet: draw arrows, detect their order parameters and press Generate runs.")); return; }
@@ -2353,6 +2356,9 @@ function sync() { sys.name = $("#sysname").value; sys.workdir = $("#workdir").va
   if (existing.system && !q.get("project") && ((await api("/api/files?dir=" + encodeURIComponent(r.workdir))).dirs || []).some(d => d === "transitions" || d === "md")) {
     await openProject(r.workdir); await refreshAll();
     if (["md", "retis", "rates", "scheme"].includes(q.get("page"))) showPage(q.get("page"));
+    else restorePlace(await api("/api/start", { explicit: r.workdir }));
+    if (q.has("home")) showHome();
+    REMEMBER_ON = true; rememberHere();
     return;
   }
   if (existing.system) { sys = existing.system; sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = ""; log("loaded " + r.workdir + "/system.json as template", "ok"); }
@@ -2362,8 +2368,76 @@ function sync() { sys.name = $("#sysname").value; sys.workdir = $("#workdir").va
   if (existing.system) await refreshAll();
   // ?project=<folder> opens a project, &page=md|retis|rates its sheet (bookmarkable)
   if (q.get("project")) { await openProject(q.get("project")); await refreshAll(); }
+  else if (!existing.system && !q.has("home")) {   // started outside a project: the last one, on its last page
+    const st = await api("/api/start", {});
+    if (st.project) { await openProject(st.project); await refreshAll(); if (!q.get("page")) restorePlace(st); log("reopened " + st.project + " (the last project; ⌂ Home for the others)", "ok"); }
+    else showHome(st.reason === "first start" ? "" : st.reason);
+  }
   if (["md", "retis", "rates", "scheme"].includes(q.get("page"))) showPage(q.get("page"));
+  if (q.has("home")) showHome();
+  REMEMBER_ON = true; rememberHere();
 })();
+// ---------- remembered place and the landing page (prefs.py: ~/.infretis_designer/last.json)
+let rememberTimer = null, REMEMBER_ON = false;   // off while the start (or Open) restores the remembered place
+function rememberHere() {
+  if (!REMEMBER_ON) return;
+  clearTimeout(rememberTimer);
+  rememberTimer = setTimeout(() => { const project = $("#workdir").value; if (project) api("/api/remember", { project, page: PAGE, selection: { run: RETIS_TAB, state: MD_TAB } }).catch(() => {}); }, 800);
+}
+function restorePlace(st) {
+  const sel = (st && st.selection) || {};
+  if (sel.run) RETIS_TAB = sel.run;
+  if (sel.state) MD_TAB = sel.state;
+  if (st && st.page && st.page !== PAGE && ["md", "retis", "rates", "scheme"].includes(st.page)) showPage(st.page);
+}
+function ago(t) { const s = Date.now() / 1000 - t; return s < 90 ? "just now" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 129600 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " days ago"; }
+const HOME_PAGE_NAME = { scheme: "drawing", md: "MD", retis: "RETIS", rates: "Rates" };
+async function openRecent(path) {
+  busy(true, "opening " + path); REMEMBER_ON = false;
+  try { await openProject(path); await refreshAll(); restorePlace(await api("/api/start", { explicit: path })); } catch (e) { log(e.message, "bad"); }
+  REMEMBER_ON = true; rememberHere(); busy(false);
+}
+function newProject(name, folder) {
+  sys = { name: "", workdir: "", engine: { class: "ase", settings: {}, files: {} }, settings: {}, states: [], transitions: [] };
+  resetUndo(); STATUS = {}; RATES = {}; MD = {}; MDSTATS = {}; STATE_FE = null; RETIS_TAB = null; MD_TAB = null;
+  projectParent = folder.replace(/\/+$/, "") || BASE; autoWorkdir = null; $("#workdir").value = projectParent; $("#sysname").value = name; sys.name = name;
+  projectFolder(); listFiles(projectParent); renderEngineForm(); renderTomlInfo(); select(null); showPage("scheme"); draw(); renderInspector(); updateRunButtons(); renderSteps();
+  log("new project " + name + " in " + $("#workdir").value + ": pick the engine, draw the states and arrows (Save writes system.json)", "ok");
+}
+async function showHome(reason) {
+  let h; try { h = await api("/api/home", {}); } catch (e) { log(e.message, "bad"); return; }
+  const ov = el("div", { id: "overlay" }), close = () => ov.remove();
+  const dlg = el("div", { class: "dlg home", style: "min-width:min(860px, 94vw)" });
+  dlg.append(el("div", { class: "row", style: "justify-content:space-between" }, el("h2", {}, "InfRETISsimo"), el("button", { onclick: close, title: "back to the open project" }, "×")));
+  if (reason) dlg.append(el("div", { class: "infobox" }, reason));
+  // recent projects
+  dlg.append(el("h3", {}, "Recent projects"));
+  if (!h.recent.length) dlg.append(el("div", { class: "hint" }, "none yet: start a new project below, or open a folder"));
+  else {
+    const tb = el("table", {});
+    h.recent.forEach(r => {
+      const facts = r.exists ? [r.engine, r.states != null ? r.states + " states" : "", r.runs ? r.runs + " runs" : "no runs yet", r.jobs ? r.jobs + " job" + (r.jobs > 1 ? "s" : "") + " queued / running" : "", r.outsourced ? "runs outsourced" : ""].filter(Boolean).join(" · ") : "folder gone (moved or deleted)";
+      const open = el("button", { class: "primary", onclick: async () => { close(); await openRecent(r.path); } }, "Open");
+      const forget = el("button", { title: "remove it from this list (the folder is not touched)", onclick: async () => { await api("/api/forget", { project: r.path }); close(); showHome(); } }, "Forget");
+      tb.append(el("tr", {}, el("td", {}, el("b", {}, r.name), el("div", { class: "hint" }, r.path)), el("td", { class: r.exists ? (r.jobs ? "ok" : "") : "bad" }, facts),
+        el("td", { class: "hint" }, r.seen ? ago(r.seen) + (r.page ? " · " + (HOME_PAGE_NAME[r.page] || r.page) + " page" : "") : ""), el("td", {}, r.exists ? open : forget)));
+    });
+    dlg.append(tb);
+  }
+  // new project
+  const nm = el("input", { type: "text", size: 26, placeholder: "project name" }), fd = el("input", { type: "text", size: 52, value: h.base });
+  const make = el("button", { class: "primary", onclick: () => { const n = nm.value.trim(); if (!n) { nm.focus(); return; } close(); newProject(n, fd.value.trim() || h.base); } }, "Create");
+  nm.onkeydown = ev => { if (ev.key === "Enter") make.onclick(); };
+  dlg.append(el("h3", {}, "New project"), el("div", { class: "row" }, nm, el("span", { class: "hint" }, "in"), fd, make),
+    el("div", { class: "hint" }, "Its folder is <folder>/<name>; it is created when you Save or Generate."));
+  // open any folder
+  const op = el("input", { type: "text", size: 72, placeholder: "/path/to/a/project/folder" });
+  const go = el("button", { onclick: async () => { const p = op.value.trim(); if (!p) { op.focus(); return; } close(); await openRecent(p); } }, "Open");
+  op.onkeydown = ev => { if (ev.key === "Enter") go.onclick(); };
+  dlg.append(el("h3", {}, "Open a folder"), el("div", { class: "row" }, op, go), el("div", { class: "hint" }, "Or double-click a folder in the file browser on the left."));
+  ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
+}
+$("#btn-home").onclick = () => showHome();
 // work directory = <start folder>/<project name>: a new folder, or an existing one that is written into (Load opens its system.json)
 function projectFolder() {
   const wd = $("#workdir").value, sl = slug($("#sysname").value), root = projectParent || BASE;
