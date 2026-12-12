@@ -312,16 +312,15 @@
   section.canvas { container-type:size; }
   @container (max-width: 760px) { .legend .keys { display:none; } }
   @container (max-height: 420px) { .legend { display:none; } }
-  /* the legend folds into a small paperclip at the bottom left (remembered in localStorage) */
-  .legend { padding-right:26px; }
-  .legend-min { position:absolute; top:4px; right:4px; width:18px; height:18px; padding:0; line-height:14px; font-size:14px; border-radius:5px; color:var(--muted); background:transparent; border:1px solid transparent; }
-  .legend-min:hover:not(:disabled) { color:var(--accent); border-color:var(--line); background:#fff; }
-  .legend-clip { position:absolute; left:8px; bottom:8px; width:38px; height:38px; padding:0; border-radius:50%; display:none; align-items:center; justify-content:center; background:rgba(255,255,255,.92); border:1px solid var(--line); box-shadow:var(--shadow-sm); }
+  /* the legend comes out of the paperclip at the bottom left as a speech bubble; a click on the clip opens or
+     closes it (remembered in localStorage) */
+  .legend { bottom:58px; transform-origin:18px calc(100% + 34px); transition:transform .2s ease, opacity .2s ease, visibility 0s linear 0s; }
+  .legend::after { content:""; position:absolute; left:18px; bottom:-7px; width:12px; height:12px; background:#fff; border-right:1px solid var(--line); border-bottom:1px solid var(--line); transform:rotate(45deg); }
+  body.legend-folded .legend { opacity:0; transform:scale(.12); visibility:hidden; pointer-events:none; transition:transform .2s ease, opacity .2s ease, visibility 0s linear .2s; }
+  .legend-clip { position:absolute; left:8px; bottom:8px; z-index:3; width:42px; height:42px; padding:0; border-radius:50%; display:flex; align-items:center; justify-content:center; background:rgba(255,255,255,.92); border:1px solid var(--line); box-shadow:var(--shadow-sm); }
   .legend-clip svg { width:24px; height:30px; }
   .legend-clip:hover:not(:disabled) svg, .legend-clip:hover:not(:disabled) img { animation:clipwiggle .5s ease-in-out; }
   @keyframes clipwiggle { 0%,100% { transform:rotate(0); } 30% { transform:rotate(-12deg); } 70% { transform:rotate(10deg); } }
-  body.legend-folded .legend { display:none; }
-  body.legend-folded .legend-clip { display:flex; }
   .toolbar { right:12px; flex-wrap:wrap; align-items:center; } .toolbar button { flex:none; white-space:nowrap; }
   #tool-hint { flex:1 1 160px; min-width:0; }
   /* status window at the bottom: foldable to one line */
@@ -404,13 +403,12 @@
       <g id="lasso"></g>
     </svg>
     <div class="legend">
-      <button class="legend-min" id="legend-min" title="minimize the explanation (it waits as a paperclip at the bottom left)">–</button>
       <div><svg viewBox="0 0 46 16"><path d="M2,8 L40,8" stroke="#334155" stroke-width="2" fill="none"/><path d="M34,3 L42,8 L34,13 z" fill="#334155"/></svg>one arrow = one RETIS run (A → B)</div>
       <div><svg viewBox="0 0 46 16"><path d="M2,8 L18,8" stroke="#334155" stroke-width="3" fill="none"/><circle cx="18" cy="8" r="2.5" fill="#334155"/><path d="M18,8 L38,2 M18,8 L38,14" stroke="#334155" stroke-width="1.6" fill="none"/><path d="M34,0 L42,2 L36,7 z M34,16 L42,14 L36,9 z" fill="#334155"/></svg>fork = one run with several end states</div>
       <div><svg viewBox="0 0 46 16"><path d="M2,8 L40,8" stroke="#b45309" stroke-width="2" stroke-dasharray="4 3" fill="none"/></svg>dashed = still missing something</div>
       <div class="keys"><kbd>Del</kbd> delete selection &nbsp; <kbd>Esc</kbd> leave a tool &nbsp; <kbd>Ctrl+S</kbd> save &nbsp; <kbd>Ctrl+Z</kbd> undo &nbsp; <kbd>Ctrl+Y</kbd> redo &nbsp; <kbd>Ctrl</kbd>+wheel zoom &nbsp; right click: unselect &nbsp; drop structure files on a state, the canvas or the right panel &nbsp; double-click a folder in 'Files on the server' to open it as the project &nbsp; Lasso: drag a box around states</div>
     </div>
-    <button class="legend-clip" id="legend-clip" title="show the explanation (arrows, keys)"><svg viewBox="0 0 24 30" aria-hidden="true">
+    <button class="legend-clip" id="legend-clip" title="hide the explanation"><svg viewBox="0 0 24 30" aria-hidden="true">
       <path d="M8,26 L8,7 a4,4 0 0 1 8,0 L16,22 a2.5,2.5 0 0 1 -5,0 L11,10" fill="none" stroke="#64748b" stroke-width="1.8" stroke-linecap="round"/>
       <circle cx="7.5" cy="12" r="2.6" fill="#fff" stroke="#334155" stroke-width=".9"/><circle cx="16.5" cy="12" r="2.6" fill="#fff" stroke="#334155" stroke-width=".9"/>
       <circle cx="8.2" cy="12.4" r="1.1" fill="#111827"/><circle cx="17.2" cy="12.4" r="1.1" fill="#111827"/>
@@ -2110,11 +2108,15 @@ $("#log-fold").onclick = () => { localStorage.setItem("designer.foldLog", localS
 applyLogFold();
 function toggleFold(key) { localStorage.setItem(key, localStorage.getItem(key) === "1" ? "0" : "1"); applyFolds(); }
 $("#fold-left").onclick = () => toggleFold("designer.foldLeft");
-function setLegendFolded(on) { document.body.classList.toggle("legend-folded", on); try { localStorage.setItem("designer.legendFolded", on ? "1" : "0"); } catch (e) {} }
-$("#legend-min").onclick = ev => { ev.stopPropagation(); setLegendFolded(true); };
-$("#legend-clip").onclick = ev => { ev.stopPropagation(); setLegendFolded(false); };
-try { document.body.classList.toggle("legend-folded", localStorage.getItem("designer.legendFolded") === "1"); } catch (e) {}
-// a picture of your own for the folded legend (~/.infretis_designer/legend_icon.png etc. on the server) replaces the paperclip
+// the paperclip at the bottom left opens and closes the legend (it stays there either way)
+function setLegendFolded(on, keep) {
+  document.body.classList.toggle("legend-folded", on);
+  $("#legend-clip").title = on ? "show the explanation (arrows, keys)" : "hide the explanation";
+  if (keep !== false) try { localStorage.setItem("designer.legendFolded", on ? "1" : "0"); } catch (e) {}
+}
+$("#legend-clip").onclick = ev => { ev.stopPropagation(); setLegendFolded(!document.body.classList.contains("legend-folded")); };
+try { setLegendFolded(localStorage.getItem("designer.legendFolded") === "1", false); } catch (e) {}
+// a picture of your own for the legend button (~/.infretis_designer/legend_icon.png etc. on the server) replaces the paperclip
 (() => { const img = new Image(); img.alt = ""; img.style.cssText = "width:34px;height:34px;object-fit:contain";
   img.onload = () => { const b = $("#legend-clip"); b.innerHTML = ""; b.append(img); b.style.borderRadius = "10px"; };
   img.src = "/legend_icon"; })();
