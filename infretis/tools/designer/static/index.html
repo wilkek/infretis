@@ -159,6 +159,12 @@
   header .brand > strong { font-size:17px; font-weight:800; letter-spacing:-.01em; background:linear-gradient(90deg, var(--accent), var(--accent2) 60%, #db2777);
           -webkit-background-clip:text; background-clip:text; color:transparent; }
   header .brand + .hint { margin:-2px 8px 0 -4px; font-size:11.5px; }
+  /* the tagline as a path on note lines: the staff lines are interfaces, λ_A lowest and λ_B on top (heavier) */
+  header svg.tagline { width:auto; height:36px; background:none; flex:none; margin:0 8px 0 -2px; overflow:visible; }
+  header svg.tagline .staff line { stroke:#94a3b8; stroke-width:.6; }
+  header svg.tagline .staff line.edge { stroke:#475569; stroke-width:.9; }
+  header svg.tagline text { font-size:11.5px; font-style:italic; fill:var(--muted); letter-spacing:.01em; }
+  header svg.tagline .note { fill:var(--accent2); } header svg.tagline .stem { stroke:var(--accent2); stroke-width:1; }
   header input[type=text], label.f input[type=text], label.f input[type=number], label.f select, label.f textarea {
           border:1px solid var(--line); border-radius:8px; padding:6px 9px; background:#fff; transition:border-color .15s, box-shadow .15s; }
   header input[type=text]:focus, label.f input:focus, label.f select:focus, label.f textarea:focus {
@@ -355,7 +361,7 @@
 </head>
 <body>
 <header>
-  <span class="brand" role="img" aria-label="InfRETISsimo" title="InfRETISsimo: the rate-system designer of infretis"><svg class="clef" viewBox="-16 -23 32 46" aria-hidden="true"><defs><linearGradient id="clefgrad" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#4f46e5"/><stop offset="1" stop-color="#7c3aed"/></linearGradient></defs><g fill="none" stroke="url(#clefgrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path transform="rotate(-60)" d="M0,0 C5,-7.5 13.5,-7.5 13.5,0 C13.5,7.5 5,7.5 0,0 C-5,-7.5 -13.5,-7.5 -13.5,0 C-13.5,7.5 -5,7.5 0,0"/><path d="M4.5,-21 C2,-9 -1,7 -2.5,16 C-3.2,20.5 -8.5,20.5 -8,16.5"/></g><circle cx="-7.2" cy="16.8" r="2.3" fill="#7c3aed"/></svg><strong>RETISsimo</strong></span><span class="hint" style="font-style:italic">compose your rate network</span>
+  <span class="brand" role="img" aria-label="InfRETISsimo" title="InfRETISsimo: the rate-system designer of infretis"><svg class="clef" viewBox="-16 -23 32 46" aria-hidden="true"><defs><linearGradient id="clefgrad" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#4f46e5"/><stop offset="1" stop-color="#7c3aed"/></linearGradient></defs><g fill="none" stroke="url(#clefgrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path transform="rotate(-60)" d="M0,0 C5,-7.5 13.5,-7.5 13.5,0 C13.5,7.5 5,7.5 0,0 C-5,-7.5 -13.5,-7.5 -13.5,0 C-13.5,7.5 -5,7.5 0,0"/><path d="M4.5,-21 C2,-9 -1,7 -2.5,16 C-3.2,20.5 -8.5,20.5 -8,16.5"/></g><circle cx="-7.2" cy="16.8" r="2.3" fill="#7c3aed"/></svg><strong>RETISsimo</strong></span><svg class="tagline" viewBox="0 0 200 36" role="img" aria-label="compose your rate network"><title>compose your rate network: a reactive path from λ_A (lowest line) across the interfaces to λ_B (top line)</title><g class="staff"><line x1="0" x2="186" y1="6" y2="6" class="edge"/><line x1="0" x2="186" y1="12" y2="12"/><line x1="0" x2="186" y1="18" y2="18"/><line x1="0" x2="186" y1="24" y2="24"/><line x1="0" x2="186" y1="30" y2="30" class="edge"/></g><path id="tagpath" d="M2,34 C20,35 26,26 42,28 S62,20 78,23 S100,13 116,16 S140,6 162,6" fill="none"/><text dominant-baseline="central"><textPath href="#tagpath" startOffset="0">compose your rate network</textPath></text><ellipse cx="174" cy="6" rx="4" ry="2.8" transform="rotate(-22 174 6)" class="note"/><line x1="177.6" x2="177.6" y1="6" y2="24" class="stem"/></svg>
   <button id="btn-home" title="the start page: recent projects, a new project, open a folder">⌂ Home</button>
   <button id="btn-temps" title="temperature series: the same rate network at several temperatures (each temperature is a project of its own), Arrhenius fits on the Rates page">🌡 Temperatures…</button>
   <select id="tsel" hidden title="switch to another temperature of this series"></select>
