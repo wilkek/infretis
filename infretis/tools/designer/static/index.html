@@ -105,7 +105,7 @@
   footer { grid-row:4; }
   .page { display:none; overflow:auto; background:var(--bg); }
   .page.open { display:grid; grid-template-rows:auto 1fr; }
-  body.p-md main, body.p-retis main { display:none; }
+  body.p-md main, body.p-retis main, body.p-cv main { display:none; }
   body.p-rates main { grid-template-columns:1fr 360px; }
   body.p-rates aside.left, body.p-rates .toolbar { display:none; }
   .subtabs { display:flex; gap:2px; padding:6px 12px 0; border-bottom:1px solid var(--line); background:var(--panel); overflow-x:auto; }
@@ -444,6 +444,7 @@
 </main>
 <section id="page-md" class="page"><div class="subtabs" id="md-tabs"></div><div class="pagebody" id="md-body"></div></section>
 <section id="page-retis" class="page"><div class="subtabs" id="retis-tabs"></div><div class="pagebody" id="retis-body"></div></section>
+<section id="page-cv" class="page"><div class="subtabs" id="cv-tabs"></div><div class="pagebody" id="cv-body"></div></section>
 <div id="output"><div class="win">
   <div class="row" style="justify-content:space-between"><h2>Status</h2><span id="status-when" class="hint" style="flex:1;margin-left:12px"></span><button id="status-refresh" title="look at the cluster again now">⟳ Refresh</button><button id="output-close">Close</button></div>
   <div id="output-body" class="hint">loading…</div>
@@ -651,11 +652,13 @@ function progress() {
     { name: "Generate", done: runs.length > 0 && runs.every(r => r.exists), todo: "press 'Generate runs' to write the MD folder of every state and one run directory per arrow" },
     { name: "MD", done: md.length > 0 && md.every(m => m.done), todo: "press 'Run MD' (an MD job per state; λ_A / λ_B come from its frames), or drop a trajectory made elsewhere on a state's MD line" },
     { name: "RETIS", done: runs.length > 0 && runs.every(r => r.started), todo: "press 'Run RETIS' (sbatch; the runs wait for the MD jobs) and check with Status" },
-    { name: "λ_B check", done: live.length > 0 && live.every(r => r.lambda_b_check && r.lambda_b_check.final),
+    // the λ_B check (commit.py) is no step of its own: it is part of every run's setup on its RETIS sheet;
+    // a run whose final check is not "committed" is flagged at Production
+    { name: "Production", done: live.length > 0 && live.every(r => r.finished || runConverged(r)),
       warn: live.filter(r => r.lambda_b_check && r.lambda_b_check.final && r.lambda_b_check.verdict !== "committed").map(r => r.name),
-      todo: "the short infinit rounds run; before production each run checks on its P_cross that the paths are committed before λ_B (RETIS page, Status)" },
-    { name: "Production", done: live.length > 0 && live.every(r => r.finished || runConverged(r)), todo: "the production rounds run; each stops by itself once the block error of its rate does not move anymore" },
+      todo: "the short infinit rounds run (each run checks before production that its paths are committed before λ_B: Setup of its RETIS sheet), then the production rounds; each stops by itself once the block error of its rate does not move anymore" },
     { name: "Rates", done: runs.length > 0 && runs.every(r => r.rate), todo: "press Analyse all runs (RETIS or Rates page), then the rates appear at the arrows" },
+    { name: "CV analysis", done: false, todo: "CV analysis page: CVs with their free energy and their predictive power (being built, roadmap steps 4 and 5)" },
   ];
 }
 function renderSteps() {
@@ -676,14 +679,15 @@ function renderSteps() {
 }
 // the step bar works like the sheets of a workbook: Engine ... Generate share the drawing, MD, RETIS and Rates are pages of their own
 let PAGE = "scheme";
-const STEP_PAGE = ["scheme", "scheme", "scheme", "scheme", "scheme", "md", "retis", "retis", "retis", "rates"];
-const PAGE_NAME = { scheme: "Scheme", md: "MD", retis: "RETIS", rates: "Rates" };
-const PAGE_HELP = { scheme: "the drawing: engine, states, arrows, order parameters", md: "MD page: one sheet per state (temperature, λ, skipped start, failures)", retis: "RETIS page: one sheet per run (flux, crossing probability, rate, block errors, free energy)", rates: "the scheme with the rates (read-only); click an arrow or a state to open its page" };
+const STEP_PAGE = ["scheme", "scheme", "scheme", "scheme", "scheme", "md", "retis", "retis", "rates", "cv"];
+const PAGE_NAME = { scheme: "Scheme", md: "MD", retis: "RETIS", rates: "Rates", cv: "CV analysis" };
+const PAGE_HELP = { cv: "CV analysis page: collective variables on the stored paths, their free energy and their predictive power", scheme: "the drawing: engine, states, arrows, order parameters", md: "MD page: one sheet per state (temperature, λ, skipped start, failures)", retis: "RETIS page: one sheet per run (flux, crossing probability, rate, block errors, free energy)", rates: "the scheme with the rates (read-only); click an arrow or a state to open its page" };
 function showPage(p) {
-  PAGE = p; document.body.classList.remove("p-scheme", "p-md", "p-retis", "p-rates"); document.body.classList.add("p-" + p);
-  $("#page-md").classList.toggle("open", p === "md"); $("#page-retis").classList.toggle("open", p === "retis");
+  if (p === "predictive") p = "cv";   // old remembered place: predictive power lives on the CV analysis page
+  PAGE = p; document.body.classList.remove("p-scheme", "p-md", "p-retis", "p-rates", "p-cv"); document.body.classList.add("p-" + p);
+  $("#page-md").classList.toggle("open", p === "md"); $("#page-retis").classList.toggle("open", p === "retis"); $("#page-cv").classList.toggle("open", p === "cv");
   if (p !== "scheme" && mode !== "select") setMode("select");
-  if (p === "md") renderMdPage(); else if (p === "retis") renderRetisPage(false);
+  if (p === "md") renderMdPage(); else if (p === "retis") renderRetisPage(false); else if (p === "cv") renderCvPage();
   else { draw(); renderInspector(); }
   rememberHere();
   if (p === "rates" && !STATE_FE && Object.keys(STATUS || {}).length) refreshStateFE().then(() => { if (PAGE === "rates") { draw(); renderInspector(); } });
@@ -2327,8 +2331,10 @@ function drawRetisBody(v, t, pg) {
   if ((su.safeguard_notes || []).length) tr("not guarded", el("div", { class: "hint" }, ...(su.safeguard_notes || []).map(x => el("div", {}, x))));
   const upd = el("button", { class: "primary", title: "rate, flux, P_cross and free energy of this run from its paths so far (inft wham)", onclick: () => { busy(true, "analysing " + v.name); renderRetisPage(true); } }, "Analyse this run");
   const head = el("div", { class: "row" }, upd, el("span", { class: "hint" }, pg.status === "ok" ? "analysed: " + pg.source + ", " + pg.n_paths + " paths, " + pg.reactive + " reach λ_B" + (pg.stale ? " — new paths since: press Update" : "") : pg.status + ((pg.analysis_error || pg.error) ? ": " + (pg.analysis_error || pg.error) : "")));
-  body.append(el("div", { class: "cards" }, card("Setup", setup), card("Analysis", head, summaryTable(pg))));
-  const lb = lbBox(v); if (lb) body.append(lb);
+  // the λ_B check is part of the run's setup (not a step of the bar): before production the run checks on its
+  // P_cross that the paths reaching λ_B are committed
+  const lb = lbBox(v);
+  body.append(el("div", { class: "cards" }, lb ? card("Setup", setup, lb) : card("Setup", setup), card("Analysis", head, summaryTable(pg))));
   if (v.started) body.append(activeCard(v));
   if (pg.status !== "ok") { body.append(troubleCards(v, pg, t)); if (!pg.failure) body.append(scriptBox(pg, { run: v.name }, runActive(v)), logBox(pg.log, pg.log_tail, runActive(v))); return; }
   const intf = (su.interfaces || []);
@@ -2493,7 +2499,7 @@ function sync() { sys.name = $("#sysname").value; sys.workdir = $("#workdir").va
   // started inside a project (its system.json and generated runs / MDs): open it as the project itself
   if (existing.system && !q.get("project") && ((await api("/api/files?dir=" + encodeURIComponent(r.workdir))).dirs || []).some(d => d === "transitions" || d === "md")) {
     await openProject(r.workdir); await refreshAll();
-    if (["md", "retis", "rates", "scheme"].includes(q.get("page"))) showPage(q.get("page"));
+    if (["md", "retis", "rates", "scheme", "cv"].includes(q.get("page"))) showPage(q.get("page"));
     else restorePlace(await api("/api/start", { explicit: r.workdir }));
     if (q.has("home")) showHome();
     REMEMBER_ON = true; rememberHere();
@@ -2511,7 +2517,7 @@ function sync() { sys.name = $("#sysname").value; sys.workdir = $("#workdir").va
     if (st.project) { await openProject(st.project); await refreshAll(); if (!q.get("page")) restorePlace(st); log("reopened " + st.project + " (the last project; ⌂ Home for the others)", "ok"); }
     else showHome(st.reason === "first start" ? "" : st.reason);
   }
-  if (["md", "retis", "rates", "scheme"].includes(q.get("page"))) showPage(q.get("page"));
+  if (["md", "retis", "rates", "scheme", "cv"].includes(q.get("page"))) showPage(q.get("page"));
   if (q.has("home")) showHome();
   REMEMBER_ON = true; rememberHere();
 })();
@@ -2522,14 +2528,31 @@ function rememberHere() {
   clearTimeout(rememberTimer);
   rememberTimer = setTimeout(() => { const project = $("#workdir").value; if (project) api("/api/remember", { project, page: PAGE, selection: { run: RETIS_TAB, state: MD_TAB } }).catch(() => {}); }, 800);
 }
+// ---------- CV analysis page (step 10): CV + free energy, CV + predictive power (ROADMAP.md §4, §5)
+let CV_TAB = "fe";
+function renderCvPage() {
+  const tabs = $("#cv-tabs"), body = $("#cv-body"); tabs.innerHTML = ""; body.innerHTML = "";
+  [["fe", "CV + free energy"], ["pp", "CV + predictive power"]].forEach(([k, label]) =>
+    tabs.append(el("div", { class: "tab" + (CV_TAB === k ? " on" : ""), onclick: () => { CV_TAB = k; renderCvPage(); } }, label)));
+  const runs = Object.values(STATUS || {}).filter(r => r.exists && r.started);
+  const status = el("div", { class: "hint" }, runs.length ? runs.length + " run" + (runs.length > 1 ? "s" : "") + " with paths: " + runs.map(r => r.name).join(", ") : "no run has paths yet: the analysis works on the stored paths of the RETIS runs");
+  if (CV_TAB === "fe") body.append(card("CV + free energy", el("div", {}, "Collective variables evaluated once on every stored path (cached next to the packed path store), and the free energy over one CV or a pair of CVs from the reweighted path ensemble: forward and backward runs of a pair combined, the MD basins of the states at the ends, side by side per temperature."),
+    el("ul", {}, el("li", {}, "CV library: the order-parameter candidates of the detector, defect CVs (distance to the defect centre, dimer orientation), your own Python CVs"),
+      el("li", {}, "1D and 2D free energy per run, per pair of runs and per temperature"),
+      el("li", {}, "needs the [0⁻] path weights of inftools (available since the upstream merge)")),
+    el("div", { class: "infobox" }, "Not built yet: this is roadmap step 4, next in line."), status));
+  else body.append(card("CV + predictive power", el("div", {}, "Which CVs predict whether a path that crosses λ_A goes on to B: the transmission T_A and the skill per CV at λ_A and at chosen crossing probabilities, the best CV pair, CV profiles of reactive against unreactive paths, per temperature."),
+    el("ul", {}, el("li", {}, "uses the CV cache of the free-energy part and the outcome and weight of every path"), el("li", {}, "reuses the cv-profet code of the CsPbBr3 paper (where it lives is still open)")),
+    el("div", { class: "infobox" }, "Not built yet: roadmap step 5, after the free energy."), status));
+}
 function restorePlace(st) {
   const sel = (st && st.selection) || {};
   if (sel.run) RETIS_TAB = sel.run;
   if (sel.state) MD_TAB = sel.state;
-  if (st && st.page && st.page !== PAGE && ["md", "retis", "rates", "scheme"].includes(st.page)) showPage(st.page);
+  if (st && st.page && st.page !== PAGE && ["md", "retis", "rates", "scheme", "cv", "predictive"].includes(st.page)) showPage(st.page);
 }
 function ago(t) { const s = Date.now() / 1000 - t; return s < 90 ? "just now" : s < 5400 ? Math.round(s / 60) + " min ago" : s < 129600 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " days ago"; }
-const HOME_PAGE_NAME = { scheme: "drawing", md: "MD", retis: "RETIS", rates: "Rates" };
+const HOME_PAGE_NAME = { scheme: "drawing", md: "MD", retis: "RETIS", rates: "Rates", cv: "CV analysis", predictive: "CV analysis" };
 async function openRecent(path) {
   busy(true, "opening " + path); REMEMBER_ON = false;
   try { await openProject(path); await refreshAll(); restorePlace(await api("/api/start", { explicit: path })); } catch (e) { log(e.message, "bad"); }

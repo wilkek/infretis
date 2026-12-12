@@ -62,12 +62,13 @@ MODULES: Dict[str, Dict[str, Any]] = {
         "help": "which CVs predict whether an attempt succeeds: T_A and skill per CV at chosen crossing "
                 "probabilities, best CV pair, mechanism families",
         "requires": ["cv"],
-        "pages": ["predictive"],
+        "pages": [],            # a part of the CV analysis page (step 10), next to the free energy
     },
 }
 
-# page order in the step bar: the optional pages follow RETIS, Rates stays last
-PAGE_ORDER = ["scheme", "md", "retis", "cv", "predictive", "rates"]
+# page order in the step bar: the CV analysis page (CV + free energy, CV + predictive power) follows Rates
+# (step 10; user 2026-12-12); "predictive" is kept as a name for old remembered places
+PAGE_ORDER = ["scheme", "md", "retis", "rates", "cv", "predictive"]
 
 
 def enabled(system: Dict[str, Any]) -> List[str]:

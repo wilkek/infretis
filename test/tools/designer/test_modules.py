@@ -24,7 +24,7 @@ def test_modules_requires_and_pages():
     assert M.pages(sys_) == ["scheme", "md", "retis", "rates"]
     M.set_modules(sys_, ["predictive"])
     assert sys_["modules"] == ["cv", "predictive"]          # required module switched on along
-    assert M.pages(sys_) == ["scheme", "md", "retis", "cv", "predictive", "rates"]
+    assert M.pages(sys_) == ["scheme", "md", "retis", "rates", "cv"]     # predictive power lives on the CV page
     assert M.check(["predictive"]) == {"predictive": "needs CVs + free energy"}
     with pytest.raises(ValueError):
         M.set_modules(sys_, ["nonsense"])
