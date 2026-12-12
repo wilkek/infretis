@@ -43,7 +43,159 @@ def log_tail(folder: str, n: int = 40) -> Tuple[str, str]:
         text = fh.read()[-60000:]
     text = text.split("JOB STATISTICS")[0]
     lines = [ln.rstrip() for ln in text.splitlines() if ln.strip() and not ln.startswith("│ ") and not re.fullmatch(r"=+", ln.strip())]
-    return log, "\n".join(lines[-n:])
+    # infretis writes to the slurm log only while starting (the run logs to sim.log), so its end can be old:
+    # say when it was last written
+    import time
+
+    mtime = os.path.getmtime(os.path.join(folder, log))
+    age = max(0.0, time.time() - mtime)
+    ago = f"{age / 60:.0f} min ago" if age < 5400 else f"{age / 3600:.1f} h ago"
+    return f"{log} (last written {time.strftime('%H:%M', time.localtime(mtime))}, {ago})", "\n".join(lines[-n:])
+
+
+def job_script(folder: str, name: str) -> Dict[str, str]:
+    """The SLURM input of a folder: its job script (run.sh / md.sh) split into the #SBATCH lines and the rest."""
+    path = os.path.join(folder, name)
+    if not os.path.isfile(path):
+        return {}
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        lines = fh.read().splitlines()
+    head = [ln for ln in lines if ln.startswith("#SBATCH")]
+    rest = [ln for ln in lines if not ln.startswith("#SBATCH")]
+    return {"file": name, "header": "\n".join(head), "body": "\n".join(rest)}
+
+
+def _lambda_edit_values(lambda_b: Any, cap: Any) -> Tuple[Optional[float], Any]:
+    lb = None if lambda_b in (None, "") else float(lambda_b)
+    if cap in (None, ""):
+        return lb, None
+    c = str(cap).strip().lower()
+    if c in ("auto", "none", "off", "no"):
+        return lb, "none" if c != "auto" else "auto"
+    return lb, float(cap)
+
+
+def set_run_lambda(tdir: str, lambda_b: Any = None, interface_cap: Any = None) -> Dict[str, Any]:
+    """λ_B and the λ cap of one run, set by hand on the RETIS page.
+
+    A run that has not started: written into its infretis.toml (λ_B stays when place_interfaces puts λ_A from
+    the MD). A started run: infinit_edits.toml, which infinit applies at the end of the current short round
+    (the paths of a round all have the same λ_B). Not in the production run: it has one λ_B and cap.
+    ``lambda_b`` None: unchanged; ``interface_cap`` "auto", "none", a number or None (unchanged).
+    """
+    import time
+
+    import tomli_w
+
+    lb, cap = _lambda_edit_values(lambda_b, interface_cap)
+    if lb is None and cap is None:
+        raise ValueError("nothing to change: give λ_B and/or the λ cap (auto, none or a number)")
+    with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+        cfg = tomli.load(fh)
+    intf = cfg["simulation"]["interfaces"]
+    if lb is not None and lb <= float(intf[0]):
+        raise ValueError(f"λ_B = {lb:g} must lie above λ_A = {intf[0]:g}")
+    if cap not in (None, "auto", "none") and lb is not None and cap > lb:
+        raise ValueError(f"λ cap {cap:g} above λ_B {lb:g}")
+    started = os.path.isdir(os.path.join(tdir, "load"))
+    inf = cfg.get("infinit") or {}
+    rounds, cstep = inf.get("steps_per_iter") or [], int(inf.get("cstep", -1))
+    changes = ([f"lambda_B {lb:g}"] if lb is not None else []) + ([f"lambda cap {cap}"] if cap is not None else [])
+    if started:
+        if cstep >= len(rounds) - 1:
+            raise ValueError("the production run has started: it keeps its λ_B and λ cap (Start anew to change them)")
+        f = os.path.join(tdir, "infinit_edits.toml")
+        edits: Dict[str, Any] = {}
+        if os.path.isfile(f):
+            with open(f, "rb") as fh:
+                edits = tomli.load(fh)
+        if lb is not None:
+            edits["lambda_b"] = lb
+        if cap is not None:
+            edits["interface_cap"] = cap
+        part = f + ".tmp"
+        with open(part, "wb") as fh:
+            tomli_w.dump(edits, fh)
+        os.replace(part, f)
+        how = f"pending: infinit applies it at the end of round {cstep + 1}"
+    else:
+        if gen.job_active(tdir):
+            raise ValueError("the job is starting (interfaces being placed): wait until it runs, then it applies "
+                             "from the next round, or stop it first")
+        d = cfg.setdefault("designer", {})
+        if lb is not None:
+            d["lambda_b_hand"] = lb
+            intf[-1] = lb
+        tis = cfg["simulation"].setdefault("tis_set", {})
+        if cap == "auto":
+            inf["auto_cap"] = True
+            tis.pop("interface_cap", None)
+        elif cap == "none":
+            inf["auto_cap"] = False
+            tis.pop("interface_cap", None)
+        elif cap is not None:
+            inf["auto_cap"] = False
+            tis["interface_cap"] = cap
+        cfg["infinit"] = inf
+        with open(os.path.join(tdir, "infretis.toml"), "wb") as fh:
+            tomli_w.dump(cfg, fh)
+        how = "written into infretis.toml (the run has not started)"
+    with open(os.path.join(tdir, "adjustments.log"), "a", encoding="utf-8") as fh:
+        fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  by hand: " + ", ".join(changes) + f" ({how})\n")
+    return {"changes": changes, "how": how}
+
+
+def lambda_edits(tdir: str) -> Dict[str, Any]:
+    """Pending (infinit_edits.toml) and applied (infinit_edits_<k>.applied.toml) changes by hand."""
+    out: Dict[str, Any] = {"pending": None, "applied": []}
+    f = os.path.join(tdir, "infinit_edits.toml")
+    try:
+        if os.path.isfile(f):
+            with open(f, "rb") as fh:
+                out["pending"] = tomli.load(fh)
+        for g in sorted(glob.glob(os.path.join(tdir, "infinit_edits_*.applied.toml"))):
+            with open(g, "rb") as fh:
+                out["applied"].append({"round": int(os.path.basename(g).split("_")[2].split(".")[0]) + 1,
+                                       **tomli.load(fh)})
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def set_job_header(folder: str, name: str, header: str) -> List[str]:
+    """Replace the #SBATCH lines of a folder's job script (the SLURM input box); returns the changed lines.
+
+    Only while no job of the folder is queued or running (a running job keeps the script it started with).
+    Every line must be an #SBATCH option, and --output=slurm-%j.log stays (the designer finds the job's log
+    and state through it). Noted in adjustments.log.
+    """
+    import time
+
+    path = os.path.join(folder, name)
+    if not os.path.isfile(path):
+        raise ValueError(f"no {name} in {folder} (Generate writes it)")
+    if gen.job_active(folder):
+        raise ValueError("a job of this folder is queued or running: stop it first, then change its SLURM input")
+    new = [ln.strip() for ln in header.splitlines() if ln.strip()]
+    bad = [ln for ln in new if not re.fullmatch(r"#SBATCH\s+-{1,2}[A-Za-z][\w-]*(\s*=?\s*\S.*)?", ln)]
+    if bad:
+        raise ValueError("only #SBATCH option lines, e.g. '#SBATCH --mem=32G'; not: " + "; ".join(bad))
+    if not any(re.fullmatch(r"#SBATCH\s+--output=slurm-%j\.log", ln) for ln in new):
+        raise ValueError("keep '#SBATCH --output=slurm-%j.log': the designer reads the job's log and state from it")
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    old = [ln for ln in lines if ln.startswith("#SBATCH")]
+    first = next((i for i, ln in enumerate(lines) if ln.startswith("#SBATCH")), 1)
+    rest = [ln for ln in lines if not ln.startswith("#SBATCH")]
+    out = rest[:first] + new + rest[first:]
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(out) + "\n")
+    changed = [f"{a} -> {b}" for a, b in zip(old, new) if a != b] + [f"+ {b}" for b in new[len(old):]] + \
+        [f"- {a}" for a in old[len(new):]]
+    if changed:
+        with open(os.path.join(folder, "adjustments.log"), "a", encoding="utf-8") as fh:
+            fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {name} SLURM input: " + "; ".join(changed) + "\n")
+    return changed
 
 
 def mark_inspected(folder: str) -> Optional[int]:
@@ -143,6 +295,7 @@ def md_page(system: Dict[str, Any], workdir: str, state_id: str) -> Dict[str, An
         out["slurm"] = gen.slurm_info(mdir)
         out["failure"] = gen.failure(mdir)
         out["log"], out["log_tail"] = log_tail(mdir)
+        out["script"] = job_script(mdir, "md.sh")
     return out
 
 
@@ -246,6 +399,11 @@ def retis_page(system: Dict[str, Any], tdir: str, compute: bool = False, fe2d: O
         with open(cache, "w", encoding="utf-8") as fh:
             json.dump(res, fh)
     res = res or {"status": "not analysed yet"}
+    # a failed analysis (inft wham) is part of the page, not a failed request: the page's request helper treats
+    # a top-level "error" as one and would show only that instead of the run's page
+    if "error" in res:
+        res = {**res, "analysis_error": res["error"]}
+        del res["error"]
     res["fe2d_ready"] = list(fe2d_ready(res))
     if not (res.get("fe2d") or {}).get("columns"):
         try:
@@ -260,6 +418,7 @@ def retis_page(system: Dict[str, Any], tdir: str, compute: bool = False, fe2d: O
     except Exception as exc:  # pylint: disable=broad-except
         res["diagnosis"] = {"error": str(exc), "ensembles": {}, "hints": []}
     res["log"], res["log_tail"] = log_tail(tdir)
+    res["script"] = job_script(tdir, "run.sh")
     res["failure"] = gen.failure(tdir)
     res["outcome"] = gen.run_outcome(tdir)
     try:
@@ -270,7 +429,20 @@ def retis_page(system: Dict[str, Any], tdir: str, compute: bool = False, fe2d: O
                         "safeguard_notes": d.get("safeguard_notes", []),
                         "storage": (cfg.get("output") or {}).get("storage", "dirs"), "storage_note": d.get("storage", ""),
                         "order_parameter": d.get("order_parameter", ""), "steps_per_iter": cfg["infinit"].get("steps_per_iter"),
-                        "cstep": cfg["infinit"].get("cstep")}
+                        "cstep": cfg["infinit"].get("cstep"),
+                        # the run's own values (the project's may have changed since it was generated)
+                        "timestep": (cfg.get("engine") or {}).get("timestep"), "subcycles": (cfg.get("engine") or {}).get("subcycles"),
+                        "maxlength": ((cfg.get("simulation") or {}).get("tis_set") or {}).get("maxlength"),
+                        "interface_cap": ((cfg.get("simulation") or {}).get("tis_set") or {}).get("interface_cap"),
+                        "auto_cap": bool(cfg["infinit"].get("auto_cap")),
+                        "auto_lambda_b": bool(cfg["infinit"].get("auto_lambda_b")),
+                        "lambda_b_hand": d.get("lambda_b_hand"),
+                        "lambda_b_moves": cfg["infinit"].get("lambda_b_moves") or [],
+                        "lambda_b_guesses": cfg["infinit"].get("lambda_b_guesses") or [],
+                        "extra_rounds": cfg["infinit"].get("extra_rounds"),
+                        "extra_rounds_done": int(cfg["infinit"].get("extra_rounds_done", 0) or 0),
+                        "dropped_rounds": cfg["infinit"].get("dropped_rounds") or [],
+                        "edits": lambda_edits(tdir), "started": os.path.isdir(os.path.join(tdir, "load"))}
     except (OSError, ValueError, KeyError):
         pass
     return res
@@ -423,7 +595,7 @@ STATUS_TEXT = {"ACC": "accepted", "BTX": "backward part too long (maxlength)", "
                "BTL": "backward part longer than this move's random length cap (detailed balance, not maxlength)",
                "FTL": "forward part longer than this move's random length cap (detailed balance, not maxlength)", "NCR": "no crossing of the ensemble's interface",
                "BWI": "backward part ends at the wrong interface", "KOB": "kicked outside", "REJ": "rejected (acceptance)",
-               "ERR": "engine error (unphysical frame / LAMMPS failure)", "UNP": "rejected by the order parameter (safeguard)",
+               "ERR": "engine error (unphysical frame / LAMMPS failure)", "NEP": "rejected: the path does not end in A or B (an MD that failed or stopped early)", "UNP": "rejected by the order parameter (safeguard)",
                "BTS": "backward part too short", "FTS": "forward part too short", "EXT": "extended", "MCR": "momenta change rejected"}
 
 
@@ -498,8 +670,10 @@ def diagnose(tdir: str) -> Dict[str, Any]:
                 h.append({"key": "rounds", "text": f"P_cross has not decayed yet (every path that got anywhere stops by λ = {pos[-1, 0]:.4g}): infinit cannot place interfaces from that; give the current round more moves"})
         except ValueError:
             pass
-    if out["round_length"] is not None and tot and out["round_length"] < 100 and k == 0:
-        h.append({"key": "rounds", "text": f"the first infinit round has only {out['round_length']} moves; the default protocol with {out.get('workers', 1)} workers is {gen.auto_rounds(out.get('workers', 1))} (5 x workers, growing) before the production round"})
+    # only a first round shorter than the default (5 x workers) is worth a note: the default itself is fine
+    default_first = gen.auto_rounds(out.get("workers", 1))[0]
+    if out["round_length"] is not None and tot and out["round_length"] < default_first and k == 0:
+        h.append({"key": "rounds", "text": f"the first infinit round has only {out['round_length']} moves, fewer than the default {default_first} (5 x {out.get('workers', 1)} workers; the default rounds are {gen.auto_rounds(out.get('workers', 1))}, growing, before the production round)"})
     try:
         with open(os.path.join(tdir, "md_interfaces.json"), encoding="utf-8") as fh:
             pa = (json.load(fh).get("percentiles") or {}).get("a") or {}
@@ -643,7 +817,12 @@ def run_wham(system: Dict[str, Any], tdir: str) -> Dict[str, Any]:
 INPLACE_TOML = [("zero_momentum", ("simulation", "tis_set", "zero_momentum")),
                 ("n_jumps", ("simulation", "tis_set", "n_jumps")),
                 ("interface_cap", ("simulation", "tis_set", "interface_cap")),
+                ("auto_cap", ("infinit", "auto_cap")),
+                ("auto_lambda_b", ("infinit", "auto_lambda_b")),
+                ("extra_rounds", ("infinit", "extra_rounds")),
+                ("converged_tol", ("infinit", "converged_tol")),
                 ("pL", ("infinit", "pL")), ("skip", ("infinit", "skip")),
+                ("chunk_size", ("output", "chunk_size")),
                 ("stop_when_converged", ("designer", "stop_when_converged")),
                 ("converge_every", ("designer", "converge_every")), ("converge_tol", ("designer", "converge_tol")),
                 ("converge_checks", ("designer", "converge_checks"))]
@@ -739,15 +918,31 @@ def _regen_run_plan(system: Dict[str, Any], spec: Dict[str, Any], tdir: str, mod
     item["_toml"] = {}
     for key, path in INPLACE_TOML:
         a, b = _get(main, path), _get(new, path)
+        if key == "interface_cap" and _get(new, ("infinit", "auto_cap")):
+            if _get(main, ("infinit", "auto_cap")):
+                continue    # automatic: infinit keeps setting it
+            b = None        # switched to automatic: infinit sets it at the next round
         if a != b:
             item["_toml"][path] = b
             item["changes"].append(f"{key} {a} -> {b}")
+    if _get(new, ("infinit", "auto_lambda_b")) and not _get(main, ("infinit", "lambda_b_guesses")):
+        try:
+            from infretis.tools.designer.place_interfaces import lambda_b_guesses_of
+            guesses = lambda_b_guesses_of(tdir, log=lambda *a: None)
+        except Exception:   # pylint: disable=broad-except
+            guesses = None
+        if guesses:
+            item["_toml"][("infinit", "lambda_b_guesses")] = guesses
+            item["changes"].append("lambda_B guesses from the MD of the end state: " + ", ".join(f"{g:g}" for g in guesses))
     k = int(main["infinit"].get("cstep", 0))
     old_rounds = [int(x) for x in main["infinit"].get("steps_per_iter", [])]
     done_moves = int(((restart or {}).get("current") or {}).get("cstep", 0) or 0)
     if not restart or int((restart.get("infinit") or {}).get("cstep", -9)) != k:
         done_moves = 0
     rounds = _new_rounds(old_rounds, k, done_moves, [int(x) for x in new["infinit"]["steps_per_iter"]])
+    if (int(main["infinit"].get("extra_rounds_done", 0) or 0) or main["infinit"].get("dropped_rounds")) and old_rounds:
+        # infinit added or dropped setup rounds: keep its rounds, only the production length follows the settings
+        rounds = old_rounds[:-1] + [int(new["infinit"]["steps_per_iter"][-1])]
     item["_rounds"] = rounds if rounds != old_rounds else None
     if item["_rounds"]:
         item["changes"].append(f"infinit rounds {old_rounds} -> {rounds} (rounds 1..{max(k, 0)} done)")

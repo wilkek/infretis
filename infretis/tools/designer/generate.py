@@ -44,12 +44,15 @@ DEFAULTS = {
     "interface_margin": 0.2,
     "n_jumps": 3,
     "seed": 0,
-    "chunk_size": 1073741824,
+    "chunk_size": 268435456,
     "slurm_partition": "",
     "slurm_time": "24:00:00",
     "slurm_mem": "4G",
     "env_line": "",
     "zero_momentum": True,
+    "auto_lambda_b": "yes",   # infinit moves lambda_B into B when the paths reaching it are not committed
+    "converged_tol": 0.2,     # setup rounds dropped once no interface moves by more than this x its spacing
+    "extra_rounds": 5,        # most setup rounds added before production while P_cross does not reach lambda_B
     "md_nsteps": 2000,        # legacy: recorded frames; md_steps (MD steps) takes over when set
     "md_steps": "",           # empty: md_nsteps x md subcycles
     "md_skip": 0.2,
@@ -85,15 +88,28 @@ SETTINGS_HELP = {
                         "fraction of the A -> B range inside it. The MD frames replace them (80/20 rule) when a run starts.",
     "n_jumps": "tis_set.n_jumps: number of subcycle jumps of a wire-fencing (wf) move; only for the wf shooting moves.",
     "seed": "simulation.seed of the random numbers.",
-    "chunk_size": "Packed path storage: size at which a trajectory chunk file is closed and a new one started (bytes).",
+    "chunk_size": "Packed path storage: size at which a trajectory chunk file is closed and a new one started (bytes; default 256 MiB). A path is never split: a longer path makes a chunk of its own. Released frames in a chunk that is less than half used are compacted away during the run.",
     "slurm_partition": "SLURM partition of run.sh (list from sinfo).",
     "slurm_time": "SLURM time limit of run.sh (hh:mm:ss).",
     "slurm_mem": "SLURM memory of run.sh.",
     "env_line": "Shell line put into run.sh before the run, e.g. 'source /path/env.sh' or 'module load ...'.",
     "zero_momentum": "tis_set.zero_momentum: remove the total momentum when velocities are drawn (not for 1-D toy systems "
                      "or systems with frozen atoms/walls).",
-    "interface_cap": "tis_set.interface_cap: lambda above which the [i+] ensembles stop (paths are cut); use it when too "
-                     "many paths run into B before the top interfaces are populated.",
+    "auto_lambda_b": "infinit, after every short round: when the paths that reach lambda_B are not committed "
+                     "(lambda_B check: P_cross still falls steeply right at lambda_B, lambda_B on the barrier), move "
+                     "lambda_B one step further into B for the next round: the next low quantile of the end state's "
+                     "MD (0.1, 0.5, 1, 2, 5, 10, 20 %). Only when at least 20 paths reach lambda_B, at most twice, "
+                     "never during production.",
+    "extra_rounds": "infinit: at most this many setup rounds (as long as the last one) added before the production "
+                    "run while the crossing probability does not reach lambda_B yet, or right after lambda_B moved. "
+                    "0: never.",
+    "converged_tol": "infinit: the setup rounds still to come are dropped (straight on to the production run) once "
+                     "the interfaces of a round agree with those it ran with: every interface moved by less than this "
+                     "fraction of its spacing, P_cross reaches lambda_B and lambda_B is not moved. 0: never.",
+    "interface_cap": "tis_set.interface_cap: lambda above which the [i+] ensembles stop (paths are cut) and no interfaces "
+                     "are placed. Empty or 'auto': infinit sets it after every round at lambda_90, the lowest lambda from "
+                     "which >= 90 % of the paths go on to lambda_B (none while no path reached lambda_B). A number: fixed "
+                     "cap. 'none': no cap.",
     "md_nsteps": "Legacy: length of the state MD in recorded frames (use md_steps).",
     "md_steps": "Length of the state MD in MD steps (an integer; Run MD, md/<state>/md.sh). It records a frame every "
                 "'MD subcycles' MD steps, so it has md_steps / subcycles frames. A RETIS run places lambda_A just above the 80th "
@@ -311,14 +327,20 @@ def interfaces_for(op: Dict[str, Any], probe: Dict[str, Any], sign: int, margin:
     pa = probe.get(key_a) or {}
     pbs = [probe[k] for k in keys_b if probe.get(k)]
     # start state: the 80th percentile of sign * lambda; end state: the 20th
+    # (the main peak alone when the start state has a side peak beyond a valley that the plain percentile
+    # falls into: place_interfaces.percentiles)
+    main_a = pa.get("p80_main") if sign > 0 else pa.get("p20_main")
     if pa.get("p80") is not None:
-        lam_a = pa["p80"] if sign > 0 else -pa["p20"]
+        lam_a = pa.get("p80_main", pa["p80"]) if sign > 0 else -pa.get("p20_main", pa["p20"])
     else:
         lam_a = la + margin * delta
     # end state: the edge of its MD towards A (min of sign * lambda); the 20th percentile when an edge is
     # missing (probes of an older version) or when it shows a transition (see below)
     lam_b_p20 = min(p["p20"] if sign > 0 else -p["p80"] for p in pbs) if pbs else None
-    edges = [p.get("min") if sign > 0 else (-p["max"] if p.get("max") is not None else None) for p in pbs]
+    # the edge of the main peak of the end state: a side peak or rare excursion towards A beyond a valley is not B
+    edges = [p.get("min_main", p.get("min")) if sign > 0 else
+             (-p.get("max_main", p["max"]) if p.get("max") is not None else None) for p in pbs]
+    main_b = any((p.get("min_main") if sign > 0 else p.get("max_main")) is not None for p in pbs)
     rule = "margin"
     if pbs and all(e is not None for e in edges):
         lam_b, rule = min(edges), "edge"
@@ -352,7 +374,9 @@ def interfaces_for(op: Dict[str, Any], probe: Dict[str, Any], sign: int, margin:
     if not from_b and rule != "margin":
         rule = "override"
     if info is not None:
-        info.update(lambda_b_rule=rule, note=note)
+        info.update(lambda_b_rule=rule, note=note,
+                    lambda_a_rule="main peak" if (from_a and main_a is not None) else ("p80" if from_a else "margin"),
+                    lambda_b_main=bool(from_b and rule == "edge" and main_b))
     if lam_b <= lam_a:
         if pa and pbs and not override:
             raise ValueError(
@@ -384,6 +408,15 @@ def rounds_setting(s: Dict[str, Any]) -> List[int]:
 
 
 # ----------------------------------------------------------------------------- settings from an infretis.toml
+def cap_setting(val: Any) -> Any:
+    """The interface_cap setting: 'auto' (empty, the default), None ('none'/'off': no cap) or a fixed float."""
+    if val is None or str(val).strip().lower() in ("", "auto"):
+        return "auto"
+    if str(val).strip().lower() in ("none", "off", "no"):
+        return None
+    return float(val)
+
+
 # designer setting <- (toml section path, key)
 TOML_SETTINGS = {
     "workers": ("runner", "workers"), "steps": ("simulation", "steps"), "seed": ("simulation", "seed"),
@@ -394,7 +427,8 @@ TOML_SETTINGS = {
 }
 # keys of a toml that every generated run sets itself: never carried over from an uploaded toml
 TOML_MANAGED = {"orderparameter", "designer", "current"}
-TOML_MANAGED_KEYS = {("infinit", "initial_conf"), ("infinit", "cstep"), ("infinit", "lamres"), ("infinit", "prev_Pcross"),
+TOML_MANAGED_KEYS = {("infinit", "initial_conf"), ("infinit", "auto_cap"), ("infinit", "auto_lambda_b"),
+                     ("infinit", "extra_rounds"), ("infinit", "converged_tol"), ("infinit", "lambda_b_guesses"), ("infinit", "cstep"), ("infinit", "lamres"), ("infinit", "prev_Pcross"),
                      ("simulation", "interfaces"),
                      ("simulation", "load_dir"), ("engine", "input_path"), ("output", "data_dir"), ("runner", "wmdrun")}
 
@@ -502,6 +536,9 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
     t, sign = spec["t"], spec["sign"]
     lam_a, lam_b, lamres = interfaces_for(spec["op"], t.get("probe") or {}, sign, float(s["interface_margin"]),
                                           spec["probe_keys"], spec.get("override"))
+    t = spec.get("t") or {}
+    if t.get("lambda_b") not in (None, "") and not spec.get("override") and float(t["lambda_b"]) > lam_a:
+        lam_b = round(float(t["lambda_b"]), 10)   # set by hand on the RETIS page
     workers = int(s["workers"])
     engine = engine_section(system["engine"], from_xyz)
     op = dict(op_section)
@@ -543,8 +580,16 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
             "chunk_size": int(s["chunk_size"]),
         },
     }
-    if s.get("interface_cap") not in (None, ""):
-        config["simulation"]["tis_set"]["interface_cap"] = float(s["interface_cap"])
+    t = spec.get("t") or {}
+    cap = cap_setting(t["interface_cap"] if t.get("interface_cap") not in (None, "") else s.get("interface_cap"))
+    if str(s.get("auto_lambda_b", "yes")).lower() not in ("no", "false", "0"):
+        config["infinit"]["auto_lambda_b"] = True
+    config["infinit"]["extra_rounds"] = int(s.get("extra_rounds", 5) or 0)
+    config["infinit"]["converged_tol"] = float(s.get("converged_tol", 0.2) or 0)
+    if cap == "auto":
+        config["infinit"]["auto_cap"] = True   # infinit sets it after every round at lambda_90
+    elif cap is not None:
+        config["simulation"]["tis_set"]["interface_cap"] = cap
     st = _states(system)
     designer = {"production_steps": int(s["steps"]),
                 "from": st[spec["from"]]["name"], "to": [st[x]["name"] for x in spec["targets"]],
@@ -553,6 +598,8 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
                 "stop_when_converged": str(s.get("stop_when_converged", "yes")).lower() not in ("no", "false", "0"),
                 "converge_every": float(s["converge_every"]), "converge_tol": float(s["converge_tol"]),
                 "converge_checks": int(s["converge_checks"])}
+    if t.get("lambda_b") not in (None, "") and not spec.get("override"):
+        designer["lambda_b_hand"] = float(t["lambda_b"])   # place_interfaces keeps it (lambda_A from the MD)
     # where place_interfaces finds the state MD (relative to the run directory) and what the interfaces came from
     probe = spec["t"].get("probe") or {}
     keys = [spec["probe_keys"][0]] + list(spec["probe_keys"][1])

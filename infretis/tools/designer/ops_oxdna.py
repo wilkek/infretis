@@ -214,7 +214,9 @@ def _section(cls: str, block, other, strands, settings: Dict[str, Any], sign: fl
         "class": cls, "module": "op_oxdna.py",
         "pairs": [list(p) for p in block], "pairs_other": [list(p) for p in other] if other else [list(p) for p in block],
         "segment1": s1, "segment2": s2,
-        "r_lo": float(settings.get("r_lo", 0.6)), "r_hi": 1.4, "tail": 0.1, "d_c": d_c, "scale": 1.0,
+        # r_lo 0.4: inside the range of H-bond distances of bonded pairs (0.36-0.50 SU), so lambda fluctuates continuously in
+        # the bonded state; with 0.6 it sits exactly at 0 in most frames there (stepwise, lambda_A crossings rare)
+        "r_lo": float(settings.get("r_lo", 0.4)), "r_hi": 1.4, "tail": 0.1, "d_c": d_c, "scale": 1.0,
         "sign": float(sign), "separation": separation, "strands": [list(x) for x in strands],
         "frozen": [int(x) for x in settings.get("frozen", [])], "guard": True,
         "temperature": float(settings.get("temperature", 0.1)),

@@ -455,7 +455,12 @@ chunk_size = 12345
     s["settings"]["interface_cap"] = ""      # a setting cleared in the form is not resurrected from the toml
     G.generate(s, str(tmp_path / "again"))
     cfg2 = tomli.load(open(tmp_path / "again" / "transitions" / "bound_to_free" / "infretis.toml", "rb"))
-    assert "interface_cap" not in cfg2["simulation"]["tis_set"]
+    assert "interface_cap" not in cfg2["simulation"]["tis_set"] and cfg2["infinit"]["auto_cap"] is True
+    assert "auto_cap" not in cfg["infinit"]          # a fixed cap: no automatic one
+    s["settings"]["interface_cap"] = "none"  # no cap at all
+    G.generate(s, str(tmp_path / "none"))
+    cfg3 = tomli.load(open(tmp_path / "none" / "transitions" / "bound_to_free" / "infretis.toml", "rb"))
+    assert "interface_cap" not in cfg3["simulation"]["tis_set"] and "auto_cap" not in cfg3["infinit"]
     assert cfg["orderparameter"]["class"] != "Old" and cfg["engine"]["class"] == "turtlemd" and "some_other_key" in cfg["engine"]
     assert cfg["infinit"]["cstep"] == -1 and cfg["simulation"]["interfaces"][0] != 1.0
     # the server route
@@ -1302,3 +1307,142 @@ def test_md_progress(tmp_path):
     assert p["done"] == 20 and p["frac"] == 0.2 and p["rate"] > 0 and p["eta"] > 0
     (md / "md_parts.json").write_text(json.dumps({"signature": "x", "parts": [{"file": "md_part0.lammpstrj", "n": 50}]}))
     assert G.md_progress(str(md))["done"] == 50 + 19   # a continued trajectory starts with the last kept frame
+
+
+def test_interfaces_main_peak_of_bimodal_states():
+    """A side peak beyond a valley (one frayed base pair in 25 % of the frames) holds the plain 80th percentile
+    of the start state and the lowest lambda of the end state: lambda_A / lambda_B go to the main peak."""
+    from infretis.tools.designer import place_interfaces as PI
+
+    rng = np.random.default_rng(1)
+    bound = np.abs(rng.normal(0.15, 0.08, 7500))
+    frayed = rng.normal(1.15, 0.08, 2500)
+    a = np.concatenate([bound, frayed])
+    pa = PI.percentiles(list(a))
+    assert pa["p80"] > 0.9 and 0.15 < pa["p80_main"] < 0.4 and 0.4 < pa["max_main"] < 1.0
+    # end state, run direction: lambda increases towards it; a rare excursion far below its peak
+    b = np.concatenate([10.0 + rng.normal(0, 0.1, 9000), 8.9 + rng.normal(0, 0.08, 800), 7.6 + rng.normal(0, 0.05, 200)])
+    pb = PI.percentiles(list(b))
+    assert 9.0 < pb["min_main"] < 9.8 and pb["min"] < 7.8
+    how = {}
+    la, lb, _ = G.interfaces_for({"lambda_a": pa["p50"], "lambda_b": pb["p50"], "label": "t"}, {"a": pa, "b0": pb}, 1, 0.2,
+                                 ("a", ["b0"]), info=how)
+    assert 0.15 < la < 0.4 and 9.0 < lb < 9.8
+    assert how["lambda_a_rule"] == "main peak" and how["lambda_b_main"]
+    # one peak with a plain tail: the old rule, no *_main entries
+    one = np.abs(rng.normal(0.15, 0.08, 10000))
+    p1 = PI.percentiles(list(one))
+    assert "p80_main" not in p1 and "max_main" not in p1 and "min_main" not in p1
+    how = {}
+    la, lb, _ = G.interfaces_for({"lambda_a": p1["p50"], "lambda_b": 10.0, "label": "t"},
+                                 {"a": p1, "b0": PI.percentiles(list(10.0 + rng.normal(0, 0.1, 5000)))}, 1, 0.2, ("a", ["b0"]), info=how)
+    assert abs(la - (np.floor(p1["p80"] / 0.001) + 1) * 0.001) < 1e-9 and how["lambda_a_rule"] == "p80" and not how["lambda_b_main"]
+
+
+def test_server_start_status_stop(tmp_path, monkeypatch, capsys):
+    """infretissimo start runs the server in the background (state file with pid and host), a second start
+    finds it, stop ends it; a stale entry (machine restarted) is cleaned up, one from another machine refuses."""
+    import socket
+
+    monkeypatch.setattr(S, "STATE_DIR", str(tmp_path / "state"))
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    wd = tmp_path / "wd"
+    wd.mkdir()
+    assert S.main(["start", "--workdir", str(wd), "--port", str(port)]) == 0
+    st = S._read_state(port)
+    assert st and st["host"] == S._host() and S._alive(st["pid"]) and S._port_answers(port)
+    assert S.main(["start", "--workdir", str(wd), "--port", str(port)]) == 0
+    assert "already playing" in capsys.readouterr().out
+    assert S.main(["stop", "--port", str(port)]) == 0
+    assert S._read_state(port) is None and not S._port_answers(port)
+    # stale entry of this machine: removed, the server starts
+    os.makedirs(S.STATE_DIR, exist_ok=True)
+    with open(S._state_file(port), "w", encoding="utf-8") as fh:
+        json.dump({"pid": 2 ** 22 + 7, "host": S._host(), "port": port, "workdir": str(wd), "started": "x", "log": "x"}, fh)
+    assert S.main(["start", "--workdir", str(wd), "--port", str(port)]) == 0 and S._port_answers(port)
+    assert S.main(["stop", "--port", str(port)]) == 0
+    # another machine: start and stop refuse, nothing is killed
+    with open(S._state_file(port), "w", encoding="utf-8") as fh:
+        json.dump({"pid": 1, "host": "elsewhere-node", "port": port, "workdir": str(wd), "started": "x", "log": "x"}, fh)
+    assert S.main(["start", "--port", str(port)]) == 1 and S.main(["stop", "--port", str(port)]) == 1
+    assert "elsewhere-node" in capsys.readouterr().out
+
+
+def test_job_script_header_edit(tmp_path, monkeypatch):
+    """The SLURM input box: the #SBATCH lines of run.sh are shown and replaced (logged), other lines refused."""
+    from infretis.tools.designer import pages
+
+    d = tmp_path / "run"
+    d.mkdir()
+    (d / "run.sh").write_text("#!/bin/bash\n#SBATCH --job-name=x\n#SBATCH --output=slurm-%j.log\n#SBATCH --mem=8G\n\necho hi\n")
+    sc = pages.job_script(str(d), "run.sh")
+    assert sc["header"].splitlines() == ["#SBATCH --job-name=x", "#SBATCH --output=slurm-%j.log", "#SBATCH --mem=8G"]
+    assert "echo hi" in sc["body"]
+    monkeypatch.setattr(G, "job_active", lambda folder: None)
+    ch = pages.set_job_header(str(d), "run.sh", sc["header"].replace("--mem=8G", "--mem=32G") + "\n#SBATCH --time=2:00:00")
+    assert ch == ["#SBATCH --mem=8G -> #SBATCH --mem=32G", "+ #SBATCH --time=2:00:00"]
+    text = (d / "run.sh").read_text()
+    assert text.startswith("#!/bin/bash\n#SBATCH --job-name=x\n") and "--mem=32G" in text and text.rstrip().endswith("echo hi")
+    assert "SLURM input" in (d / "adjustments.log").read_text()
+    for bad in ("#SBATCH --output=slurm-%j.log\nrm -rf /", "#SBATCH --mem=32G"):
+        with pytest.raises(ValueError):
+            pages.set_job_header(str(d), "run.sh", bad)
+    monkeypatch.setattr(G, "job_active", lambda folder: {"job": "1"})
+    with pytest.raises(ValueError, match="queued or running"):
+        pages.set_job_header(str(d), "run.sh", sc["header"])
+
+
+def test_lambda_b_settings_and_edits_by_hand(tmp_path):
+    """auto λ_B / extra rounds / converged rounds reach [infinit]; λ_B and the cap by hand per run."""
+    import tomli
+    from infretis.tools.designer import pages as P
+    from infretis.tools.designer import place_interfaces as PI
+
+    s = system(workdir=str(tmp_path), both=False)
+    s["settings"]["workers"] = 1
+    G.generate(s, str(tmp_path))
+    tdir = tmp_path / "transitions" / "bound_to_free"
+    cfg = tomli.load(open(tdir / "infretis.toml", "rb"))
+    inf = cfg["infinit"]
+    assert inf["auto_lambda_b"] is True and inf["extra_rounds"] == 5 and inf["converged_tol"] == 0.2
+    assert inf["auto_cap"] is True
+    # per arrow: λ_B and a fixed cap (Generate keeps them)
+    la0, lb0 = cfg["simulation"]["interfaces"]
+    hand, capv = round(lb0 + 0.25, 3), round(lb0 - 0.1, 3)
+    s["transitions"][0]["lambda_b"] = hand
+    s["transitions"][0]["interface_cap"] = str(capv)
+    s["settings"].update(auto_lambda_b="no", extra_rounds=0, converged_tol=0)
+    G.generate(s, str(tmp_path / "b"))
+    cfg = tomli.load(open(tmp_path / "b" / "transitions" / "bound_to_free" / "infretis.toml", "rb"))
+    assert cfg["simulation"]["interfaces"][-1] == hand and cfg["designer"]["lambda_b_hand"] == hand
+    assert cfg["simulation"]["tis_set"]["interface_cap"] == capv and "auto_cap" not in cfg["infinit"]
+    assert "auto_lambda_b" not in cfg["infinit"] and cfg["infinit"]["extra_rounds"] == 0
+    # not started: straight into infretis.toml
+    lam_a = tomli.load(open(tdir / "infretis.toml", "rb"))["simulation"]["interfaces"][0]
+    r = P.set_run_lambda(str(tdir), lam_a + 0.5, "none")
+    cfg = tomli.load(open(tdir / "infretis.toml", "rb"))
+    assert cfg["simulation"]["interfaces"][-1] == lam_a + 0.5 and cfg["designer"]["lambda_b_hand"] == lam_a + 0.5
+    assert cfg["infinit"]["auto_cap"] is False and "interface_cap" not in cfg["simulation"]["tis_set"]
+    assert "infretis.toml" in r["how"]
+    with pytest.raises(ValueError):
+        P.set_run_lambda(str(tdir), lam_a - 1, None)
+    # started, in a short round: pending for infinit
+    (tdir / "load").mkdir()
+    cfg["infinit"]["cstep"] = 1
+    import tomli_w
+    tomli_w.dump(cfg, open(tdir / "infretis.toml", "wb"))
+    P.set_run_lambda(str(tdir), lam_a + 0.7, None)
+    P.set_run_lambda(str(tdir), None, "auto")
+    assert tomli.load(open(tdir / "infinit_edits.toml", "rb")) == {"lambda_b": lam_a + 0.7, "interface_cap": "auto"}
+    assert P.lambda_edits(str(tdir))["pending"]["lambda_b"] == lam_a + 0.7
+    # production: refused
+    cfg["infinit"]["cstep"] = len(cfg["infinit"]["steps_per_iter"]) - 1
+    tomli_w.dump(cfg, open(tdir / "infretis.toml", "wb"))
+    with pytest.raises(ValueError, match="production"):
+        P.set_run_lambda(str(tdir), lam_a + 0.9, None)
+    # λ_B guesses: low quantiles of the nearest end state's MD beyond λ_B
+    b = list(np.linspace(5.0, 10.0, 1001))
+    g = PI.lambda_b_guesses([b, list(np.linspace(8.0, 12.0, 101))], 5.2)
+    assert g == sorted(g) and g[0] > 5.2 and g[-1] <= 6.0 + 1e-9

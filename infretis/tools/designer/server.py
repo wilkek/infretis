@@ -559,6 +559,43 @@ def api_adjust_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]
     return {"changes": changes}
 
 
+def api_outsource_status(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Where the RETIS runs of the project live, the space warning and the suggested folder of the dialog."""
+    from infretis.tools.designer import outsource as O
+
+    wd = _workdir(gen.normalize(body["system"]), default_workdir)
+    out = O.status(wd)
+    out["suggestion"] = O.suggestion(wd)
+    out["is_project"] = os.path.isfile(os.path.join(wd, "system.json"))
+    return out
+
+
+def api_outsource_plan(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """What outsourcing the runs into body['target'] would move, the free space there, and what forbids it."""
+    from infretis.tools.designer import outsource as O
+
+    wd = _workdir(gen.normalize(body["system"]), default_workdir)
+    return O.plan(wd, str(body.get("target") or ""))
+
+
+def api_outsource(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    """Move transitions/ + transitions_failed/ into body['target'] and leave symlinks (no submits meanwhile)."""
+    from infretis.tools.designer import outsource as O
+
+    wd = _workdir(gen.normalize(body["system"]), default_workdir)
+    with SUBMIT_LOCK:
+        return O.outsource(wd, str(body.get("target") or ""), progress or (lambda s: None))
+
+
+def api_bring_back(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    """Move the outsourced runs back into the project folder."""
+    from infretis.tools.designer import outsource as O
+
+    wd = _workdir(gen.normalize(body["system"]), default_workdir)
+    with SUBMIT_LOCK:
+        return O.bring_back(wd, progress or (lambda s: None))
+
+
 def api_stop_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """scancel the queued or running job of one run (RETIS sheet). infretis keeps restart.toml after every
     move, so Restart (or Run RETIS) resumes where it stopped; a cancelled job is no failure."""
@@ -780,6 +817,33 @@ def api_inspect(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     else:
         folder = os.path.join(workdir, "transitions", body["run"])
     return {"job": pages.mark_inspected(folder)}
+
+
+def api_job_script(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Save the #SBATCH lines of a run's run.sh or a state's md.sh (the SLURM input box)."""
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    if body.get("state"):
+        state = next(x for x in system["states"] if x["id"] == body["state"])
+        folder, name = gen.md_dir(workdir, state), "md.sh"
+    else:
+        folder, name = os.path.join(workdir, "transitions", body["run"]), "run.sh"
+    with SUBMIT_LOCK:
+        changed = pages.set_job_header(folder, name, body["header"])
+    return {"changed": changed, "script": pages.job_script(folder, name)}
+
+
+def api_run_lambda(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """λ_B and λ cap of one run by hand (RETIS page)."""
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    tdir = os.path.join(workdir, "transitions", os.path.basename(body["run"]))
+    with SUBMIT_LOCK:
+        return pages.set_run_lambda(tdir, body.get("lambda_b"), body.get("interface_cap"))
 
 
 def api_md_file(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
@@ -1039,6 +1103,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
             elif self.path == "/api/adjust_run":
                 self._json(HTTPStatus.OK, api_adjust_run(body, self.workdir))
+            elif self.path == "/api/outsource_status":
+                self._json(HTTPStatus.OK, api_outsource_status(body, self.workdir))
+            elif self.path == "/api/outsource_plan":
+                self._json(HTTPStatus.OK, api_outsource_plan(body, self.workdir))
+            elif self.path == "/api/outsource":
+                self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_outsource(body, self.workdir, progress), "outsource")})
+            elif self.path == "/api/bring_back":
+                self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_bring_back(body, self.workdir, progress), "bring back")})
             elif self.path == "/api/stop_run":
                 self._json(HTTPStatus.OK, api_stop_run(body, self.workdir))
             elif self.path == "/api/regenerate":
@@ -1055,6 +1127,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_export_path(body, self.workdir, progress), "export_path")})
             elif self.path == "/api/run_anew":
                 self._json(HTTPStatus.OK, api_run_anew(body, self.workdir))
+            elif self.path == "/api/job_script":
+                self._json(HTTPStatus.OK, api_job_script(body, self.workdir))
+            elif self.path == "/api/run_lambda":
+                self._json(HTTPStatus.OK, api_run_lambda(body, self.workdir))
             elif self.path == "/api/inspect":
                 self._json(HTTPStatus.OK, api_inspect(body, self.workdir))
             elif self.path == "/api/md_file":
@@ -1070,21 +1146,239 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {"error": str(err), "trace": traceback.format_exc()})
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Graphical designer for RETIS rate systems")
-    parser.add_argument("--workdir", default=".", help="where system.json and the runs live (default: cwd)")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--host", default="127.0.0.1")
-    args = parser.parse_args(argv)
-    Handler.workdir = os.path.abspath(args.workdir)
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    print(f"InfRETISsimo - compose your rate network: http://{args.host}:{args.port}/  (workdir {Handler.workdir})")
-    print(f"on a cluster: ssh -L {args.port}:localhost:{args.port} <login node>, then open the address locally")
+STATE_DIR = os.path.join(os.path.expanduser("~"), ".infretis_designer")
+DEFAULT_PORT = 8765
+COMMANDS = ("start", "stop", "restart", "status", "log", "serve", "play", "fine", "encore")
+ALIASES = {"play": "start", "fine": "stop", "encore": "restart"}   # the musical names
+
+
+def _state_file(port: int) -> str:
+    return os.path.join(STATE_DIR, f"server-{port}.json")
+
+
+def _log_file(port: int) -> str:
+    return os.path.join(STATE_DIR, f"server-{port}.log")
+
+
+def _host() -> str:
+    import socket
+
+    return socket.gethostname().split(".")[0]
+
+
+def _alive(pid: int) -> bool:
+    """True if pid is a running designer server (a reused pid of another program does not count)."""
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            cmd = fh.read().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True   # no /proc (macOS): trust the pid
+    return "designer.server" in cmd or "infretis-designer" in cmd or "infretissimo" in cmd
+
+
+def _port_answers(port: int, host: str = "127.0.0.1") -> bool:
+    import socket
+
+    with socket.socket() as sock:
+        sock.settimeout(0.5)
+        return sock.connect_ex((host, port)) == 0
+
+
+def _read_state(port: int) -> Optional[Dict[str, Any]]:
+    try:
+        with open(_state_file(port), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _all_states() -> List[Dict[str, Any]]:
+    out = []
+    if os.path.isdir(STATE_DIR):
+        for name in sorted(os.listdir(STATE_DIR)):
+            if name.startswith("server-") and name.endswith(".json"):
+                try:
+                    with open(os.path.join(STATE_DIR, name), encoding="utf-8") as fh:
+                        out.append(json.load(fh))
+                except (OSError, ValueError):
+                    pass
+    return out
+
+
+def _where(st: Dict[str, Any]) -> str:
+    """'running', 'gone' (stale entry) or 'elsewhere' (another machine: cannot be checked from here)."""
+    if st.get("host") != _host():
+        return "elsewhere"
+    return "running" if _alive(int(st["pid"])) else "gone"
+
+
+def _how_to_open(port: int, host: str) -> str:
+    return (f"  open  http://localhost:{port}/   in your browser\n"
+            f"  (VS Code forwards the port by itself; otherwise first, on your own computer:  ssh -L {port}:localhost:{port} {host})")
+
+
+def _serve(workdir: str, port: int, host: str) -> int:
+    import signal
+
+    Handler.workdir = os.path.abspath(workdir)
+    server = ThreadingHTTPServer((host, port), Handler)
+    # stop on SIGTERM ('stop') as on Ctrl+C
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    print(f"InfRETISsimo - compose your rate network: http://{host}:{port}/  (workdir {Handler.workdir})", flush=True)
+    print(f"on a cluster: ssh -L {port}:localhost:{port} {_host()}, then open the address locally", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        server.server_close()
+        st = _read_state(port)
+        if st and int(st.get("pid", -1)) == os.getpid():
+            try:
+                os.remove(_state_file(port))
+            except OSError:
+                pass
     return 0
+
+
+def _start(workdir: str, port: int, host: str) -> int:
+    st = _read_state(port)
+    if st:
+        where = _where(st)
+        if where == "running":
+            print(f"already playing on {st['host']} (pid {st['pid']}, folder {st['workdir']}, since {st['started']})")
+            if os.path.abspath(workdir) != st["workdir"]:
+                print(f"  that is not this folder ({os.path.abspath(workdir)}): to switch, infretissimo fine, then "
+                      "infretissimo play here (or open this folder in the page's file list)")
+            print(_how_to_open(port, st["host"]))
+            return 0
+        if where == "elsewhere":
+            print(f"a server on port {port} was started on {st['host']} (pid {st['pid']}, since {st['started']}); this is "
+                  f"{_host()}.\n  stop it there first (ssh {st['host']}, then: infretissimo stop), or use another port (--port)")
+            return 1
+        os.remove(_state_file(port))   # left over from a server that is gone (e.g. the machine restarted)
+    if _port_answers(port):
+        print(f"port {port} on {_host()} is in use by another program: choose another one with --port")
+        return 1
+    os.makedirs(STATE_DIR, exist_ok=True)
+    log = _log_file(port)
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(f"\n===== start {time.strftime('%Y-%m-%d %H:%M:%S')} on {_host()} =====\n")
+        proc = subprocess.Popen([sys.executable, "-m", "infretis.tools.designer.server", "serve", "--workdir",
+                                 os.path.abspath(workdir), "--port", str(port), "--host", host],
+                                stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    state = {"pid": proc.pid, "host": _host(), "port": port, "workdir": os.path.abspath(workdir),
+             "started": time.strftime("%Y-%m-%d %H:%M"), "log": log}
+    with open(_state_file(port), "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    for _ in range(60):
+        if proc.poll() is not None:
+            os.remove(_state_file(port))
+            print(f"the server did not start; the end of {log}:")
+            with open(log, encoding="utf-8", errors="replace") as fh:
+                print("".join(fh.readlines()[-15:]))
+            return 1
+        if _port_answers(port):
+            break
+        time.sleep(0.25)
+    print(f"♪ InfRETISsimo is playing on {_host()} (pid {proc.pid}, folder {state['workdir']})")
+    print(_how_to_open(port, _host()))
+    print("  end it with:  infretissimo fine      (it keeps playing when you close the terminal)")
+    return 0
+
+
+def _stop(port: int) -> int:
+    import signal
+
+    st = _read_state(port)
+    if not st:
+        if _port_answers(port):
+            print(f"port {port} answers, but not a server started with 'start' (started by hand? stop it with Ctrl+C there)")
+            return 1
+        print(f"no server on port {port}")
+        return 0
+    where = _where(st)
+    if where == "elsewhere":
+        print(f"the server runs on {st['host']}, this is {_host()}: ssh {st['host']}, then: infretissimo stop")
+        return 1
+    if where == "running":
+        pid = int(st["pid"])
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(40):
+            if not _alive(pid):
+                break
+            time.sleep(0.25)
+        else:
+            os.kill(pid, signal.SIGKILL)
+        print(f"♪ fine. (pid {pid} on {st['host']} stopped; the SLURM jobs of the runs go on without it)")
+    else:
+        print("the server had already ended")
+    try:
+        os.remove(_state_file(port))
+    except OSError:
+        pass
+    return 0
+
+
+def _status(port: Optional[int]) -> int:
+    states = [s for s in _all_states() if port is None or s.get("port") == port]
+    if not states:
+        print("no server running (start one with: infretissimo start)")
+        return 0
+    for st in states:
+        where = _where(st)
+        text = {"running": "running", "gone": "not running anymore (stale entry, removed)",
+                "elsewhere": f"started on {st['host']} (cannot be checked from {_host()})"}[where]
+        print(f"port {st['port']}: {text}; pid {st['pid']}, workdir {st['workdir']}, since {st['started']}, log {st['log']}")
+        if where == "running":
+            print(_how_to_open(int(st["port"]), st["host"]))
+        if where == "gone":
+            try:
+                os.remove(_state_file(int(st["port"])))
+            except OSError:
+                pass
+    return 0
+
+
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cmd = argv.pop(0) if argv and argv[0] in COMMANDS else None
+    cmd = ALIASES.get(cmd, cmd)
+    parser = argparse.ArgumentParser(
+        prog="infretissimo", description="Graphical designer for RETIS rate systems (InfRETISsimo)",
+        epilog="commands: play / start (in the background, survives closing the terminal), fine / stop, "
+               "encore / restart, status, log; "
+               "without a command it runs in the terminal until Ctrl+C")
+    parser.add_argument("--workdir", default=".", help="where system.json and the runs live (default: cwd)")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("INFRETISSIMO_PORT", DEFAULT_PORT)))
+    parser.add_argument("--host", default="127.0.0.1")
+    args = parser.parse_args(argv)
+    if cmd in (None, "serve"):
+        return _serve(args.workdir, args.port, args.host)
+    if cmd == "start":
+        return _start(args.workdir, args.port, args.host)
+    if cmd == "stop":
+        return _stop(args.port)
+    if cmd == "restart":
+        st = _read_state(args.port)
+        workdir = st["workdir"] if st and args.workdir == "." else args.workdir
+        rc = _stop(args.port)
+        return rc or _start(workdir, args.port, args.host)
+    if cmd == "status":
+        return _status(None)
+    if cmd == "log":
+        log = _log_file(args.port)
+        if not os.path.isfile(log):
+            print(f"no log for port {args.port} ({log})")
+            return 1
+        with open(log, encoding="utf-8", errors="replace") as fh:
+            print("".join(fh.readlines()[-40:]), end="")
+        return 0
+    return 2
 
 
 if __name__ == "__main__":

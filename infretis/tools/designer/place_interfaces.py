@@ -89,13 +89,99 @@ def all_frame_lambdas(rundir: str, config: Dict[str, Any], mdir: str, frames: Li
         os.chdir(cwd)
 
 
+def first_valley(arr: np.ndarray, direction: int, depth: float = 0.2, rise: float = 2.0, floor: float = 0.002,
+                 min_mass: float = 0.01) -> Optional[float]:
+    """Lambda of the density minimum between the main peak of ``arr`` and the nearest further cluster in
+    ``direction`` (+1: above the peak, -1: below), or None when the density only tails off.
+
+    A valley counts when its (3-bin smoothed) histogram count is at most ``depth`` x the peak, the density
+    rises again behind it to at least ``rise`` x the valley and ``floor`` x the peak, and at least
+    ``min_mass`` of the frames lie behind it. Example: an oxDNA block whose end pair frays in 25 % of the
+    frames has a second peak one open pair above the bound one.
+    """
+    arr = np.asarray(arr, dtype=float)
+    arr = arr[np.isfinite(arr)]
+    if arr.size < 50 or arr.max() <= arr.min():
+        return None
+    nb = int(np.clip(np.sqrt(arr.size), 30, 150))
+    cnt, edges = np.histogram(arr, bins=nb)
+    sm = np.convolve(cnt, np.ones(3) / 3, mode="same")
+    centers = 0.5 * (edges[1:] + edges[:-1])
+    top = int(np.argmax(sm))
+    peak = sm[top]
+    val = None
+    for i in (range(top + 1, nb) if direction > 0 else range(top - 1, -1, -1)):
+        if val is None or sm[i] < sm[val]:
+            val = i
+            continue
+        if sm[val] <= depth * peak and sm[i] >= max(rise * sm[val], floor * peak):
+            split = float(centers[val])
+            if (np.mean(arr > split) if direction > 0 else np.mean(arr < split)) >= min_mass:
+                return split
+    return None
+
+
 def percentiles(lam: List[float]) -> Dict[str, float]:
+    """Percentiles and extremes of lambda in one state's MD, plus those of its main peak alone.
+
+    p80_main / p20_main: the 80th / 20th percentile of the frames on the main peak's side of the nearest
+    valley above / below it, given only when the plain percentile lies beyond that valley (it would put
+    lambda_A into a side peak, e.g. one frayed base pair, cutting a metastable substate in two).
+    min_main / max_main: the valley below / above the main peak when frames lie beyond it (lambda_B at the
+    edge of the main peak of the end state, not at a rare excursion).
+    """
     arr = np.asarray(lam, dtype=float)
     arr = arr[np.isfinite(arr)] if np.isfinite(arr).any() else arr
     out = {f"p{p}": float(np.percentile(arr, p)) for p in (5, 20, 50, 80, 95)}
     out.update(n=int(arr.size), min=float(arr.min()), max=float(arr.max()), mean=float(arr.mean()),
                std=float(arr.std()))
+    up, down = first_valley(arr, +1), first_valley(arr, -1)
+    if up is not None:
+        if out["p80"] > up:
+            out["p80_main"] = float(np.percentile(arr[arr <= up], 80))
+        out["max_main"] = up
+    if down is not None:
+        if out["p20"] < down:
+            out["p20_main"] = float(np.percentile(arr[arr >= down], 20))
+        out["min_main"] = down
     return out
+
+
+GUESS_QUANTILES = (0.1, 0.5, 1, 2, 5, 10, 20)   # % of the end state's MD frames below the guess
+
+
+def lambda_b_guesses(lams_b: List[List[float]], lam_b: float) -> List[float]:
+    """Candidates for lambda_B beyond the edge of the end state (infinit moves lambda_B to one of them when the
+    paths that reach it are not committed, [infinit] auto_lambda_b): low quantiles of the MD of the nearest end
+    state, up to its 20th percentile (the mirror of lambda_A's 80/20 rule): lambdas that B's own MD visits."""
+    arrs = [np.asarray(v, float) for v in lams_b if len(v)]
+    if not arrs:
+        return []
+    arr = min(arrs, key=lambda a: float(np.percentile(a, 20)))
+    arr = arr[np.isfinite(arr)]
+    q = [round(float(np.percentile(arr, x)), 3) for x in GUESS_QUANTILES]
+    return sorted({v for v in q if v > lam_b})
+
+
+def lambda_b_guesses_of(rundir: str, log=print) -> Optional[List[float]]:
+    """lambda_b_guesses of a run from the MD of its end states (lambda per frame cached by md_lambdas);
+    None when that MD or its lambdas are missing."""
+    with open(os.path.join(rundir, "infretis.toml"), "rb") as fh:
+        config = tomli.load(fh)
+    d = config.get("designer") or {}
+    found, missing = md_of_run(rundir, config)
+    keys_b = [k for k in (d.get("md") or {}) if k != "a"]
+    if missing or not keys_b or any(k not in found for k in keys_b):
+        return None
+    lams = []
+    for k in keys_b:
+        mdir, frames = found[k]
+        full = all_frame_lambdas(rundir, config, mdir, frames, log)
+        if full is None:
+            return None
+        n0 = int(skip_of(mdir, float(d.get("md_skip", 0.2))) * len(full))
+        lams.append(list(full[n0:]) or list(full))
+    return lambda_b_guesses(lams, float(config["simulation"]["interfaces"][-1]))
 
 
 def md_of_run(rundir: str, config: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
@@ -362,6 +448,13 @@ def place(rundir: str, log=print) -> int:
             start = old
     finally:
         shutil.rmtree(exe_dir, ignore_errors=True)
+    hand_b = d.get("lambda_b_hand")
+    if hand_b is not None and float(hand_b) > lam_a:
+        log(f"place_interfaces: lambda_B set by hand: {hand_b} (the MD gives {lam_b})")
+        lam_b = float(hand_b)
+    guesses = lambda_b_guesses([lams[k] for k in keys_b], lam_b)
+    if guesses:
+        config["infinit"]["lambda_b_guesses"] = guesses
     config["simulation"]["interfaces"] = [lam_a, lam_b]
     config["infinit"]["lamres"] = lamres
     d["interfaces_source"] = "md"
@@ -369,16 +462,23 @@ def place(rundir: str, log=print) -> int:
     with open(toml_file, "wb") as fh:
         tomli_w.dump(config, fh)
     result = {"interfaces": [lam_a, lam_b], "lamres": lamres, "lambda_b_rule": how.get("lambda_b_rule"),
-              "lambda_b_note": how.get("note", ""), "percentiles": pct, "initial_conf": start,
+              "lambda_a_rule": how.get("lambda_a_rule"), "lambda_b_main": how.get("lambda_b_main", False),
+              "lambda_b_note": how.get("note", ""), "lambda_b_guesses": guesses,
+              "lambda_b_hand": hand_b, "percentiles": pct, "initial_conf": start,
               "initial_frame": [fname, int(idx)], "initial_lambda": lams["a"][k],
               "md": {k: v[0] for k, v in found.items()}}
     with open(os.path.join(rundir, "md_interfaces.json"), "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=1)
-    where_b = ("at the edge of the end state towards A (lowest lambda of its MD)" if how.get("lambda_b_rule") == "edge"
+    where_b = ("at the edge of the main peak of the end state towards A (a side peak / rare excursion beyond a "
+               "valley is not B)" if how.get("lambda_b_main") else
+               "at the edge of the end state towards A (lowest lambda of its MD)" if how.get("lambda_b_rule") == "edge"
                else "just below the 20th percentile of the end state")
+    where_a = ("just above the 80th percentile of the main peak of the start state (a side peak beyond a valley "
+               "held the plain 80th percentile)" if how.get("lambda_a_rule") == "main peak"
+               else "just above the 80th percentile of the start state")
     if how.get("note"):
         log(f"place_interfaces: {how['note']}")
-    log(f"place_interfaces: lambda_A = {lam_a} (just above the 80th percentile of the start state), lambda_B = {lam_b} "
+    log(f"place_interfaces: lambda_A = {lam_a} ({where_a}), lambda_B = {lam_b} "
         f"({where_b}), lamres = {lamres}; start from {start} (lambda {lams['a'][k]:.4g})")
     for k, p in pct.items():
         log(f"  {k} ({os.path.basename(found[k][0])}): {p['n']} frames, lambda p20 {p['p20']:.4g} p50 {p['p50']:.4g} "

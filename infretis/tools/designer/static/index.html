@@ -120,6 +120,8 @@
   .card h4 { margin:0 0 4px; font-size:13px; }
   .failbox { border:1px solid #fecaca; background:#fef2f2; border-radius:8px; padding:8px 10px; margin:8px 0; }
   .failbox.seen { border-color:#e5e7eb; background:#f8fafc; }
+  #space-warn { margin:0; border-radius:0; border-left:0; border-right:0; display:flex; gap:10px; align-items:center; }
+  #space-warn[hidden] { display:none; }
   .infobox { border:1px solid #fde68a; background:#fffbeb; border-radius:8px; padding:8px 10px; margin:8px 0; }
   pre.log { max-height:260px; overflow:auto; background:#0f172a; color:#e2e8f0; padding:8px; border-radius:6px; font-size:11px; white-space:pre-wrap; }
   svg.plot { width:100%; height:auto; background:#fff; }
@@ -133,7 +135,7 @@
   .state.md-done rect { stroke:var(--ok); stroke-width:2.2; }
   .state.md-running rect { stroke:#f59e0b; stroke-width:2.2; }
   .state.md-failed rect { stroke:var(--bad); stroke-width:2.5; fill:#fef2f2; }
-  .edge.run-running path:not(.hit) { stroke:#d97706; } .edge.run-finished path:not(.hit) { stroke:var(--ok); }
+  .edge.run-running path:not(.hit) { stroke:#eab308; } .edge.run-finished path:not(.hit) { stroke:var(--ok); }
   .edge.run-failed path:not(.hit) { stroke:var(--bad); }
   .edge.run-off path:not(.hit) { stroke:#9ca3af; stroke-dasharray:3 4; }
   .edge text.rate.bad { fill:var(--bad); font-weight:600; } .edge text.rate.off { fill:#6b7280; font-style:italic; }
@@ -236,6 +238,9 @@
   #files-list div.dir { font-weight:500; }
   #files-list span.sz { font-size:12px; }
   aside textarea, aside select, aside input[type=text], aside input[type=number] { background:#fff; }
+  textarea.sbatch { width:100%; box-sizing:border-box; font-family:ui-monospace, monospace; font-size:12px; margin:4px 0; }
+  details.slurmin { margin:6px 0; }
+  details.statsec > summary { cursor:pointer; margin:10px 0 4px; } details.statsec > summary h3 { margin:0; }
   .lockbox { background:#fff; border:1px solid var(--line); border-left:4px solid #94a3b8; box-shadow:var(--shadow-sm); font-size:13px; padding:8px 10px; }
   .infobox { background:#fffbeb; border:1px solid #fde68a; border-left:4px solid #f59e0b; }
   .pbar { display:inline-block; vertical-align:middle; width:120px; height:8px; border-radius:4px; background:#e5e7eb; overflow:hidden; margin-right:6px; }
@@ -364,9 +369,11 @@
   <button id="btn-submit" title="sbatch every generated run that has not started; a run waits for the MD jobs of its states and places its interfaces from their frames">Run RETIS</button>
   <button id="btn-restart" title="restart what stopped, at once: every RETIS run with a restart.toml resumes where it stopped (not queued, running, finished or converged ones), every state MD that stopped before its end continues from its last frame, and queued jobs that can never start (they wait for a job that failed) are queued again. Failed jobs are marked as inspected. Runs that never started are left to Run RETIS. Shows the plan first.">↻ Restart RETIS</button>
   <button id="btn-stopall" title="cancel every queued or running SLURM job of this project (state MDs and runs); runs resume from their last saved move with Restart or Run RETIS">■ Stop all</button>
+  <button id="btn-outsource" title="move the RETIS runs of this project (transitions/ and transitions_failed/) to another storage area, e.g. project space; they stay reachable through symlinks, the project folder stays where it is">Outsource runs…</button>
   <button id="btn-status" title="open the status window: the MD of every state, the progress of every run, its setup and its rate (looks again at the cluster now; the page also does that every minute while a job runs)">Status</button>
   <span id="busy" class="hint"></span>
 </header>
+<div id="space-warn" class="infobox" hidden></div>
 <nav id="steps"></nav>
 <main>
   <aside class="left">
@@ -526,6 +533,11 @@ function fieldInput(f, value) {
   if (note) lab.dataset.mdnote = "1", lab._note = () => { note.textContent = f.note(); };
   return lab;
 }
+// engine settings that define the ensemble (and the MD statistics behind lambda_A / lambda_B): fixed once an MD has started.
+// Everything else (time step, subcycles, LAMMPS/GROMACS program and arguments, all RETIS settings) only changes how the
+// runs generated afterwards sample it.
+const ENGINE_PHYSICS = new Set(["atom_style", "temperature", "frozen", "type_map", "wall", "salt", "seqdep", "integrator", "langevin_friction",
+  "langevin_fixcm", "calculator_settings.class", "builtin_module", "calculator_settings.extra", "cell", "pbc", "boltzmann", "potential", "box"]);
 function renderEngineForm() {
   const s = $("#engine"); s.innerHTML = "";
   Object.entries(ENGINES).forEach(([k, e]) => { const op = document.createElement("option"); op.value = k; op.textContent = e.label; s.append(op); });
@@ -540,10 +552,27 @@ function renderEngineForm() {
     const cur = sys.engine.settings[k] ?? (e.fields.find(x => x.key === k) || {}).default;
     return allowed.map(String).includes(String(cur));
   });
+  const locked = engineLocked();
   e.fields.forEach(f => {
     if (!active(f)) return;   // lines that do not apply to the current choices (e.g. atom style) are not shown
-    f._set = v => { sys.engine.settings[f.key] = v; if (controllers.has(f.key)) { renderEngineForm(); renderInspector(); draw(); } };
-    form.append(fieldInput(f, sys.engine.settings[f.key]));
+    f._set = v => {
+      // once an MD exists its frames are recorded every 'MD subcycles' steps; an empty MD subcycles followed the engine's,
+      // so it keeps the old value: new state MDs stay comparable with the started ones
+      if (locked && f.key === "subcycles" && (sys.settings.probe_subcycles ?? "") === "") { sys.settings.probe_subcycles = +engineSubcycles(); log("MD subcycles kept at " + sys.settings.probe_subcycles + " (the started MDs use it); the new subcycles apply to the RETIS runs generated from now on", "ok"); }
+      const oldFrame = frameTime();
+      sys.engine.settings[f.key] = v; if (controllers.has(f.key)) { renderEngineForm(); renderInspector(); draw(); }
+      const newFrame = frameTime();
+      if ((f.key === "subcycles" || f.key === "timestep") && oldFrame > 0 && newFrame > 0 && Math.abs(newFrame / oldFrame - 1) > 1e-9) {
+        // maxlength counts phase points: scale it so the longest allowed path keeps its time
+        const ml = +(sys.settings.maxlength || DEFAULTS.maxlength), nl = Math.max(10, Math.round(ml * oldFrame / newFrame));
+        sys.settings.maxlength = nl; log("max path length " + ml + " → " + nl + " phase points (time between phase points " + fmtNum(oldFrame) + " → " + fmtNum(newFrame) + ": same longest path time)", "ok");
+        renderEngineForm();
+      }
+    };
+    const node = fieldInput(f, sys.engine.settings[f.key]);
+    if (locked && ENGINE_PHYSICS.has(f.key)) { node.querySelectorAll("input, select, textarea").forEach(x => { x.disabled = true; }); node.title = "🔒 fixed: the MD of this project has started with it (it defines the ensemble)"; }
+    form.append(node);
+    if (f.key === "subcycles") form.append(maxlenField());
   });
   const files = $("#engine-files"); files.innerHTML = "";
   e.files.forEach(f => {
@@ -559,8 +588,9 @@ function renderEngineForm() {
   const form2 = $("#settings-form"); form2.innerHTML = "";
   const BASIC = new Set(["workers", "slurm_partition", "slurm_time", "slurm_mem", "env_line", "md_steps", "md_time", "md_skip", "forbid_other_states", "probe_subcycles", "stop_when_converged"]);
   const adv = el("details", { class: "adv" }, el("summary", {}, "Advanced RETIS / infinit settings (path length, infinit rounds, seed, ...)"));
-  const labels = { workers: "Workers (cores)", maxlength: "Max path length (phase points)", steps_per_iter: "infinit steps per iteration (JSON list)", steps: "Production steps", pL: "infinit pL", skip: "infinit skip fraction", md_steps: "State MD length (MD steps)", md_time: "SLURM time of a state MD", md_skip: "Skipped start of every state MD (equilibration; per state on the MD page)", forbid_other_states: "Safeguard: reject paths entering another state", stop_when_converged: "Stop a run once its rate's block error does not move", converge_every: "Convergence check every (minutes)", converge_tol: "Block error counts as stable below this relative change", converge_checks: "Stable checks in a row before the stop", probe_nsteps: "Probe length", probe_subcycles: "MD subcycles (MD steps between recorded frames)", interface_margin: "Provisional interface margin (fraction of A->B, before the MD)", n_jumps: "n_jumps", seed: "Seed", chunk_size: "Packed chunk size (bytes)", slurm_partition: "SLURM partition", slurm_time: "SLURM time", slurm_mem: "SLURM memory", env_line: "Environment line for run.sh (e.g. source env.sh)", zero_momentum: "Zero total momentum", interface_cap: "interface_cap (optional)" };
+  const labels = { workers: "Workers (cores)", maxlength: "Max path length (phase points)", steps_per_iter: "infinit steps per iteration (JSON list)", steps: "Production steps", pL: "infinit pL", skip: "infinit skip fraction", md_steps: "State MD length (MD steps)", md_time: "SLURM time of a state MD", md_skip: "Skipped start of every state MD (equilibration; per state on the MD page)", forbid_other_states: "Safeguard: reject paths entering another state", stop_when_converged: "Stop a run once its rate's block error does not move", converge_every: "Convergence check every (minutes)", converge_tol: "Block error counts as stable below this relative change", converge_checks: "Stable checks in a row before the stop", probe_nsteps: "Probe length", probe_subcycles: "MD subcycles (MD steps between recorded frames)", interface_margin: "Provisional interface margin (fraction of A->B, before the MD)", n_jumps: "n_jumps", seed: "Seed", chunk_size: "Packed chunk size (bytes)", slurm_partition: "SLURM partition", slurm_time: "SLURM time", slurm_mem: "SLURM memory", env_line: "Environment line for run.sh (e.g. source env.sh)", zero_momentum: "Zero total momentum", interface_cap: "interface_cap (optional)", auto_lambda_b: "Move λ_B into B when the paths reaching it are not committed", extra_rounds: "Extra setup rounds while P_cross does not reach λ_B (at most)", converged_tol: "Drop the remaining setup rounds once the interfaces move less than (× spacing)" };
   Object.entries(labels).forEach(([k, label]) => {
+    if (k === "maxlength") return;   // in the engine block, next to the subcycles
     const def = DEFAULTS[k];
     let f;
     if (k === "slurm_partition" && PARTITIONS.length) {
@@ -576,6 +606,10 @@ function renderEngineForm() {
     else if (k === "forbid_other_states") f = { key: k, label, type: "select", options: [{ value: "yes", label: "yes (default)" }, { value: "no", label: "no" }], default: String(def ?? "yes") };
     else if (k === "probe_nsteps") f = { key: k, label, type: "select", options: [100, 300, 500, 1000, 3000].map(n => ({ value: String(n), label: n + " phase points" })), default: String(def) };
     else if (k === "probe_subcycles") f = { key: k, label, type: "int", min: +engineSubcycles() || 1, placeholder: String(engineSubcycles()), default: "", note: () => "empty = the engine's " + engineSubcycles() + "; at least that (RETIS needs the finer resolution, the MD only the λ statistics). " + mdStepsNote() };
+    else if (k === "auto_lambda_b") f = { key: k, label, type: "select", options: [{ value: "yes", label: "yes (default): before production, after every short round" }, { value: "no", label: "no: λ_B stays" }], default: String(def ?? "yes") };
+    else if (k === "extra_rounds") f = { key: k, label, type: "select", options: [0, 1, 2, 3, 5, 10, 20].map(n => ({ value: String(n), label: n ? n + " (as long as the last setup round)" : "0: never" })), default: String(def ?? 5) };
+    else if (k === "converged_tol") f = { key: k, label, type: "select", options: [{ value: "0", label: "0: never, run all setup rounds" }, { value: "0.1", label: "0.1 (strict)" }, { value: "0.2", label: "0.2 (default)" }, { value: "0.3", label: "0.3" }], default: String(def ?? 0.2) };
+    else if (k === "interface_cap") f = { key: k, label: "interface_cap (λ cap)", type: "text", placeholder: "auto", default: "", note: () => "empty / auto: infinit sets it after every round at λ₉₀ (≥ 90 % of the paths from there go on to λ_B); a number: fixed; none: no cap" };
     else if (k === "workers") f = { key: k, label, type: "select", options: [1, 2, 4, 8, 16, 32, 64].map(String), default: String(def) };
     else if (k === "steps_per_iter") {
       const cur0 = sys.settings[k], lists = [[20, 40, 80, 160, 320], [50, 100, 200, 400, 800, 1600], [40, 160, 400, 1000, 2000], [100, 200, 400, 800, 1600, 3200, 6400]].map(a => JSON.stringify(a));
@@ -590,13 +624,13 @@ function renderEngineForm() {
     (BASIC.has(k) ? form2 : adv).append(fieldInput(f, cur));
   });
   form2.append(adv);
-  if (engineLocked()) {
-    ["#engine", "#toml-file"].forEach(q => { $(q).disabled = true; });
-    document.querySelectorAll("#engine-form input, #engine-form select, #engine-form textarea, #engine-files input").forEach(x => { x.disabled = true; });
-    $("#engine-form").prepend(el("div", { class: "lockbox" }, "🔒 Locked in: the MD of this project has started with this engine. For other engine settings type a new project name (a copy in a new folder)."));
-  } else $("#toml-file").disabled = false;
+  if (locked) {
+    $("#engine").disabled = true;
+    document.querySelectorAll("#engine-files input").forEach(x => { x.disabled = true; });
+    $("#engine-form").prepend(el("div", { class: "lockbox" }, "🔒 Partly locked: the MD of this project has started, so the engine, its files and what defines the ensemble (greyed out: temperature, force field, ...) are fixed. Time step, subcycles and all RETIS settings below can still change: they apply to the runs generated from now on (Generate). Started runs keep theirs (RETIS page: Adjust)."));
+  } else $("#engine").disabled = false;
+  $("#toml-file").disabled = false;
 }
-
 // ---------- workflow steps (the strip under the header)
 function engineReady() { const e = ENGINES[sys.engine.class]; if (!e) return false; return (e.files || []).every(fl => !fl.required || (sys.engine.files || {})[fl.key]); }
 function progress() {
@@ -661,7 +695,19 @@ function stepAction(i) {
 function mdSubcycles() { const v = sys.settings.probe_subcycles; return v !== undefined && v !== "" ? +v : +engineSubcycles() || 1; }
 function mdDefaultSteps() { return (+(sys.settings.md_nsteps || DEFAULTS.md_nsteps || 2000)) * mdSubcycles(); }
 function mdStepsNote() { const steps = sys.settings.md_steps !== undefined && sys.settings.md_steps !== "" ? +sys.settings.md_steps : mdDefaultSteps(), sub = mdSubcycles(); return "= " + Math.floor(steps / sub) + " frames, one every " + sub + " MD steps (" + steps + " MD steps)"; }
-function renderMdNotes() { document.querySelectorAll("#settings-form label[data-mdnote]").forEach(l => l._note && l._note()); }
+function engineTimestep() { const v = (sys.engine.settings || {}).timestep; return +(v !== undefined && v !== "" ? v : (((ENGINES[sys.engine.class] || { fields: [] }).fields.find(x => x.key === "timestep") || {}).default)); }
+function frameTime() { return +engineSubcycles() * engineTimestep(); }   // time between two phase points
+function fmtNum(x) { return Number((+x).toPrecision(3)).toLocaleString("en-US"); }
+function maxlenField() {
+  const f = { key: "maxlength", label: "Max path length (phase points)", type: "int", min: 10, placeholder: String(DEFAULTS.maxlength), default: "", note: () => maxlenNote(), help: SETTINGS_HELP.maxlength || "" };
+  f._set = v => { sys.settings.maxlength = v; };
+  const node = fieldInput(f, sys.settings.maxlength); node.classList.add("maxlen"); return node;
+}
+function maxlenNote() {
+  const ml = +(sys.settings.maxlength || DEFAULTS.maxlength), sub = +engineSubcycles(), dt = engineTimestep();
+  return ml > 0 && sub > 0 && dt > 0 ? "= " + fmtNum(ml * sub * dt) + " time units (" + ml.toLocaleString("en-US") + " phase points × " + sub + " MD steps × time step " + dt + "); runs that have started: Adjust on the RETIS page" : "";
+}
+function renderMdNotes() { document.querySelectorAll("#settings-form label[data-mdnote], #engine-form label[data-mdnote]").forEach(l => l._note && l._note()); }
 const SUBCYCLE_CHOICES = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];
 function engineSubcycles() { const e = sys.engine; const f = (ENGINES[e.class] || { fields: [] }).fields.find(x => x.key === "subcycles"); const v = (e.settings || {}).subcycles; return v !== undefined && v !== "" ? v : (f ? f.default : "?"); }
 function probeSubSelect(cur, set) { return sel([{ value: "", label: "λ every " + (sys.settings.probe_subcycles || engineSubcycles()) + " MD steps (settings)" }].concat(SUBCYCLE_CHOICES.map(n => ({ value: String(n), label: "λ every " + n + " MD steps" }))), cur ? String(cur) : "", set); }
@@ -1028,8 +1074,16 @@ function renderTomlInfo() {
 $("#toml-file").onchange = () => { const inp = $("#toml-file"); if (inp.files.length) importToml(inp.files[0]); inp.value = ""; };
 async function importToml(file) {
   try {
-    if (engineLocked()) { log("the MD has started: engine and settings of this project are locked in; type a new project name for a changed copy", "warn"); return; }
     const content = await readFile(file); const r = await api("/api/import_toml", { content, name: file.name });
+    if (engineLocked()) {   // only what does not define the ensemble: time step, subcycles, programs, RETIS settings
+      const kept = [], took = [];
+      if (r.engine.class && r.engine.class !== sys.engine.class) kept.push("engine " + r.engine.class);
+      Object.entries(r.engine.settings || {}).forEach(([k, v]) => { if (ENGINE_PHYSICS.has(k)) { if (String(v) !== String(sys.engine.settings[k] ?? "")) kept.push(k); } else { sys.engine.settings[k] = v; took.push(k); } });
+      sys.settings = { ...sys.settings, ...r.settings };
+      renderEngineForm(); draw(); renderInspector();
+      log("settings read from " + file.name + " (the MD has started: ensemble settings kept" + (kept.length ? "; not taken: " + kept.join(", ") : "") + ")" + (r.notes.length ? ":\n  " + r.notes.join("\n  ") : ""), kept.length ? "warn" : "ok");
+      return;
+    }
     if (r.engine.class) sys.engine = { class: r.engine.class, settings: r.engine.settings, files: (sys.engine.class === r.engine.class ? sys.engine.files : {}) || {} };
     else Object.assign(sys.engine.settings, r.engine.settings);
     sys.settings = { ...sys.settings, ...r.settings }; sys.toml_base = r.base; sys.toml_name = file.name;
@@ -1081,6 +1135,29 @@ function renderInspector() {
   nodes.reverse().forEach(after);
 }
 // does-not-occur switch of an arrow: no run is written or submitted for it (too fast for RETIS, unstable dynamics, ...)
+// λ_B and λ cap of one run by hand: not started → its infretis.toml; started → infinit applies it at the end of
+// the current short round (infinit_edits.toml); the arrow keeps them for Generate
+function lambdaEditor(v, t, su) {
+  const intf = su.interfaces || [], lamB = intf[intf.length - 1];
+  const inProd = su.started && su.steps_per_iter && (su.cstep ?? 0) >= su.steps_per_iter.length - 1;
+  const capNow = su.interface_cap != null ? String(su.interface_cap) : (su.auto_cap ? "auto" : "none");
+  const lb = el("input", { type: "text", size: 9, "data-keep": "1", placeholder: lamB != null ? String(lamB) : "λ_B" });
+  const cap = el("input", { type: "text", size: 9, "data-keep": "1", placeholder: capNow, title: "auto: λ₉₀ after every round; none: no cap; or a number" });
+  const msg = el("span", { class: "hint" });
+  const btn = el("button", {}, "Apply");
+  btn.onclick = async () => {
+    const body = { system: sys, run: v.name, lambda_b: lb.value.trim(), interface_cap: cap.value.trim() };
+    if (!body.lambda_b && !body.interface_cap) { msg.textContent = "type a λ_B and/or a cap (auto, none or a number)"; return; }
+    try {
+      sync(); const r = await api("/api/run_lambda", body);
+      if (t) { if (body.lambda_b) t.lambda_b = +body.lambda_b; if (body.interface_cap) t.interface_cap = body.interface_cap; await saveQuiet(); }
+      log(v.name + ": " + r.changes.join(", ") + " — " + r.how, "ok"); renderRetisPage(false);
+    } catch (e) { msg.textContent = e.message.split("\n")[0]; }
+  };
+  if (inProd || v.finished) { lb.disabled = cap.disabled = btn.disabled = true; msg.textContent = "the production run keeps its λ_B and cap (Start anew to change them)"; }
+  else msg.textContent = su.started ? "applies from the next round on (infinit, at the end of round " + ((su.cstep ?? 0) + 1) + ")" : "the run has not started: used when it starts";
+  return el("div", { class: "row lamedit" }, el("b", {}, "By hand: "), "λ_B ", lb, " λ cap ", cap, btn, msg);
+}
 function excludeRow(t) {
   const box = el("div", { class: "row" });
   const cb = el("input", { type: "checkbox", "data-keep": "1" }); cb.checked = !!t.exclude;
@@ -1466,6 +1543,74 @@ async function openStatus() {
   catch (e) { log(e.message, "bad"); } busy(false);
 }
 $("#btn-status").onclick = () => { sync(); openStatus(); };
+// ---------- outsourcing the RETIS runs: transitions/ + transitions_failed/ to a folder the user types in, symlinks stay
+const gbytes = n => n == null ? "?" : (n / 2 ** 30).toFixed(n < 2 ** 30 ? 2 : 1) + " GB";
+let OUTSRC = null;
+async function refreshOutsource() {
+  try { sync(); OUTSRC = await api("/api/outsource_status", { system: sys }); } catch (e) { OUTSRC = null; }
+  const b = $("#btn-outsource"), w = $("#space-warn");
+  if (b) { b.textContent = OUTSRC && OUTSRC.outsourced ? "Runs outsourced ↗" : "Outsource runs…"; b.title = OUTSRC && OUTSRC.outsourced ? "the RETIS runs are in " + OUTSRC.target + " (symlinks in the project); click to see or bring them back" : b.title; }
+  if (!w) return;
+  w.innerHTML = "";
+  if (OUTSRC && OUTSRC.warning) {
+    w.append(el("b", {}, "⚠ Storage: "), el("span", {}, OUTSRC.warning), OUTSRC.outsourced ? "" : el("button", { onclick: outsourceDialog }, "Outsource runs…"));
+    w.hidden = false;
+  } else w.hidden = true;
+}
+async function outsourceDialog() {
+  if (!needName()) return; sync();
+  let st; try { st = await api("/api/outsource_status", { system: sys }); } catch (e) { log(e.message, "bad"); return; }
+  if (!st.is_project) { log("save or generate the project first: outsourcing moves its RETIS runs", "warn"); return; }
+  const ov = el("div", { id: "overlay" }), close = () => ov.remove();
+  const dlg = el("div", { class: "dlg", style: "min-width:min(760px, 92vw)" });
+  dlg.append(el("h3", {}, "Outsource the RETIS runs"),
+    el("div", { class: "hint" }, "Only the RETIS runs move: transitions/ and transitions_failed/ (runs put aside by 'Start anew' land there, so it moves along and such moves stay quick). The project folder, system.json, the states and the state MDs (md/) stay where they are. The runs stay reachable through symlinks in the project, so their paths do not change. Not while a job of the project is queued or running; the copy is checked before the original is deleted."));
+  if (st.outsourced) {
+    const back = el("button", { onclick: async () => {
+      if (!confirm("Bring the RETIS runs back from " + st.target + " into the project folder?")) return;
+      close(); busy(true, "bringing the runs back");
+      try { const r = await runJob("/api/bring_back", { system: sys }, "bringing the runs back"); log("runs back in the project: " + r.moved.map(m => m.dir + " (" + m.how + ")").join(", "), "ok"); }
+      catch (e) { log(e.message, "bad"); }
+      busy(false); await refreshAll();
+    } }, "Bring them back…");
+    dlg.append(el("div", { class: "infobox" }, el("b", {}, "Outsourced: "), "the runs are in ", el("code", {}, st.target), el("div", { class: "row" }, back)));
+    dlg.append(el("div", { class: "row" }, el("button", { onclick: close }, "Close")));
+    ov.append(dlg); ov.onclick = (e) => { if (e.target === ov) close(); }; document.body.append(ov); return;
+  }
+  const inp = el("input", { type: "text", size: 72, value: st.suggestion || "", placeholder: "/path/on/a/larger/storage/area/" + (sys.name || "project") });
+  const info = el("div", {}), go = el("button", { class: "primary" }, "Outsource");
+  go.disabled = true;
+  let timer = null, last = null;
+  const check = async () => {
+    const target = inp.value.trim(); last = target;
+    let pl; try { pl = await api("/api/outsource_plan", { system: sys, target }); } catch (e) { info.innerHTML = ""; info.append(el("div", { class: "bad" }, e.message)); go.disabled = true; return; }
+    if (target !== last) return;
+    info.innerHTML = "";
+    if ((pl.moves || []).length) {
+      const tb = el("table", {});
+      pl.moves.forEach(m => tb.append(el("tr", {}, el("td", {}, el("b", {}, m.dir + "/")), el("td", {}, m.create ? "does not exist yet: created empty there" : gbytes(m.bytes) + ", " + (m.entries || 0).toLocaleString("en-US") + " entries"), el("td", { class: "hint" }, "→ " + m.dst))));
+      info.append(tb);
+    }
+    if (pl.free != null) info.append(el("div", { class: "hint" }, "free there: " + gbytes(pl.free) + (pl.inodes_free != null ? ", " + pl.inodes_free.toLocaleString("en-US") + " inodes" : "") + (pl.same_storage ? " · same storage area: a quick rename" : " · other storage area: copied, checked, then the originals are deleted")));
+    (pl.problems || []).forEach(p => info.append(el("div", { class: "bad" }, p)));
+    go.disabled = (pl.problems || []).length > 0;
+  };
+  inp.oninput = () => { clearTimeout(timer); go.disabled = true; timer = setTimeout(check, 400); };
+  go.onclick = async () => {
+    const target = inp.value.trim();
+    if (!confirm("Move the RETIS runs of " + (sys.name || "this project") + " to\n" + target + "\n\nand leave symlinks in the project?")) return;
+    close(); busy(true, "outsourcing the runs");
+    try { const r = await runJob("/api/outsource", { system: sys, target }, "outsourcing the runs"); log("RETIS runs outsourced to " + r.target + ": " + r.moved.map(m => m.dir + " (" + m.how + ")").join(", ") + "\nthe project keeps symlinks to them", "ok"); }
+    catch (e) { log(e.message, "bad"); }
+    busy(false); await refreshAll();
+  };
+  dlg.append(el("label", { class: "f" }, "Move the runs to this folder (absolute path; ~ allowed; created if missing)", inp), info,
+    el("div", { class: "row" }, go, el("button", { onclick: close }, "Cancel")));
+  ov.append(dlg); ov.onclick = (e) => { if (e.target === ov) close(); }; document.body.append(ov);
+  inp.focus(); check();
+}
+$("#btn-outsource").onclick = () => outsourceDialog();
+
 $("#status-refresh").onclick = () => { sync(); openStatus(); };
 function applyStatus(r) {
   STATUS = r; RATES = {};
@@ -1557,8 +1702,9 @@ function activeCard(v) {
 }
 function lbBox(v) {
   const c = v && v.lambda_b_check; if (!c) return null;
-  return el("div", { class: "lbcheck " + lbClass(c) }, el("b", {}, "λ_B check — " + c.verdict + (c.stage ? " (" + c.stage + ")" : "")), el("div", {}, c.text || ""),
-    el("div", { class: "hint" }, "P(λ_B | λ) = P_cross(λ_B) / P_cross(λ) is the share of the paths crossing λ that go on to λ_B. " + (c.final ? "Checked on the P_cross the production interfaces were placed from (" + c.source + ")." : "Checked on the P_cross of the short infinit rounds so far; the final check, before production, uses the P_cross the production interfaces are placed from.") + " It does not move λ_B (the edge of B's MD toward A)."));
+  return el("div", { class: "lbcheck " + lbClass(c) }, el("b", {}, "λ_B check — " + c.verdict + (c.stage ? " (" + c.stage + ")" : "")), el("div", {}, (c.text || "") + (c.n_reached != null ? " — " + c.n_reached + " path" + (c.n_reached === 1 ? "" : "s") + " reach λ_B" + (c.n_reached < 20 ? ": too few to trust the verdict yet" : "") : "")),
+    el("div", { class: "hint" }, "P(λ_B | λ) = P_cross(λ_B) / P_cross(λ) is the share of the paths crossing λ that go on to λ_B. " + (c.final ? "Checked on the P_cross the production interfaces were placed from (" + c.source + ")." : "Checked on the P_cross of the short infinit rounds so far; the final check, before production, uses the P_cross the production interfaces are placed from.") + " " + (c.auto ? "infinit runs the same check after every short round and moves λ_B one step further into B when it is not committed (the next low quantile of B's MD; only with ≥ 20 paths reaching λ_B, at most twice); λ_B and the cap can also be set by hand (Adjust this run)." : "λ_B moves only by hand here (Adjust this run): the automatic move is off or the production run has started.")
+    + ((c.moves || []).length ? " Moved so far: " + c.moves.map(m => fmt(m[1]) + " → " + fmt(m[2]) + " after round " + (m[0] + 1)).join(", ") + "." : "")));
 }
 function renderOutput() {
   const body = $("#output-body"); body.innerHTML = "";
@@ -1567,11 +1713,20 @@ function renderOutput() {
   const runs = Object.values(STATUS).sort((x, y) => x.name.localeCompare(y.name));
   const th0 = (...c) => el("tr", {}, ...c.map(x => el("th", {}, x)));
   const mds = Object.values(MD || {});
-  body.append(el("h3", {}, "MD of the states"));
-  if (!mds.length) body.append(el("div", { class: "hint" }, "no MD yet (Generate runs writes md/<state>/, Run MD submits it)"));
+  // the MD section folds: folded by default once every MD is done, open while one runs, waits or failed; a click
+  // folds / unfolds it until the MD state changes (the refresh every minute keeps it)
+  const nDone = mds.filter(m => m.done).length, nFail = mds.filter(m => mdFailed(m)).length, nRun = mds.filter(m => !m.done && mdActive(m)).length;
+  const mdSig = [mds.length, nDone, nRun, nFail].join("/"); let saved = null;
+  try { const v = JSON.parse(localStorage.getItem("designer.statusMd") || "null"); if (v && v.sig === mdSig) saved = v.open; } catch (e) { saved = null; }
+  const mdSec = el("details", { class: "statsec" }, el("summary", {}, el("h3", { style: "display:inline" }, "MD of the states"),
+    el("span", { class: "hint" }, mds.length ? "  " + [nDone + " of " + mds.length + " done", nRun ? nRun + " running" : "", nFail ? nFail + " failed" : ""].filter(Boolean).join(", ") : "  none yet")));
+  mdSec.open = saved !== null ? saved : !(mds.length && nDone === mds.length);
+  mdSec.addEventListener("toggle", () => localStorage.setItem("designer.statusMd", JSON.stringify({ sig: mdSig, open: mdSec.open })));
+  if (!mds.length) mdSec.append(el("div", { class: "hint" }, "no MD yet (Generate runs writes md/<state>/, Run MD submits it)"));
   else { const t = el("table", {}, th0("state", "progress", "MD", "folder"));
     mds.forEach(m => t.append(el("tr", {}, el("td", {}, m.state || m.id || ""), el("td", {}, m.done ? el("span", { class: "pbar done" }, el("div", { style: "width:100%" })) : progBar(m) || ""), el("td", { class: mdFailed(m) ? "bad" : "" }, mdText(m)), el("td", {}, m.dir || ""))));
-    body.append(t); }
+    mdSec.append(t); }
+  body.append(mdSec);
   body.append(el("h3", {}, "RETIS runs"));
   const pt = el("table", {}, th0("run", "phase", "infinit rounds", "accepted paths", "crossing probability so far", "λ_B check", "last log line"));
   runs.forEach(v => { const bad = v.slurm && /FAILED|CANCELLED|TIMEOUT|OUT_OF_MEM|NODE_FAIL/.test(v.slurm.state || "");
@@ -1675,7 +1830,7 @@ function shownChanged() {
 async function refreshAll() {
   await refreshMd(); await refreshStatus(); STATUS_AT = new Date();
   const lk = engineLocked(); if (lk !== LOCKED) { LOCKED = lk; renderEngineForm(); }
-  updateRunButtons(); draw(); renderOutput(); renderInspector();
+  updateRunButtons(); draw(); renderOutput(); renderInspector(); refreshOutsource();
   if (PAGE === "md") { if (shownChanged()) renderMdPage(); else renderMdTabs(); }
   else if (PAGE === "retis") { if (shownChanged()) renderRetisPage(false); else renderRetisTabs(); }
 }
@@ -1695,6 +1850,29 @@ function failBox(f, logName, tail, target, what) {
   if (!f.inspected) box.append(el("div", { class: "row" }, el("button", { onclick: () => inspect(target) }, "Inspected: allow " + what + " again"), el("span", { class: "hint" }, what + " stays red and cannot be pressed until then")));
   else box.append(el("div", { class: "hint" }, what + " submits it again."));
   return box;
+}
+// the SLURM input of a run / state MD: the #SBATCH lines of its job script, editable while no job is queued or running
+function scriptBox(pg, target, active) {
+  const sc = pg.script || {}; if (!sc.file) return el("span", {});
+  const lines = (sc.header || "").split("\n");
+  const ta = el("textarea", { class: "sbatch", rows: String(Math.max(3, lines.length)), spellcheck: "false" }); ta.value = sc.header || "";
+  const mem = (lines.find(l => /--mem(-per-cpu)?=/.test(l)) || "").replace(/^#SBATCH\s+/, ""), cpus = (lines.find(l => /--cpus-per-task=/.test(l)) || "").replace(/^#SBATCH\s+/, "");
+  const save = el("button", { class: "primary", onclick: async () => {
+    busy(true, "saving the SLURM input of " + sc.file);
+    try {
+      const r = await api("/api/job_script", { system: sys, ...target, header: ta.value });
+      pg.script = r.script; ta.value = r.script.header;
+      log(sc.file + (target.run ? " of " + target.run : "") + ": " + (r.changed.length ? r.changed.join("; ") : "unchanged") + (r.changed.length ? " — the next start uses it (" + (target.run ? "Run RETIS / Restart" : "Run MD") + ")" : ""), "ok");
+    } catch (e) { log("SLURM input: " + e.message.split("\n")[0], "bad"); }
+    busy(false);
+  } }, "Save");
+  if (active) { ta.readOnly = true; save.disabled = true; }
+  const rest = el("details", {}, el("summary", { class: "hint" }, "the rest of " + sc.file), el("pre", { class: "log" }, sc.body || ""));
+  return el("details", { class: "slurmin" },
+    el("summary", { class: "hint" }, "SLURM input: " + sc.file + (mem || cpus ? " (" + [cpus, mem].filter(Boolean).join(", ") + ")" : "")),
+    ta, el("div", { class: "row" }, save, el("span", { class: "hint" }, active ? "a job is queued or running and keeps the script it started with: stop it to change this" :
+      "the #SBATCH lines (memory, time, cores, partition); saved into " + sc.file + " for its next start. Generate and applying changed settings write " + sc.file + " anew from the settings panel (SLURM memory, time, partition)")),
+    rest);
 }
 function logBox(name, tail, open) { if (!tail) return el("span", {}); const d = el("details", open ? { open: "" } : {}, el("summary", { class: "hint" }, "end of " + name), el("pre", { class: "log" }, tail)); return d; }
 // the rates page: the drawing (read-only) with the rates; this panel lists them
@@ -1819,9 +1997,9 @@ function drawMdBody(pg) {
   SHOWN = { page: "md", name: pg.id, sig: mdSig(Object.values(MD || {}).find(x => x.id === pg.id)) };
   const s = stateById(pg.id), m = Object.values(MD).find(x => x.id === pg.id) || {};
   body.append(el("h2", {}, "MD of " + pg.state), el("div", { class: "hint", id: "md-prog" }, progBar(m) || "", mdText(m) + " — " + pg.dir));
-  if (pg.failure && !pg.done) body.append(failBox(pg.failure, pg.log, pg.log_tail, { state: pg.id }, "Run MD"));
+  if (pg.failure && !pg.done) body.append(scriptBox(pg, { state: pg.id }, mdActive(m)), failBox(pg.failure, pg.log, pg.log_tail, { state: pg.id }, "Run MD"));
   if (!pg.done) {
-    if (!pg.failure) body.append(logBox(pg.log, pg.log_tail, mdActive(m)));
+    if (!pg.failure) body.append(scriptBox(pg, { state: pg.id }, mdActive(m)), logBox(pg.log, pg.log_tail, mdActive(m)));
     if (s) body.append(card("Use a trajectory made elsewhere", mdLine(s)));
     return;
   }
@@ -1872,7 +2050,7 @@ function drawMdBody(pg) {
   body.append(cards);
   body.append(card("λ of the runs on this MD", tb, el("div", { class: "hint" }, "λ_A: one λ step above the 80th percentile of the start state; λ_B: the edge of the end state towards A, the lowest λ of its MD (the run takes the lowest over its end states; the 20th percentile when the MD of B reaches λ_A). The run places them when it starts, with the skip set here; afterwards they are fixed.")));
   if (missing || runs.some(([, r]) => r.stale)) body.append(el("div", { class: "row" }, el("button", { onclick: async () => { busy(true, "evaluating λ on the MD of " + pg.state); try { await loadMdStats(true, { states: [pg.id] }); } catch (e) { log(e.message, "bad"); } busy(false); renderMdPage(true); } }, "Evaluate λ on this MD"), el("span", { class: "hint" }, "runs each order parameter on the frames (a few seconds to minutes)")));
-  if (pg.log_tail) body.append(logBox(pg.log, pg.log_tail, false));
+  if (pg.log_tail) body.append(scriptBox(pg, { state: pg.id }, mdActive(m)), logBox(pg.log, pg.log_tail, false));
   if (s) body.append(card("Replace with a trajectory made elsewhere", mdLine(s)));
 }
 
@@ -1904,7 +2082,7 @@ function drawRetisBody(v, t, pg) {
   const body = $("#retis-body"); body.innerHTML = "";
   SHOWN = { page: "retis", name: v.name, sig: runSig((STATUS || {})[v.name] || v) };
   body.append(el("h2", {}, v.from + " → " + v.to.join(" or ")), el("div", { class: "hint" }, v.name + " — " + runState(v) + " — " + v.dir));
-  if (pg.failure) body.append(failBox(pg.failure, pg.log, pg.log_tail, { run: v.name }, "Run RETIS"));
+  if (pg.failure) body.append(scriptBox(pg, { run: v.name }, runActive(v)), failBox(pg.failure, pg.log, pg.log_tail, { run: v.name }, "Run RETIS"));
   if (pg.outcome) body.append(el("div", { class: "infobox" }, el("b", {}, "Does not occur in RETIS: "), pg.outcome.reason || pg.outcome.outcome));
   if (runConverged(v)) body.append(el("div", { class: "infobox" }, el("b", {}, "Converged, stopped by itself: "), v.converged.reason || "the rate's block error does not move anymore", el("div", { class: "hint" }, "Run RETIS leaves it alone. ▶ Continue (Adjust this run, below) runs it on without the automatic stop, to get the rate error further down.")));
   else if (v.autostop_off) body.append(el("div", { class: "hint" }, "Continued after it converged: it runs without the automatic stop (until its rounds end or you stop it)."));
@@ -1914,16 +2092,31 @@ function drawRetisBody(v, t, pg) {
   const tr = (k, val) => setup.append(el("tr", {}, el("th", {}, k), el("td", {}, val)));
   if (su.interfaces) tr("interfaces", `${su.interfaces.length}: λ_A ${fmt(su.interfaces[0])} … λ_B ${fmt(su.interfaces[su.interfaces.length - 1])}` + (v.interfaces_source === "md" ? " (placed from the MD)" : v.interfaces_source === "hand" ? " (set by hand)" : " (provisional until the run starts)"));
   if (su.order_parameter) tr("order parameter", su.order_parameter);
-  if (su.steps_per_iter) tr("infinit rounds", su.steps_per_iter.join(", ") + " (now at round " + ((su.cstep ?? 0) + 1) + "; the last is the production run)");
+  if (su.timestep != null) {
+    const ft = +su.timestep * +(su.subcycles || 1);
+    tr("time step", `${su.timestep} × ${su.subcycles ?? "?"} MD steps = ${fmtNum(ft)} time units per phase point`);
+    if (su.maxlength != null) tr("max path length", `${(+su.maxlength).toLocaleString("en-US")} phase points = ${fmtNum(+su.maxlength * ft)} time units` + (v.started ? " (change: Adjust this run, below)" : ""));
+  }
+  if (su.auto_cap || su.interface_cap != null) tr("λ cap (interface_cap)", su.interface_cap != null
+    ? su.interface_cap + (su.auto_cap ? " (automatic: λ₉₀ of the last round, ≥ 90 % of the paths from there go on to λ_B; no interfaces above it)" : " (fixed)")
+    : "automatic: none yet (set after a round in which paths reach λ_B and commit before it)");
+  if (su.steps_per_iter) tr("infinit rounds", su.steps_per_iter.join(", ") + " (now at round " + ((su.cstep ?? 0) + 1) + "; the last is the production run)"
+    + (su.extra_rounds_done ? "; " + su.extra_rounds_done + " added by infinit (P_cross did not reach λ_B yet or λ_B moved)" : "")
+    + ((su.dropped_rounds || []).length ? "; dropped by infinit (interfaces converged): " + su.dropped_rounds.join(", ") : ""));
+  if ((su.lambda_b_moves || []).length) tr("λ_B moved", el("div", {}, ...su.lambda_b_moves.map(m => el("div", {}, "after round " + (m[0] + 1) + ": " + fmt(m[1]) + " → " + fmt(m[2]) + " (paths reaching it were not committed)"))));
+  if (su.lambda_b_hand != null) tr("λ_B by hand", fmt(su.lambda_b_hand) + " (λ_A from the MD)");
+  const ed = su.edits || {};
+  if (ed.pending) tr("pending (by hand)", Object.entries(ed.pending).map(([k, x]) => (k === "lambda_b" ? "λ_B " : "λ cap ") + x).join(", ") + ": infinit applies it at the end of round " + ((su.cstep ?? 0) + 1));
+  (ed.applied || []).forEach(a => tr("by hand", Object.entries(a).filter(([k]) => k !== "round").map(([k, x]) => (k === "lambda_b" ? "λ_B " : "λ cap ") + x).join(", ") + " (from round " + (a.round + 1) + " on)"));
   tr("path storage", (su.storage === "packed" ? "packed: a few files per run (few inodes)" : "one folder per path") + (su.storage_note ? " — " + su.storage_note : ""));
   tr("safeguard", (su.safeguard || []).length ? el("div", {}, ...(su.safeguard || []).map(x => el("div", {}, "rejects paths reaching " + x))) : "none");
   if ((su.safeguard_notes || []).length) tr("not guarded", el("div", { class: "hint" }, ...(su.safeguard_notes || []).map(x => el("div", {}, x))));
   const upd = el("button", { class: "primary", onclick: () => { busy(true, "inft wham on " + v.name); renderRetisPage(true); } }, "Update (inft wham)");
-  const head = el("div", { class: "row" }, upd, el("span", { class: "hint" }, pg.status === "ok" ? "analysed: " + pg.source + ", " + pg.n_paths + " paths, " + pg.reactive + " reach λ_B" + (pg.stale ? " — new paths since: press Update" : "") : pg.status + (pg.error ? ": " + pg.error : "")));
+  const head = el("div", { class: "row" }, upd, el("span", { class: "hint" }, pg.status === "ok" ? "analysed: " + pg.source + ", " + pg.n_paths + " paths, " + pg.reactive + " reach λ_B" + (pg.stale ? " — new paths since: press Update" : "") : pg.status + ((pg.analysis_error || pg.error) ? ": " + (pg.analysis_error || pg.error) : "")));
   body.append(el("div", { class: "cards" }, card("Setup", setup), card("Analysis", head, summaryTable(pg))));
   const lb = lbBox(v); if (lb) body.append(lb);
   if (v.started) body.append(activeCard(v));
-  if (pg.status !== "ok") { body.append(troubleCards(v, pg)); if (!pg.failure) body.append(logBox(pg.log, pg.log_tail, runActive(v))); return; }
+  if (pg.status !== "ok") { body.append(troubleCards(v, pg, t)); if (!pg.failure) body.append(scriptBox(pg, { run: v.name }, runActive(v)), logBox(pg.log, pg.log_tail, runActive(v))); return; }
   const intf = (su.interfaces || []);
   const lamA = intf[0], lamB = intf[intf.length - 1];
   const cards = el("div", { class: "cards" });
@@ -1940,8 +2133,8 @@ function drawRetisBody(v, t, pg) {
   cards.append(card("", linePlot({ title: "Free energy F(λ)", subtitle: "k_B T, from the reweighted paths", series: [{ pts: pg.free_energy || [], color: "#ea580c" }], xlabel: "λ", ylabel: "F / k_B T", xinclude: [lamB], vlines: [{ x: lamA, label: "λ_A" }, { x: lamB, label: "λ_B" }], empty: "no free energy (too few paths)" })));
   cards.append(card("", fe2dPanel(v, pg)));
   body.append(cards);
-  body.append(troubleCards(v, pg));
-  if (!pg.failure) body.append(logBox(pg.log, pg.log_tail, false));
+  body.append(troubleCards(v, pg, t));
+  if (!pg.failure) body.append(scriptBox(pg, { run: v.name }, runActive(v)), logBox(pg.log, pg.log_tail, false));
 }
 // panel 9: F(λ, y) with y another column of order.txt; computed by itself once the rate has converged
 function fe2dPanel(v, pg) {
@@ -1989,7 +2182,7 @@ function heatPlot(o) {
 // default infinit rounds (generate.auto_rounds): the first is 5 x workers moves, then progressively longer
 const ROUND_FACTORS = [1, 4, 10, 25, 50];
 function autoRounds(workers) { const w = Math.max(1, +(workers ?? sys.settings.workers ?? DEFAULTS.workers ?? 4) || 1); return ROUND_FACTORS.map(f => 5 * w * f); }
-function troubleCards(v, pg) {
+function troubleCards(v, pg, t) {
   const dg = pg.diagnosis || {}, row = el("div", { class: "cards" });
   const tb = el("table", {}, el("tr", {}, ...["ensemble", "moves", "outcome", "mean length", "max λ"].map(x => el("th", {}, x))));
   Object.keys(dg.ensembles || {}).sort((a, b) => +a - +b).forEach(k => { const e = dg.ensembles[k];
@@ -2063,7 +2256,8 @@ function troubleCards(v, pg) {
     el("label", { class: "f" }, "maxlength (phase points per path)", min), el("div", { class: "row" }, x10),
     el("div", { class: "row" }, apply, anew),
     el("div", { class: "row" }, regenSettings, regenAnew),
-    el("div", { class: "hint" }, "λ_A, the interfaces and the order parameter are fixed while the run exists: 'Start this run anew' puts it aside and unlocks its arrow.")));
+    el("h4", {}, "λ_B and λ cap"), lambdaEditor(v, t, pg.setup || {}),
+    el("div", { class: "hint" }, "λ_B and the cap can change while the run goes on (also while its job runs): infinit applies them at the end of the current round. λ_A, the interfaces in between and the order parameter are fixed while the run exists: 'Start this run anew' puts it aside and unlocks its arrow.")));
   return row;
 }
 function summaryTable(pg) {
@@ -2081,13 +2275,19 @@ function sync() { sys.name = $("#sysname").value; sys.workdir = $("#workdir").va
 (async () => {
   const r = await api("/api/engines"); ENGINES = r.engines; DEFAULTS = r.defaults; PARTITIONS = r.partitions || []; SETTINGS_HELP = r.settings_help || {}; $("#workdir").value = r.workdir; BASE = r.workdir; listFiles(BASE); workdirInfo();
   const existing = await api("/api/system?workdir=" + encodeURIComponent(r.workdir));
+  const q = new URLSearchParams(location.search);
+  // started inside a project (its system.json and generated runs / MDs): open it as the project itself
+  if (existing.system && !q.get("project") && ((await api("/api/files?dir=" + encodeURIComponent(r.workdir))).dirs || []).some(d => d === "transitions" || d === "md")) {
+    await openProject(r.workdir); await refreshAll();
+    if (["md", "retis", "rates", "scheme"].includes(q.get("page"))) showPage(q.get("page"));
+    return;
+  }
   if (existing.system) { sys = existing.system; sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = ""; log("loaded " + r.workdir + "/system.json as template", "ok"); }
   await autoRead(r.workdir, !!existing.system);
   projectFolder();   // the project name names the folder the runs go to, never the start folder itself
   renderEngineForm(); renderTomlInfo(); draw(); renderInspector();
   if (existing.system) await refreshAll();
   // ?project=<folder> opens a project, &page=md|retis|rates its sheet (bookmarkable)
-  const q = new URLSearchParams(location.search);
   if (q.get("project")) { await openProject(q.get("project")); await refreshAll(); }
   if (["md", "retis", "rates", "scheme"].includes(q.get("page"))) showPage(q.get("page"));
 })();

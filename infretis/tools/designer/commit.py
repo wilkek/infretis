@@ -18,10 +18,11 @@ During the short rounds the check uses the P_cross of the rounds so far
 (last_infretis_pcross.txt); from the production round on, the one the production
 interfaces were placed from (combo_<n-1>_pcross.txt, kept by infinit; for a run
 whose infinit did not keep it, computed once from combo_<n-1>.toml/.txt).
-Nothing here changes λ_B.
+Nothing here changes λ_B: infinit does ([infinit] auto_lambda_b, the same check after every short round).
 """
 from __future__ import annotations
 
+import glob
 import os
 import shutil
 import tempfile
@@ -38,49 +39,30 @@ FLAT_MIN = 1.5       # below: P_cross falls at λ_B as fast as on average (not c
 
 
 def check(x, p, lam_a: float, lam_b: float, level: float = LEVEL) -> Dict[str, Any]:
-    """The check on one P_cross curve (x ascending, p = P_cross(x), λ oriented from A to B)."""
-    x, p = np.asarray(x, float), np.asarray(p, float)
-    keep = p > 0
-    x, p = x[keep], p[keep]
-    span = abs(lam_b - lam_a) or 1.0
-    out: Dict[str, Any] = {"lambda_a": lam_a, "lambda_b": lam_b, "level": level}
-    if not len(x):
-        return {**out, "verdict": "no data", "text": "no crossing probability yet"}
-    out["lambda_max"] = float(x[-1])
-    if x[-1] < lam_b - 1e-9:
-        return {**out, "verdict": "not reached",
-                "text": f"no path got to λ_B = {lam_b:g} yet (furthest λ {x[-1]:.3f}): nothing to check yet"}
-    p_b = float(np.interp(lam_b, x, p))
-    out["p_b"] = p_b
+    """The check on one P_cross curve (x ascending, p = P_cross(x), λ oriented from A to B): the numbers of
+    infinit's own check (inftools lambda_b_commitment, which moves λ_B with [infinit] auto_lambda_b) and a text."""
+    from inftools.misc.infinit_helper import lambda_b_commitment
 
-    def lam_at(f: float) -> float:
-        # P_cross does not increase: the lowest λ from which P(λ_B | λ) = p_b / P(λ) >= f
-        ok = p <= p_b / f * (1 + 1e-12)
-        return float(x[int(np.argmax(ok))]) if ok.any() else lam_b
-
-    l90, l50 = lam_at(level), lam_at(0.5)
-    margin = (lam_b - l90) / span
-    p_a = float(np.interp(lam_a, x, p)) if x[0] <= lam_a else 1.0
-    even = np.log(1.0 / level) / max(np.log(max(p_a, p_b) / p_b), 1e-12)   # margin of an even decay
-    flat = margin / even if even > 0 else float("inf")
-    out.update({"lambda_90": l90, "lambda_50": l50, "margin": margin, "flattening": flat})
-    if p_b >= p_a * level:
-        out["verdict"] = "no decay"
+    out = lambda_b_commitment(x, p, lam_a, lam_b, level)
+    v = out["verdict"]
+    if v == "no data":
+        out["text"] = "no crossing probability yet"
+    elif v == "not reached":
+        out["text"] = f"no path got to λ_B = {lam_b:g} yet (furthest λ {out['lambda_max']:.3f}): nothing to check yet"
+    elif v == "no decay":
         out["text"] = "P_cross has not decayed between λ_A and λ_B: nothing to check"
-        return out
-    if flat >= FLAT_OK:
-        out["verdict"] = "committed"
-        out["text"] = (f"from λ = {l90:.3f} on, ≥ {level:.0%} of the paths go on to λ_B (50 % from {l50:.3f}): "
-                       f"they are committed {100 * margin:.0f} % of the λ range before λ_B, "
-                       f"{flat:.0f} × further than with an even decay of P_cross")
-    elif flat >= FLAT_MIN:
-        out["verdict"] = "borderline"
-        out["text"] = (f"P(λ_B | λ) reaches {level:.0%} only at λ = {l90:.3f}, just before λ_B = {lam_b:g} "
-                       f"(50 % from {l50:.3f}): λ_B lies near the end of the barrier")
     else:
-        out["verdict"] = "not committed"
-        out["text"] = (f"P_cross still falls right up to λ_B = {lam_b:g} (half of the paths crossing λ = {l50:.3f} "
-                       f"get there): the paths that reach λ_B only just make it, so the rate depends on where λ_B lies")
+        l90, l50, margin, flat = out["lambda_90"], out["lambda_50"], out["margin"], out["flattening"]
+        if v == "committed":
+            out["text"] = (f"from λ = {l90:.3f} on, ≥ {level:.0%} of the paths go on to λ_B (50 % from {l50:.3f}): "
+                           f"they are committed {100 * margin:.0f} % of the λ range before λ_B, "
+                           f"{flat:.0f} × further than with an even decay of P_cross")
+        elif v == "borderline":
+            out["text"] = (f"P(λ_B | λ) reaches {level:.0%} only at λ = {l90:.3f}, just before λ_B = {lam_b:g} "
+                           f"(50 % from {l50:.3f}): λ_B lies near the end of the barrier")
+        else:
+            out["text"] = (f"P_cross still falls right up to λ_B = {lam_b:g} (half of the paths crossing λ = {l50:.3f} "
+                           f"get there): the paths that reach λ_B only just make it, so the rate depends on where λ_B lies")
     return out
 
 
@@ -141,4 +123,16 @@ def run_check(tdir: str, cfg: Optional[Dict[str, Any]] = None) -> Optional[Dict[
         return None
     res = check(xp[0], xp[1], float(intf[0]), float(intf[-1]))
     res.update({"stage": stage, "source": os.path.basename(path), "final": production and path.endswith("_pcross.txt")})
+    # how many paths the verdict rests on: those of the combined rounds that reach λ_B
+    from inftools.misc.infinit_helper import count_reached
+    k = int(path.rsplit("combo_", 1)[1].split("_")[0]) if "combo_" in os.path.basename(path) else None
+    if k is None:
+        ks = [int(os.path.basename(f)[6:-4]) for f in glob.glob(os.path.join(tdir, "combo_*.txt"))
+              if os.path.basename(f)[6:-4].isdigit()]
+        k = max(ks) if ks else None
+    if k is not None:
+        res["n_reached"] = count_reached(os.path.join(tdir, f"combo_{k}.txt"), float(intf[-1]))
+    res["auto"] = bool(inf.get("auto_lambda_b")) and not production
+    res["moves"] = inf.get("lambda_b_moves") or []
+    res["extra_rounds_done"] = int(inf.get("extra_rounds_done", 0) or 0)
     return res
