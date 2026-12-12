@@ -359,6 +359,25 @@
   body.fold-log footer#logbar #log { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-height:20px; }
   .zoombar button { padding:3px 9px; min-width:30px; box-shadow:none; }
   .zoombar span { min-width:46px; text-align:center; font-size:12.5px; color:var(--muted); font-variant-numeric:tabular-nums; }
+  /* Rates page: a figure to publish as it is: white paper, one ink for every arrow with a rate, no legend,
+     no run colours, no progress bars; states and rate boxes can be dragged into place */
+  body.p-rates svg#svg, body.p-rates svg#svg.staff { background:#fff !important; }
+  body.p-rates .legend, body.p-rates .legend-clip { display:none !important; }
+  body.p-rates .edge path:not(.hit) { stroke:#334155 !important; stroke-width:1.8; stroke-dasharray:none; }
+  body.p-rates .edge.norate path:not(.hit) { stroke:#94a3b8 !important; stroke-dasharray:5 4; }
+  body.p-rates .edge path.trunk { stroke-width:3; }
+  body.p-rates .edge circle.fork { fill:#334155; }
+  body.p-rates .edge rect.lbox { fill:#fff; fill-opacity:1; stroke:#94a3b8; stroke-width:.8; cursor:move; }
+  body.p-rates .edge text.rate { font-size:12px; fill:#0f172a; font-weight:600; }
+  body.p-rates .edge text.rate.pending, body.p-rates .edge text.rate.off { fill:#64748b; font-weight:400; }
+  body.p-rates .state { cursor:move; }
+  body.p-rates .state rect:not(.bar) { stroke:#334155; stroke-width:1.4; filter:none; }
+  body.p-rates .state rect.bar { display:none; }
+  body.p-rates .state text.name { font-size:16px; fill:#0f172a; }
+  body.p-rates .state text.sub { font-size:12.5px; fill:#334155; }
+  body.p-rates .state.multi rect:not(.bar) { stroke:var(--accent); fill:#fff; }
+  .edge text.caption, svg text.caption { font-size:11.5px; fill:#475569; }
+  .edge g.lbl { cursor:move; }
 </style>
 </head>
 <body>
@@ -469,6 +488,7 @@ let ENGINES = {}, DEFAULTS = {}, PARTITIONS = [], SETTINGS_HELP = {};
 let sys = { name: "", workdir: "", engine: { class: "ase", settings: {}, files: {} }, settings: {}, states: [], transitions: [] };
 let selected = null;      // {type:"state"|"edge", id}
 let ZOOM = +(localStorage.getItem("designer.zoom") || 0) || 0.85;
+let VIEW_X = 0, VIEW_Y = 0;   // svg point at the top left of the view (below the toolbar); fit moves it onto the drawing
 let VIEW_TOP = 0;   // svg units above y = 0 in view: the toolbar covers the top of the canvas, the drawing starts below it   // canvas zoom (viewBox), a bit out by default
 let multi = [];           // ids of several states selected with the lasso (moved and deleted together)
 function selectedStates() { return multi.length ? multi.map(stateById).filter(Boolean) : (selected && selected.type === "state" ? [stateById(selected.id)].filter(Boolean) : []); }
@@ -479,10 +499,10 @@ let uid = () => Math.random().toString(36).slice(2, 8);
 function log(msg, cls) { const el = $("#log"); el.textContent = msg; el.className = cls || ""; }
 // undo/redo of scheme edits (moves, added or deleted states and arrows): snapshots of states + transitions
 const undoStack = [], redoStack = [];
-function snapshot(label) { return { label, states: JSON.parse(JSON.stringify(sys.states)), transitions: JSON.parse(JSON.stringify(sys.transitions)) }; }
+function snapshot(label) { return { label, states: JSON.parse(JSON.stringify(sys.states)), transitions: JSON.parse(JSON.stringify(sys.transitions)), layout: JSON.parse(JSON.stringify(sys.layout || {})) }; }
 function pushUndo(label) { undoStack.push(snapshot(label)); if (undoStack.length > 50) undoStack.shift(); redoStack.length = 0; updateUndoButton(); }
 function restore(snap) {
-  sys.states = snap.states; sys.transitions = snap.transitions;
+  sys.states = snap.states; sys.transitions = snap.transitions; if (snap.layout) sys.layout = snap.layout;
   multi = multi.filter(id => stateById(id)); if (selected && !(selected.type === "state" ? stateById(selected.id) : sys.transitions.find(t => t.id === selected.id))) selected = null;
   if (connectFrom) connectFrom = stateById(connectFrom.id) || null;
   if (mode === "endstate" && !(selected && selected.type === "edge")) setMode("select");
@@ -694,15 +714,18 @@ let PAGE = "scheme";
 const STEP_PAGE = ["scheme", "scheme", "scheme", "scheme", "scheme", "md", "retis", "retis", "rates", "cv"];
 const PAGE_NAME = { scheme: "Scheme", md: "MD", retis: "RETIS", rates: "Rates", cv: "CV analysis" };
 const PAGE_HELP = { cv: "CV analysis page: collective variables on the stored paths, their free energy and their predictive power", scheme: "the drawing: engine, states, arrows, order parameters", md: "MD page: one sheet per state (temperature, λ, skipped start, failures)", retis: "RETIS page: one sheet per run (flux, crossing probability, rate, block errors, free energy)", rates: "the scheme with the rates (read-only); click an arrow or a state to open its page" };
+let SCHEME_VIEW = null;   // zoom and origin of the drawing page while the Rates page shows its fitted figure
 function showPage(p) {
   if (p === "predictive") p = "cv";   // old remembered place: predictive power lives on the CV analysis page
+  if (p === "rates" && PAGE !== "rates") SCHEME_VIEW = { z: ZOOM, x: VIEW_X, y: VIEW_Y };
+  else if (p !== "rates" && PAGE === "rates" && SCHEME_VIEW) { ZOOM = SCHEME_VIEW.z; VIEW_X = SCHEME_VIEW.x; VIEW_Y = SCHEME_VIEW.y; SCHEME_VIEW = null; }
   PAGE = p; document.body.classList.remove("p-scheme", "p-md", "p-retis", "p-rates", "p-cv"); document.body.classList.add("p-" + p);
   $("#page-md").classList.toggle("open", p === "md"); $("#page-retis").classList.toggle("open", p === "retis"); $("#page-cv").classList.toggle("open", p === "cv");
   if (p !== "scheme" && mode !== "select") setMode("select");
   if (p === "md") renderMdPage(); else if (p === "retis") renderRetisPage(false); else if (p === "cv") renderCvPage();
-  else { draw(); renderInspector(); }
+  else { draw(); renderInspector(); if (p === "rates") fitZoom(false); else applyZoom(); }
   rememberHere();
-  if (p === "rates" && !STATE_FE && Object.keys(STATUS || {}).length) refreshStateFE().then(() => { if (PAGE === "rates") { draw(); renderInspector(); } });
+  if (p === "rates" && !STATE_FE && Object.keys(STATUS || {}).length) refreshStateFE().then(() => { if (PAGE === "rates") { draw(); renderInspector(); fitZoom(false); } });
   renderSteps();
 }
 function stepAction(i) {
@@ -737,6 +760,19 @@ function probeSubSelect(cur, set) { return sel([{ value: "", label: "λ every " 
 
 // ---------- canvas
 let RATES = {};            // arrow id -> run info from the last Status
+// numbers for the figure: (1.41 ± 0.32) × 10⁻⁸, the error from the run's relative error
+const SUP = { "-": "\u207b", "0": "\u2070", "1": "\u00b9", "2": "\u00b2", "3": "\u00b3", "4": "\u2074", "5": "\u2075", "6": "\u2076", "7": "\u2077", "8": "\u2078", "9": "\u2079" };
+function sciText(v, err) {
+  if (!(v > 0) || !isFinite(v)) return String(v);
+  const e = Math.floor(Math.log10(v) + 1e-12), m = v / Math.pow(10, e), pw = e ? " \u00d7 10" + String(e).replace(/[-0-9]/g, c => SUP[c]) : "";
+  return err > 0 ? (pw ? "(" : "") + m.toFixed(2) + " \u00b1 " + (err / Math.pow(10, e)).toFixed(2) + (pw ? ")" : "") + pw : m.toFixed(2) + pw;
+}
+// rate of a run (times a branch share) as the figure shows it, and its unit
+function figRate(info, share = 1) {
+  const r = info && info.rate; if (!r) return null;
+  const v = (r.per_time !== undefined ? r.per_time : r.per_phase_point) * share, re = +r.rel_err;
+  return { text: "k = " + sciText(v, re > 0 ? v * re : 0), unit: r.per_time !== undefined ? r.time_unit : "phase point" };
+}
 function rateText(info) {
   if (!info || !info.exists) return "";
   if (info.slurm && /FAILED|CANCELLED|TIMEOUT|OUT_OF_MEM|NODE_FAIL/.test(info.slurm.state || "")) return "job " + info.slurm.state.toLowerCase().split(" ")[0];
@@ -754,9 +790,10 @@ function wrapWords(text, maxc) {
   if (cur) out.push(cur); return out;
 }
 // boxes already placed in this drawing (draw() empties the list): later boxes keep clear of them if they can
-let LABEL_BOXES = [];
+let LABEL_BOXES = [], CAPTION_BOX = null;
 function boxesHit(r, list, pad) { return list.some(q => r.x < q.x + q.w + pad && q.x < r.x + r.w + pad && r.y < q.y + q.h + pad && q.y < r.y + r.h + pad); }
-function sideText(g, path, s, items, off = -4) {
+function labelOffset(key) { const o = key && sys.layout && sys.layout.labels && sys.layout.labels[key]; return o ? { dx: +o[0] || 0, dy: +o[1] || 0 } : { dx: 0, dy: 0 }; }
+function sideText(g, path, s, items, off = -4, key = null) {
   items = items.filter(l => l && l.text); if (!items.length) return;
   const lines = items.flatMap(l => wrapWords(l.text, 26).map(text => ({ text, cls: l.cls })));
   const lh = 14, pad = 5, cw = l => /\brate\b/.test(l.cls || "") && !/pending|off/.test(l.cls || "") ? 7.1 : 6.5;   // bold rate lines are wider
@@ -768,12 +805,20 @@ function sideText(g, path, s, items, off = -4) {
   const states = sys.states.map(st => { const bw = boxW(st); return { x: st.x - bw / 2, y: st.y - 34, w: bw, h: 68 }; });
   const tries = [s, 0.5, 0.45, 0.55, 0.4, 0.6, 0.35, 0.65, 0.3, 0.7, 0.25, 0.75].filter((u, i, arr) => arr.indexOf(u) === i);
   const free = tries.map(at).filter(r => !boxesHit(r, states, 4));
-  const r = free.find(x => !boxesHit(x, LABEL_BOXES, 3)) || free[0] || at(s);
+  const auto = free.find(x => !boxesHit(x, LABEL_BOXES, 3)) || free[0] || at(s);
+  const o = labelOffset(key), r = { x: auto.x + o.dx, y: auto.y + o.dy, w, h, cx: auto.cx + o.dx, cy: auto.cy + o.dy };   // moved by hand: kept where it was put
   LABEL_BOXES.push(r);
+  // box and text in one group under the arrow's line (where they overlap, the arrow stays visible across the box edge)
+  const lg = document.createElementNS(svgNS, "g"); lg.setAttribute("class", "lbl");
   const rect = document.createElementNS(svgNS, "rect"); rect.setAttribute("class", "lbox");
   rect.setAttribute("x", r.x); rect.setAttribute("y", r.y); rect.setAttribute("width", w); rect.setAttribute("height", h); rect.setAttribute("rx", 5);
-  g.prepend(rect);   // under the arrow's line: where they overlap, the arrow stays visible across the box edge
-  lines.forEach((l, k) => textAt(g, { x: r.cx, y: r.y + pad + lh * (k + 0.5) - 1 }, l.text, l.cls));
+  lg.append(rect); g.prepend(lg);
+  lines.forEach((l, k) => textAt(lg, { x: r.cx, y: r.y + pad + lh * (k + 0.5) - 1 }, l.text, l.cls));
+  if (key) {
+    const tip = document.createElementNS(svgNS, "title"); tip.textContent = "drag to move this box; double-click puts it back next to its arrow"; lg.append(tip);
+    lg.addEventListener("mousedown", ev => { if (ev.button === 0) startLabelDrag(ev, key); });
+    lg.addEventListener("dblclick", ev => { ev.stopPropagation(); if (!sys.layout || !sys.layout.labels || !sys.layout.labels[key]) return; pushUndo("box put back"); delete sys.layout.labels[key]; draw(); });
+  }
 }
 function rateLabel(g, p, s, text, pending, cls) { if (text) textAt(g, labelPos(p, s, 13), text, "rate" + (pending ? " pending" : "") + (cls ? " " + cls : "")); }
 // point on the border of a state box (140 x 64) in the direction (ux, uy) from its centre
@@ -810,7 +855,7 @@ function textAt(g, pos, text, cls) {
   if (cls) tx.setAttribute("class", cls); tx.textContent = text; g.append(tx); return tx;
 }
 function draw() {
-  const nodes = $("#nodes"), edges = $("#edges"), ph = $("#placeholder"); nodes.innerHTML = ""; edges.innerHTML = ""; ph.innerHTML = ""; LABEL_BOXES = [];
+  const nodes = $("#nodes"), edges = $("#edges"), ph = $("#placeholder"); nodes.innerHTML = ""; edges.innerHTML = ""; ph.innerHTML = ""; LABEL_BOXES = []; CAPTION_BOX = null; RATE_UNITS = new Set();
   if (!sys.states.length) {
     const w = ($("#svg").clientWidth || 800) / ZOOM, h = ($("#svg").clientHeight || 500) / ZOOM;
     [["Draw the rate scheme here", 0], ["1. drop the structure file of every (meta)stable state here (or + State and upload it)", 26], ["2. + Arrow from the start state to the end state: one arrow = one RETIS run", 48], ["3. detect the order parameter of every arrow, then Generate runs", 70]].forEach(([txt, dy], i) => {
@@ -848,6 +893,14 @@ function draw() {
       // none) next to the arrow, the order parameter beyond it; the reverse arrow bends the other way
       const lines = [];
       const why = arrowNote(t, fwd);
+      if (PAGE === "rates") {
+        const share = targets.length > 1 ? (fwd && fwd.end_states && fwd.end_states.weighted_fractions ? fwd.end_states.weighted_fractions[tgt.name] : null) : 1;
+        const fr = !why && fwd && fwd.rate && share !== null && share !== undefined ? figRate(fwd, share) : null;
+        if (fr) { lines.push({ text: fr.text, cls: "rate" }); RATE_UNITS.add(fr.unit); }
+        else { g.classList.add("norate"); lines.push(why ? { text: why[0], cls: "rate " + (why[1] || "") } : { text: fwd && fwd.rate ? "share unknown" : (rateText(fwd) || "no rate yet"), cls: "rate pending" }); }
+        sideText(g, path, multi ? 0.6 : 0.5, lines, -4, t.id + "/" + k);
+        return;
+      }
       if (why) lines.push({ text: why[0], cls: "rate " + (why[1] || "") });
       else if (fwd) {
         let txt = rateText(fwd), pending = !(fwd.rate);
@@ -859,10 +912,11 @@ function draw() {
         lines.push({ text: txt, cls: "rate" + (pending ? " pending" : "") });
       }
       if (!multi) lines.push({ text: t.op ? t.op.label : "no order parameter yet", cls: "op" });
-      sideText(g, path, multi ? 0.6 : 0.5, lines);
+      sideText(g, path, multi ? 0.6 : 0.5, lines, -4, t.id + "/" + k);
     });
-    if (multi) sideText(g, labelAt, 0.5, [{ text: t.op ? t.op.label : "no order parameter yet", cls: "op" }, { text: "1 run \u2192 " + targets.length + " end states", cls: "tag" }]);
-    g.onclick = ev => { ev.stopPropagation(); if (PAGE === "rates") { RETIS_TAB = runName(t); showPage("retis"); return; } if (mode === "endstate") return; select({ type: "edge", id: t.id }); };
+    if (multi && PAGE !== "rates") sideText(g, labelAt, 0.5, [{ text: t.op ? t.op.label : "no order parameter yet", cls: "op" }, { text: "1 run \u2192 " + targets.length + " end states", cls: "tag" }], -4, t.id + "/trunk");
+    if (PAGE === "rates") { const tip = document.createElementNS(svgNS, "title"); tip.textContent = runName(t) + (t.op ? ": " + t.op.label : "") + " (click: its RETIS page)"; g.append(tip); }
+    g.onclick = ev => { ev.stopPropagation(); if (justDragged()) return; if (PAGE === "rates") { RETIS_TAB = runName(t); showPage("retis"); return; } if (mode === "endstate") return; select({ type: "edge", id: t.id }); };
     edges.append(g);
   });
   colorArrowHeads(edges);
@@ -876,7 +930,7 @@ function draw() {
     const bar = document.createElementNS(svgNS, "rect"); bar.setAttribute("class", "bar"); bar.setAttribute("x", 14); bar.setAttribute("y", 0); bar.setAttribute("width", bw - 28); bar.setAttribute("height", 3); bar.setAttribute("rx", 1.5);
     const t1 = document.createElementNS(svgNS, "text"); t1.setAttribute("x", bw / 2); t1.setAttribute("y", 30); t1.setAttribute("text-anchor", "middle"); t1.setAttribute("class", "name"); t1.textContent = s.name;
     const t2 = document.createElementNS(svgNS, "text"); t2.setAttribute("x", bw / 2); t2.setAttribute("y", 51); t2.setAttribute("text-anchor", "middle"); t2.setAttribute("class", "sub");
-    t2.textContent = stateSub(s);
+    richText(t2, stateSub(s));
     const mp = mdProg(mdOf(s));
     if (mp) {   // MD under way: the bar on top of the box fills up
       const trk = document.createElementNS(svgNS, "rect"); trk.setAttribute("class", "bar trk"); trk.setAttribute("x", 14); trk.setAttribute("y", 0); trk.setAttribute("width", bw - 28); trk.setAttribute("height", 3); trk.setAttribute("rx", 1.5);
@@ -886,10 +940,34 @@ function draw() {
     } else g.append(r, bar, t1, t2);
     g.addEventListener("mousedown", ev => { if (ev.button === 0) startDrag(ev, s); });
     g.addEventListener("contextmenu", ev => { ev.preventDefault(); ev.stopPropagation(); unselect(s); });
-    g.onclick = ev => { ev.stopPropagation(); if (PAGE === "rates") { if (mdOf(s)) { MD_TAB = s.id; showPage("md"); } return; } if (mode === "connect") connectClick(s); else if (mode === "endstate") endStateClick(s); else if (multi.includes(s.id)) { renderInspector(); } else select({ type: "state", id: s.id }); };
+    g.onclick = ev => { ev.stopPropagation(); if (justDragged()) return; if (PAGE === "rates") { if (mdOf(s)) { MD_TAB = s.id; showPage("md"); } return; } if (mode === "connect") connectClick(s); else if (mode === "endstate") endStateClick(s); else if (multi.includes(s.id)) { renderInspector(); } else select({ type: "state", id: s.id }); };
     nodes.append(g);
   });
+  if (PAGE === "rates" && sys.states.length) drawCaption();
   renderSteps();
+}
+let RATE_UNITS = new Set();
+// k_BT with a subscript B
+function richText(t, str) {
+  t.textContent = ""; String(str).split(/(k_BT)/).forEach(part => {
+    if (part !== "k_BT") { if (part) t.append(document.createTextNode(part)); return; }
+    const k = document.createElementNS(svgNS, "tspan"); k.setAttribute("font-style", "italic"); k.textContent = "k";
+    const b = document.createElementNS(svgNS, "tspan"); b.setAttribute("font-size", "75%"); b.setAttribute("dy", "0.3em"); b.textContent = "B";
+    const tt = document.createElementNS(svgNS, "tspan"); tt.setAttribute("dy", "-0.3em"); tt.setAttribute("font-style", "italic"); tt.textContent = "T";
+    t.append(k, b, tt);
+  });
+}
+// one line under the figure with the units (instead of a unit in every box)
+function drawCaption() {
+  const b = drawingBox(); if (!b) return;
+  const parts = [];
+  if (RATE_UNITS.size) parts.push("rate constants k per " + [...RATE_UNITS].map(u => u.replace(/units$/, "unit")).join(" / "));
+  if (STATE_FE && STATE_FE.groups) parts.push("free energies F in k_BT" + (STATE_FE.complete ? "" : " (* from an incomplete network)"));
+  if (!parts.length) return;
+  const t = document.createElementNS(svgNS, "text"); t.setAttribute("class", "caption"); t.setAttribute("x", b.x0); t.setAttribute("y", b.y1 + 26);
+  richText(t, parts.join("; ") + "; \u00b1 error estimate of the run");
+  $("#placeholder").append(t);
+  CAPTION_BOX = { x: b.x0, y: b.y1 + 14, w: parts.join("; ").length * 6.3 + 190, h: 18 };
 }
 // keyboard: Delete removes the selection, Escape leaves a tool / clears the selection
 window.addEventListener("keydown", ev => {
@@ -897,16 +975,36 @@ window.addEventListener("keydown", ev => {
   const tag = (ev.target.tagName || "").toLowerCase(); if (tag === "input" || tag === "textarea" || tag === "select") return;
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z") { ev.preventDefault(); if (ev.shiftKey) redo(); else undo(); return; }
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "y") { ev.preventDefault(); redo(); return; }
+  if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a" && (PAGE === "scheme" || PAGE === "rates") && sys.states.length) {
+    ev.preventDefault(); if (mode !== "select" && mode !== "lasso") setMode("select");
+    selected = null; multi = sys.states.map(s => s.id);
+    if (multi.length === 1) { select({ type: "state", id: multi[0] }); return; }
+    draw(); renderInspector();
+    $("#tool-hint").textContent = multi.length + " states selected (all): drag one to move everything, Esc to unselect";
+    log("all " + multi.length + " states selected: drag one to move the whole scheme" + (PAGE === "scheme" ? "; Del only deletes what no started run or MD uses" : ""), "ok");
+    return;
+  }
   if (ev.key === "Escape") { if (mode !== "select") setMode("select"); else { multi = []; select(null); } }
   else if ((ev.key === "Delete" || ev.key === "Backspace") && (selected || multi.length) && PAGE === "scheme") { ev.preventDefault(); $("#tool-delete").onclick(); }
 });
 let drag = null;
 function svgPoint(ev) { const svg = $("#svg"); const pt = svg.createSVGPoint(); pt.x = ev.clientX; pt.y = ev.clientY; return pt.matrixTransform(svg.getScreenCTM().inverse()); }
+// states move on the drawing page and on the Rates page (to arrange the figure); a drag is no click
+let DRAG_END = 0;
+function justDragged() { return Date.now() - DRAG_END < 250; }
 function startDrag(ev, s) {
-  if ((mode !== "select" && mode !== "lasso") || PAGE !== "scheme") return;
+  if ((mode !== "select" && mode !== "lasso") || (PAGE !== "scheme" && PAGE !== "rates")) return;
   const p = svgPoint(ev); const group = multi.includes(s.id) ? multi.map(stateById).filter(Boolean) : [s];
   pushUndo(group.length > 1 ? "move of " + group.length + " states" : "move of " + s.name);
   drag = { items: group.map(x => ({ s: x, ox: x.x - p.x, oy: x.y - p.y })), moved: false };
+}
+// the text box of an arrow: dragged away from its place next to the arrow (sys.layout.labels[key] = offset)
+function startLabelDrag(ev, key) {
+  if (PAGE !== "scheme" && PAGE !== "rates") return;
+  ev.stopPropagation(); ev.preventDefault();
+  const p = svgPoint(ev), o = labelOffset(key);
+  pushUndo("move of a text box");
+  drag = { label: key, ox: o.dx - p.x, oy: o.dy - p.y, moved: false };
 }
 let lasso = null;
 $("#svg").addEventListener("mousedown", ev => {
@@ -915,11 +1013,16 @@ $("#svg").addEventListener("mousedown", ev => {
 });
 $("#svg").addEventListener("mousemove", ev => {
   const p = svgPoint(ev);
-  if (drag) { drag.items.forEach(it => { it.s.x = p.x + it.ox; it.s.y = p.y + it.oy; }); drag.moved = true; draw(); }
+  if (drag && drag.label) {
+    sys.layout = sys.layout || {}; sys.layout.labels = sys.layout.labels || {};
+    sys.layout.labels[drag.label] = [Math.round(p.x + drag.ox), Math.round(p.y + drag.oy)]; drag.moved = true; draw();
+  }
+  else if (drag) { drag.items.forEach(it => { it.s.x = p.x + it.ox; it.s.y = p.y + it.oy; }); drag.moved = true; draw(); }
   else if (lasso) { lasso.x1 = p.x; lasso.y1 = p.y; drawLasso(); }
 });
 window.addEventListener("mouseup", () => {
   if (drag && !drag.moved) { undoStack.pop(); updateUndoButton(); }   // a click without movement is no edit
+  if (drag && drag.moved) { DRAG_END = Date.now(); if (PAGE === "rates") fitIfOut(); }
   drag = null;
   if (lasso) {
     const [xa, xb] = [Math.min(lasso.x0, lasso.x1), Math.max(lasso.x0, lasso.x1)], [ya, yb] = [Math.min(lasso.y0, lasso.y1), Math.max(lasso.y0, lasso.y1)];
@@ -1113,6 +1216,7 @@ function deleteState(id) {
 }
 $("#tool-delete").onclick = () => {
   if (!multi.length && !selected) return;
+  if (!STATUS_KNOWN && sys.transitions.length) { log("the run status of this project is still loading: nothing is deleted until it is known which runs have started", "warn"); scheduleRefresh(); return; }
   const ids = multi.length ? multi : selected.type === "state" ? [selected.id] : [];
   const lockedStates = ids.map(stateById).filter(x => x && stateLocked(x));
   const lockedArrows = (selected && selected.type === "edge" ? [sys.transitions.find(t => t.id === selected.id)] : sys.transitions.filter(t => ids.includes(t.from) || targetsOf(t).some(x => ids.includes(x)))).filter(t => t && arrowLocked(t));
@@ -1643,7 +1747,7 @@ $("#btn-md").onclick = async () => {
   } catch (e) { log(e.message, "bad"); }
   busy(false); await refreshAll(); renderInspector();
 };
-$("#btn-load").onclick = async () => { SAVE_DIR = null; busy(true, "loading"); try { const r = await api("/api/system?workdir=" + encodeURIComponent($("#workdir").value)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("loaded " + r.workdir + " — type a new project name to continue in a new folder (everything is kept)", "ok"); workdirInfo(); await refreshAll(); } } catch (e) { log(e.message, "bad"); } busy(false); };
+$("#btn-load").onclick = async () => { SAVE_DIR = null; busy(true, "loading"); try { const r = await api("/api/system?workdir=" + encodeURIComponent($("#workdir").value)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); STATUS_KNOWN = false; VIEW_X = 0; VIEW_Y = 0; markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("loaded " + r.workdir + " — type a new project name to continue in a new folder (everything is kept)", "ok"); workdirInfo(); await refreshAll(); if (PAGE === "rates") fitZoom(false); else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); };
 $("#btn-auto").onclick = async () => { sync(); busy(true, "detecting order parameters"); try { const r = await api("/api/auto", { system: sys }); sys = r.system; resetUndo(); log("order parameters chosen for " + r.chosen.length + " transitions", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); draw(); renderInspector(); };
 $("#btn-generate").onclick = async () => { if (!needName()) return; sync(); busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; markSaved(sys.workdir || $("#workdir").value); log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
 $("#btn-submit").onclick = async () => {
@@ -1674,6 +1778,7 @@ $("#btn-restart").onclick = async () => {
   busy(false); await refreshAll();
 };
 let STATUS = null;
+let STATUS_KNOWN = false;   // the run status of this project has arrived (until then nothing may be deleted: a started run would not look locked yet)
 let STATUS_AT = null;       // when the status was last looked up
 async function openStatus() {
   $("#output").classList.add("open"); renderOutput();
@@ -1754,9 +1859,10 @@ $("#btn-outsource").onclick = () => outsourceDialog();
 
 $("#status-refresh").onclick = () => { sync(); openStatus(); };
 function applyStatus(r) {
-  STATUS = r; RATES = {};
+  STATUS = r; RATES = {}; STATUS_KNOWN = true;
   Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; });
   updateRunButtons(); draw(); renderOutput(); renderInspector();
+  if (PAGE === "rates" && !drag) fitIfOut();
   if (PAGE === "retis") renderRetisTabs();
 }
 // infinit's last_infretis_pcross.txt ends at the furthest λ the paths reached: that is P_cross(λ_B) only once a path got to λ_B
@@ -1955,7 +2061,7 @@ function updateRunButtons() {
   else setRunButton(bs, "", false, runs.length ? "every run is finished (or does not occur)" : "press Generate runs first");
 }
 async function refreshStatus() {
-  try { sync(); if (!sys.transitions.length) { STATUS = {}; RATES = {}; } else { const r = await api("/api/status", { system: sys }); STATUS = r; RATES = {}; Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); } } catch (e) { if (!/no such|not found|No system/i.test(e.message) && e.message !== STATUS_ERR) { STATUS_ERR = e.message; log("Status failed: " + e.message, "bad"); } }
+  try { sync(); if (!sys.transitions.length) { STATUS = {}; RATES = {}; } else { const r = await api("/api/status", { system: sys }); STATUS = r; RATES = {}; Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); } STATUS_KNOWN = true; } catch (e) { if (/no such|not found|No system/i.test(e.message)) STATUS_KNOWN = true; if (!/no such|not found|No system/i.test(e.message) && e.message !== STATUS_ERR) { STATUS_ERR = e.message; log("Status failed: " + e.message, "bad"); } }
 }
 let STATUS_ERR = "";
 let LOCKED = null;
@@ -2020,7 +2126,7 @@ function scriptBox(pg, target, active) {
 function logBox(name, tail, open) { if (!tail) return el("span", {}); const d = el("details", open ? { open: "" } : {}, el("summary", { class: "hint" }, "end of " + name), el("pre", { class: "log" }, tail)); return d; }
 // the rates page: the drawing (read-only) with the rates; this panel lists them
 function renderRatesPanel(box) {
-  box.innerHTML = ""; box.append(el("h3", {}, "Rates"), el("div", { class: "hint" }, "The scheme is read-only here. Click an arrow for its RETIS page, a state for its MD page. Without a rate the arrow shows the state of its run."));
+  box.innerHTML = ""; box.append(el("h3", {}, "Rates"), el("div", { class: "hint" }, "A figure of the rate network. Drag the states and the rate boxes to arrange it (Ctrl+A: everything at once; double-click a box: back next to its arrow); nothing can be deleted here. Click an arrow for its RETIS page, a state for its MD page. Without a rate the arrow is dashed and says why. Fit (bottom right) shows the whole figure."));
   const tb = el("table", {}, el("tr", {}, el("th", {}, "run"), el("th", {}, "rate / state")));
   sys.transitions.forEach(t => { const v = RATES[t.id], note = arrowNote(t, v); tb.append(el("tr", {}, el("td", {}, el("span", { class: "dot " + (v ? runDot(v, t) : (t.exclude ? "off" : "")) }), " " + runName(t)), el("td", { class: note && note[1] === "bad" ? "bad" : "" }, note ? note[0] : v ? (v.rate ? rateText(v) : runState(v)) : "not generated"))); });
   box.append(tb);
@@ -2677,7 +2783,7 @@ async function openRecent(path) {
 function newProject(name, folder) {
   SAVE_DIR = null; LAST_SAVED = null;
   sys = { name: "", workdir: "", engine: { class: "ase", settings: {}, files: {} }, settings: {}, states: [], transitions: [] };
-  resetUndo(); STATUS = {}; RATES = {}; MD = {}; MDSTATS = {}; STATE_FE = null; RETIS_TAB = null; MD_TAB = null;
+  resetUndo(); STATUS = {}; RATES = {}; STATUS_KNOWN = false; MD = {}; MDSTATS = {}; STATE_FE = null; RETIS_TAB = null; MD_TAB = null;
   projectParent = folder.replace(/\/+$/, "") || BASE; autoWorkdir = null; $("#workdir").value = projectParent; $("#sysname").value = name; sys.name = name;
   projectFolder(); listFiles(projectParent); renderEngineForm(); renderTomlInfo(); select(null); showPage("scheme"); draw(); renderInspector(); updateRunButtons(); renderSteps();
   log("new project " + name + " in " + $("#workdir").value + ": pick the engine, draw the states and arrows (saved there by itself)", "ok");
@@ -2726,7 +2832,7 @@ function projectFolder() {
   const wd = $("#workdir").value, sl = slug($("#sysname").value), root = projectParent || BASE;
   if (BASE && (!wd || wd === BASE || wd === autoWorkdir)) {
     autoWorkdir = sl ? root + "/" + sl : root;
-    if ($("#workdir").value !== autoWorkdir) { $("#workdir").value = autoWorkdir; if (Object.keys(STATUS || {}).length || Object.keys(MD || {}).length) { STATUS = {}; RATES = {}; MD = {}; MDSTATS = {}; draw(); renderEngineForm(); renderInspector(); updateRunButtons(); } scheduleRefresh(); }   // jobs, locks and rates of the old folder do not apply to a new one
+    if ($("#workdir").value !== autoWorkdir) { $("#workdir").value = autoWorkdir; STATUS_KNOWN = false; if (Object.keys(STATUS || {}).length || Object.keys(MD || {}).length) { STATUS = {}; RATES = {}; MD = {}; MDSTATS = {}; draw(); renderEngineForm(); renderInspector(); updateRunButtons(); } scheduleRefresh(); }   // jobs, locks and rates of the old folder do not apply to a new one
   }
   workdirInfo();
 }
@@ -2782,21 +2888,38 @@ function applyZoom() {
   $("#zoom-val").textContent = Math.round(ZOOM * 100) + "%";
   if (!w || !h) return;
   VIEW_TOP = toolbarInset() / ZOOM;
-  svg.setAttribute("viewBox", "0 " + (-VIEW_TOP).toFixed(1) + " " + (w / ZOOM).toFixed(1) + " " + (h / ZOOM).toFixed(1));
+  if (!sys.states.length) { VIEW_X = 0; VIEW_Y = 0; }
+  svg.setAttribute("viewBox", VIEW_X.toFixed(1) + " " + (VIEW_Y - VIEW_TOP).toFixed(1) + " " + (w / ZOOM).toFixed(1) + " " + (h / ZOOM).toFixed(1));
   if (!sys.states.length) draw();   // the hint text sits in the middle of the view
 }
 function setZoom(z) { ZOOM = Math.min(2.5, Math.max(0.3, Math.round(z * 100) / 100)); localStorage.setItem("designer.zoom", String(ZOOM)); applyZoom(); }
-// fit: every state (box included) and a margin inside the view
-function fitZoom() {
-  const svg = $("#svg"), w = svg.clientWidth, h = svg.clientHeight; if (!w || !h || !sys.states.length) return;
-  const mx = Math.max(...sys.states.map(s => s.x + boxW(s) / 2)) + 50, my = Math.max(...sys.states.map(s => s.y + 34)) + 90;
-  setZoom(Math.min(w / mx, (h - toolbarInset()) / my, 1.5));
+// everything drawn: the state boxes, the text boxes of the arrows and the caption (svg units)
+function drawingBox() {
+  const r = sys.states.map(st => { const bw = boxW(st); return { x: st.x - bw / 2, y: st.y - 34, w: bw, h: 68 }; }).concat(LABEL_BOXES, CAPTION_BOX ? [CAPTION_BOX] : []);
+  if (!r.length) return null;
+  const x0 = Math.min(...r.map(q => q.x)), y0 = Math.min(...r.map(q => q.y)), x1 = Math.max(...r.map(q => q.x + q.w)), y1 = Math.max(...r.map(q => q.y + q.h));
+  return { x0, y0, x1, y1 };
+}
+// fit: the whole drawing (states, arrow text, caption) centred in the view with a margin; ``keep`` false: the
+// zoom is not remembered as the drawing page's zoom (the Rates page fits on its own)
+function fitZoom(keep = true) {
+  const svg = $("#svg"), w = svg.clientWidth, h = svg.clientHeight - toolbarInset(); const b = drawingBox(); if (!w || h <= 0 || !b) return;
+  const m = PAGE === "rates" ? 28 : 40, bw = b.x1 - b.x0 + 2 * m, bh = b.y1 - b.y0 + 2 * m;
+  const z = Math.min(2.5, Math.max(0.3, Math.floor(Math.min(w / bw, h / bh, PAGE === "rates" ? 1.6 : 1.5) * 100) / 100));
+  VIEW_X = b.x0 - m - (w / z - bw) / 2; VIEW_Y = b.y0 - m - (h / z - bh) / 2;
+  if (keep) setZoom(z); else { ZOOM = z; applyZoom(); }
+}
+// the Rates page always shows the whole figure: fit when it opens, when the window changes, and when a drag
+// ends with something outside the view
+function fitIfOut() {
+  const svg = $("#svg"), vb = svg.viewBox && svg.viewBox.baseVal, b = drawingBox(); if (!vb || !b || !vb.width) return;
+  if (b.x0 < vb.x || b.y0 < vb.y + VIEW_TOP || b.x1 > vb.x + vb.width || b.y1 > vb.y + vb.height) fitZoom(PAGE !== "rates");
 }
 $("#zoom-in").onclick = () => setZoom(ZOOM * 1.15);
 $("#zoom-out").onclick = () => setZoom(ZOOM / 1.15);
-$("#zoom-fit").onclick = fitZoom;
+$("#zoom-fit").onclick = () => fitZoom(PAGE !== "rates");
 $("section.canvas").addEventListener("wheel", ev => { if (!ev.ctrlKey) return; ev.preventDefault(); setZoom(ZOOM * (ev.deltaY < 0 ? 1.1 : 1 / 1.1)); }, { passive: false });
-if (window.ResizeObserver) { const ro = new ResizeObserver(() => applyZoom()); ro.observe($("#svg")); ro.observe($(".toolbar")); } else window.addEventListener("resize", applyZoom);
+if (window.ResizeObserver) { const ro = new ResizeObserver(() => { if (PAGE === "rates" && !drag) fitZoom(false); else applyZoom(); }); ro.observe($("#svg")); ro.observe($(".toolbar")); } else window.addEventListener("resize", applyZoom);
 applyFolds();
 $("#engine").addEventListener("change", renderSteps);
 document.addEventListener("change", ev => { if (ev.target.closest && ev.target.closest("aside.left")) renderSteps(); });
