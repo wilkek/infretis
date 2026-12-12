@@ -1,0 +1,408 @@
+"""Place the interfaces of a run from the MD of its states, and pick its starting frame.
+
+Runs at the start of ``run.sh`` (before ``inft infinit``)::
+
+    python -m infretis.tools.designer.place_interfaces RUN_DIR
+    python -m infretis.tools.designer.place_interfaces RUN_DIR --stats OUT.json
+
+With ``--stats`` nothing is changed: the run's order parameter on the MD
+frames of each of its states (trace, histogram, percentiles) and the
+interfaces the 80/20 rule would give are written to OUT.json (the designer
+shows them in the state and arrow panels).
+
+The run's ``infretis.toml`` names the MD folders of its states in
+``[designer] md`` (``a`` = start state, ``b0``, ``b1``, ... = end states;
+``md/<state>/`` in the project).  The MD there is either the designer's own
+(``md.sh``, Run MD: ``md_frames.json``) or trajectory files put into the
+folder by hand.  The run's order parameter is evaluated on the frames and
+
+* lambda_A = just above the 80th percentile of the start state, lambda_B =
+  the edge of the nearest end state towards A: the furthest its MD gets back
+  towards A, so that every frame of that MD is in B (its 20th percentile when
+  the MD of B reaches lambda_A, a transition in that MD;
+  ``generate.interfaces_for``),
+* the starting configuration becomes the start-state frame whose lambda is
+  closest to lambda_A.
+
+``infretis.toml`` is rewritten and ``md_interfaces.json`` records what was
+found.  Nothing changes for a run that has started (``load/``) or whose
+interfaces were set by hand; without MD a run keeps probe-based interfaces
+and fails with a message when its interfaces are only provisional.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import sys
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import tomli
+import tomli_w
+
+from infretis.tools.designer import generate as gen
+
+MAX_FRAMES = 400   # frames evaluated per state when lambda is not known on every frame (evenly spaced)
+PLOT_POINTS = 2000   # points of a lambda trace sent to the page (with the min / max of every bin)
+
+
+def frame_lambdas(engine, frames: List[Any], mdir: str, exe_dir: str) -> List[float]:
+    """The run's order parameter on (a subset of) the MD frames."""
+    from infretis.classes.system import System
+
+    step = max(1, len(frames) // MAX_FRAMES)
+    picked = frames[::step]
+    lam = []
+    tmp = os.path.join(exe_dir, "frame" + os.path.splitext(picked[0][0])[1])
+    for fname, idx in picked:
+        src = os.path.join(mdir, fname)
+        engine._extract_frame(src, int(idx), tmp)   # calculate_order reads frame 0 of a file
+        system = System()
+        system.set_pos((tmp, 0))
+        lam.append(float(engine.calculate_order(system)[0]))
+    return lam
+
+
+def all_frame_lambdas(rundir: str, config: Dict[str, Any], mdir: str, frames: List[Any], log=print):
+    """The run's lambda on every frame of an MD (md_lambdas), computing it in one pass when it is missing.
+
+    None when that is not possible (then a subset of the frames is evaluated, frame_lambdas).
+    """
+    from infretis.tools.designer import md_lambdas as ML
+
+    cwd = os.getcwd()
+    try:
+        col = ML.column(mdir, rundir, len(frames), config)
+        if col is None:
+            log(f"place_interfaces: lambda of this run on every frame of {os.path.basename(mdir)} (one pass)")
+            ML.evaluate(mdir, [rundir], log=log)
+            col = ML.column(mdir, rundir, len(frames), config)
+        return col
+    except Exception as exc:  # pylint: disable=broad-except
+        log(f"place_interfaces: lambda on every frame of {mdir} not possible ({exc}); a subset of the frames is used")
+        return None
+    finally:
+        os.chdir(cwd)
+
+
+def percentiles(lam: List[float]) -> Dict[str, float]:
+    arr = np.asarray(lam, dtype=float)
+    arr = arr[np.isfinite(arr)] if np.isfinite(arr).any() else arr
+    out = {f"p{p}": float(np.percentile(arr, p)) for p in (5, 20, 50, 80, 95)}
+    out.update(n=int(arr.size), min=float(arr.min()), max=float(arr.max()), mean=float(arr.mean()),
+               std=float(arr.std()))
+    return out
+
+
+def md_of_run(rundir: str, config: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
+    """MD folders of a run's states: ({key: (mdir, frames)}, [(key, mdir) without MD])."""
+    d = config.get("designer") or {}
+    engine_class = config["engine"]["class"]
+    found: Dict[str, Any] = {}
+    missing = []
+    for key, rel in (d.get("md") or {}).items():
+        mdir = os.path.normpath(os.path.join(rundir, rel))
+        fr = gen.md_frames(mdir, engine_class)
+        if not fr or not fr.get("frames"):
+            missing.append((key, mdir))
+        else:
+            found[key] = (mdir, fr["frames"])
+    return found, missing
+
+
+def md_signature(rundir: str) -> str:
+    """Changes when the MD of a state or the run's order parameter changes (cache key of md_stats.json)."""
+    rundir = os.path.abspath(rundir)
+    with open(os.path.join(rundir, "infretis.toml"), "rb") as fh:
+        config = tomli.load(fh)
+    h = hashlib.sha1(json.dumps(config.get("orderparameter", {}), sort_keys=True, default=str).encode())
+    mod = config.get("orderparameter", {}).get("module")
+    if mod and os.path.isfile(os.path.join(rundir, mod)):
+        h.update(str(os.path.getmtime(os.path.join(rundir, mod))).encode())
+    exts = gen.TRAJ_EXT.get(config["engine"]["class"], (".xyz",)) + (".json",)
+    for key, rel in sorted(((config.get("designer") or {}).get("md") or {}).items()):
+        mdir = os.path.normpath(os.path.join(rundir, rel))
+        h.update(key.encode())
+        if os.path.isdir(mdir):
+            for f in sorted(os.listdir(mdir)):
+                # md_skip.json is applied when the cache is read (summarize): dragging the skip line needs no new evaluation
+                if f.lower().endswith(exts) and not f.startswith("probe") and f != "md_skip.json":
+                    st = os.stat(os.path.join(mdir, f))
+                    h.update(f"{f}:{st.st_size}:{st.st_mtime}".encode())
+    return h.hexdigest()
+
+
+def skip_of(mdir: str, default: float = 0.2) -> float:
+    """Fraction of a state MD skipped at its start (equilibration) before lambda is taken from it:
+    md/<state>/md_skip.json (the line dragged in the designer), else the project default."""
+    try:
+        with open(os.path.join(mdir, "md_skip.json"), encoding="utf-8") as fh:
+            return min(0.95, max(0.0, float(json.load(fh)["skip"])))
+    except (OSError, ValueError, KeyError, TypeError):
+        return min(0.95, max(0.0, float(default)))
+
+
+def main_orderparameter(config: Dict[str, Any]) -> Dict[str, Any]:
+    """The run's order parameter without the safeguard (MD frames of the states are evaluated with it)."""
+    op = config.get("orderparameter") or {}
+    if op.get("class") != "ForbiddenStates":
+        return config
+    main = op.get("main") or {}
+    return {**config, "orderparameter": {"class": main["class"], "module": op["module"], **(main.get("kwargs") or {})}}
+
+
+def make_engine(rundir: str, config: Dict[str, Any]):
+    """The run's engine with its order parameter (safeguard off), working in a temporary folder (engine.exe_dir)."""
+    from infretis.classes.engines.factory import create_engine
+    from infretis.classes.orderparameter import create_orderparameter
+
+    os.chdir(rundir)   # the order parameter module and the engine input are relative to the run
+    config = main_orderparameter(config)
+    # the engine input is relative to the run (the LAMMPS engine's default exe_path is the folder Python started in)
+    config = {**config, "engine": {**config["engine"], "exe_path": os.path.abspath(rundir)}}
+    engine = create_engine(config)
+    engine.order_function = create_orderparameter(config)
+    engine.exe_dir = tempfile.mkdtemp(prefix="designer_lambda_")
+    return engine
+
+
+def histogram(lam: List[float], bins: int = 24) -> Dict[str, Any]:
+    arr = np.asarray(lam, dtype=float)
+    arr = arr[np.isfinite(arr)] if np.isfinite(arr).any() else np.zeros(1)
+    counts, edges = np.histogram(arr, bins=bins)
+    return {"counts": [int(c) for c in counts], "edges": [float(e) for e in edges]}
+
+
+def stats(rundir: str) -> Dict[str, Any]:
+    """The run's order parameter on the MD of its states (read-only)."""
+    rundir = os.path.abspath(rundir)
+    sig = md_signature(rundir)
+    with open(os.path.join(rundir, "infretis.toml"), "rb") as fh:
+        config = tomli.load(fh)
+    d = config.get("designer") or {}
+    names = {"a": d.get("from", "")}
+    names.update({f"b{k}": n for k, n in enumerate(d.get("to") or [])})
+    found, missing = md_of_run(rundir, config)
+    out: Dict[str, Any] = {"signature": sig, "interfaces": config["simulation"]["interfaces"],
+                           "interfaces_source": d.get("interfaces_source", ""), "order_parameter": d.get("order_parameter", ""),
+                           "keys": {}, "missing": [k for k, _ in missing]}
+    if not found:
+        return out
+    engine = None
+    try:
+        for key, (mdir, frames) in found.items():
+            full = all_frame_lambdas(rundir, config, mdir, frames, log=lambda *a: None)
+            if full is not None:
+                # every frame: a thinned trace to draw, with the lowest and highest lambda of each bin (exact edges)
+                step = max(1, len(full) // PLOT_POINTS)
+                nb = len(full) // step
+                bins = np.asarray(full[:nb * step], dtype=float).reshape(nb, step)
+                with np.errstate(all="ignore"):
+                    tmin, tmax = np.nanmin(bins, axis=1), np.nanmax(bins, axis=1)
+                out["keys"][key] = {"state": names.get(key, key), "dir": mdir, "frames_total": len(frames), "every": step,
+                                    "trace": [float(x) for x in bins[:, 0]], "tmin": [float(x) for x in tmin],
+                                    "tmax": [float(x) for x in tmax], "all_frames": True}
+                continue
+            if engine is None:
+                engine = make_engine(rundir, config)
+            lam = frame_lambdas(engine, frames, mdir, engine.exe_dir)
+            step = max(1, len(frames) // MAX_FRAMES)
+            out["keys"][key] = {"state": names.get(key, key), "dir": mdir, "frames_total": len(frames), "every": step,
+                                "trace": lam}
+    finally:
+        if engine is not None:
+            shutil.rmtree(engine.exe_dir, ignore_errors=True)
+    return summarize(out, d)
+
+
+def summarize(out: Dict[str, Any], d: Dict[str, Any]) -> Dict[str, Any]:
+    """Percentiles, histogram and the proposed interfaces from the lambda traces, after the skipped start of
+    every MD (md_skip.json of its folder, read now: the skip line can be dragged without a new evaluation)."""
+    default_skip = float(d.get("md_skip", 0.2))
+    for v in (out.get("keys") or {}).values():
+        lam = v["trace"]
+        v["skip"] = skip_of(v["dir"], default_skip)
+        i0 = int(v["skip"] * len(lam))
+        used = lam[i0:] or lam
+        v.update(hist=histogram(used), **percentiles(used))
+        if v.get("tmin"):
+            # lambda on every frame: the extremes from the bins, not from the thinned trace
+            lo, hi = np.asarray(v["tmin"][i0:] or v["tmin"]), np.asarray(v["tmax"][i0:] or v["tmax"])
+            if np.isfinite(lo).any():
+                v["min"], v["max"] = float(np.nanmin(lo)), float(np.nanmax(hi))
+    for k in ("proposed", "lamres", "too_fast", "proposed_error"):
+        out.pop(k, None)
+    keys_b = [k for k in (d.get("md") or {}) if k != "a"]
+    if "a" in out["keys"] and keys_b and all(k in out["keys"] for k in keys_b):
+        pct = out["keys"]
+        op = {"lambda_a": pct["a"]["p50"], "lambda_b": min(pct[k]["p50"] for k in keys_b), "label": d.get("order_parameter", "")}
+        try:
+            la, lb, res = gen.interfaces_for(op, pct, 1, float(d.get("interface_margin", 0.2)), ("a", keys_b))
+            out["proposed"] = [la, lb]
+            out["lamres"] = res
+            fast = too_fast(out["keys"]["a"], lb)
+            if fast:
+                out["too_fast"] = fast
+        except ValueError as exc:
+            out["proposed_error"] = str(exc)
+            out["too_fast"] = str(exc)
+    return out
+
+
+def too_fast(a: Dict[str, Any], lam_b: float) -> str:
+    """Why RETIS is not needed: the start state's own MD (after the skipped start) already reaches lambda_B."""
+    lam = [x for x in a["trace"][int(a.get("skip", 0) * len(a["trace"])):]] or a["trace"]
+    hits = sum(1 for x in lam if x >= lam_b)
+    if hits:
+        return (f"the plain MD of the start state reaches lambda_B = {lam_b:.4g} in {hits} of {len(lam)} frames: "
+                "the transition is fast compared with the MD, RETIS is not needed (take the rate from MD)")
+    return ""
+
+
+def write_outcome(rundir: str, outcome: str, reason: str) -> None:
+    with open(os.path.join(rundir, "outcome.json"), "w", encoding="utf-8") as fh:
+        json.dump({"outcome": outcome, "reason": reason}, fh)
+
+
+def place(rundir: str, log=print) -> int:
+    rundir = os.path.abspath(rundir)
+    toml_file = os.path.join(rundir, "infretis.toml")
+    with open(toml_file, "rb") as fh:
+        config = tomli.load(fh)
+    d = config.get("designer") or {}
+    source = d.get("interfaces_source", "margin")
+    # the production run is the last infinit round (also for runs generated before the designer added it)
+    prod = gen.production_steps_of(rundir, config)
+    rounds = [int(x) for x in config["infinit"].get("steps_per_iter", [])]
+    planned = gen.with_production(rounds, prod)
+    if planned != rounds:
+        config["infinit"]["steps_per_iter"] = planned
+        d["production_steps"] = prod
+        config["designer"] = d
+        with open(toml_file, "wb") as fh:
+            tomli_w.dump(config, fh)
+        log(f"place_interfaces: production round of {prod} steps added after the infinit rounds {rounds}")
+    if os.path.isdir(os.path.join(rundir, "load")):
+        log(f"place_interfaces: the run has started (load/): interfaces kept; infinit continues at round "
+            f"{config['infinit'].get('cstep')} of {len(planned)}")
+        return 0
+    if source == "hand":
+        log("place_interfaces: interfaces set by hand: kept")
+        return 0
+    md: Dict[str, str] = d.get("md") or {}
+    if not md:
+        log("place_interfaces: no [designer] md entry in infretis.toml: interfaces kept")
+        return 0
+    found, missing = md_of_run(rundir, config)
+    if missing:
+        names = ", ".join(f"{k} ({m})" for k, m in missing)
+        if source == "probe":
+            log(f"place_interfaces: no MD for {names}: the probe-based interfaces are kept")
+            return 0
+        log(f"place_interfaces: no MD for {names}: run the state MD first (Run MD in the designer, md/<state>/md.sh) "
+            "or put a trajectory of the state into that folder")
+        return 1
+    engine = make_engine(rundir, config)
+    exe_dir = engine.exe_dir
+    default_skip = float(d.get("md_skip", 0.2))
+    try:
+        # the start of every MD (equilibration) is skipped: md_skip.json of the state, else [designer] md_skip
+        # lambda on every frame (md_lambdas: made while the MD ran, else now in one pass through it), after the
+        # skipped start; frames[k] belongs to lams[k]
+        lams, picked = {}, {}
+        for k, (mdir, frames) in list(found.items()):
+            n0 = int(skip_of(mdir, default_skip) * len(frames))
+            full = all_frame_lambdas(rundir, config, mdir, frames, log)
+            if full is not None:
+                lams[k], picked[k] = [float(x) for x in full[n0:]], frames[n0:]
+                if not lams[k]:
+                    lams[k], picked[k] = [float(x) for x in full], frames
+            else:
+                use = frames[n0:] or frames
+                step = max(1, len(use) // MAX_FRAMES)
+                lams[k], picked[k] = frame_lambdas(engine, use, mdir, exe_dir), use[::step]
+            found[k] = (mdir, picked[k])
+        pct = {k: percentiles(v) for k, v in lams.items()}
+        keys_b = [k for k in md if k != "a"]
+        op = {"lambda_a": pct["a"]["p50"], "lambda_b": min(pct[k]["p50"] for k in keys_b),
+              "label": d.get("order_parameter", "")}
+        try:
+            how: Dict[str, Any] = {}
+            lam_a, lam_b, lamres = gen.interfaces_for(op, pct, 1, float(d.get("interface_margin", 0.2)), ("a", keys_b),
+                                                      info=how)
+        except ValueError as exc:
+            write_outcome(rundir, "too_fast", f"the MD ranges of the states overlap: {exc}")
+            log(f"place_interfaces: {exc}\nplace_interfaces: the transition does not need RETIS (outcome.json); no run")
+            return 3
+        fast = too_fast({"trace": lams["a"], "skip": 0}, lam_b)
+        if fast:
+            write_outcome(rundir, "too_fast", fast)
+            log(f"place_interfaces: {fast} (outcome.json); no run")
+            return 3
+        # starting frame: the start-state frame closest to lambda_A from below (a frame on or above lambda_A
+        # is not in state A, and infinit cannot start there)
+        mdir_a, frames_a = found["a"]
+        la_arr = np.asarray(lams["a"])
+        below = np.flatnonzero(la_arr < lam_a)
+        if below.size == 0:
+            raise ValueError(f"no frame of the start state lies below lambda_A = {lam_a}")
+        k = int(below[np.nanargmax(la_arr[below])])
+        fname, idx = frames_a[k]
+        old = config["infinit"].get("initial_conf", "initial")
+        start = "initial_md" + os.path.splitext(fname)[1]
+        try:
+            engine._extract_frame(os.path.join(mdir_a, fname), int(idx), os.path.join(rundir, start))
+            config["infinit"]["initial_conf"] = start
+        except Exception as exc:  # pylint: disable=broad-except
+            log(f"place_interfaces: could not extract the starting frame ({exc}): {old} is kept")
+            start = old
+    finally:
+        shutil.rmtree(exe_dir, ignore_errors=True)
+    config["simulation"]["interfaces"] = [lam_a, lam_b]
+    config["infinit"]["lamres"] = lamres
+    d["interfaces_source"] = "md"
+    config["designer"] = d
+    with open(toml_file, "wb") as fh:
+        tomli_w.dump(config, fh)
+    result = {"interfaces": [lam_a, lam_b], "lamres": lamres, "lambda_b_rule": how.get("lambda_b_rule"),
+              "lambda_b_note": how.get("note", ""), "percentiles": pct, "initial_conf": start,
+              "initial_frame": [fname, int(idx)], "initial_lambda": lams["a"][k],
+              "md": {k: v[0] for k, v in found.items()}}
+    with open(os.path.join(rundir, "md_interfaces.json"), "w", encoding="utf-8") as fh:
+        json.dump(result, fh, indent=1)
+    where_b = ("at the edge of the end state towards A (lowest lambda of its MD)" if how.get("lambda_b_rule") == "edge"
+               else "just below the 20th percentile of the end state")
+    if how.get("note"):
+        log(f"place_interfaces: {how['note']}")
+    log(f"place_interfaces: lambda_A = {lam_a} (just above the 80th percentile of the start state), lambda_B = {lam_b} "
+        f"({where_b}), lamres = {lamres}; start from {start} (lambda {lams['a'][k]:.4g})")
+    for k, p in pct.items():
+        log(f"  {k} ({os.path.basename(found[k][0])}): {p['n']} frames, lambda p20 {p['p20']:.4g} p50 {p['p50']:.4g} "
+            f"p80 {p['p80']:.4g} (min {p['min']:.4g}, max {p['max']:.4g})")
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if "--stats" in argv:
+        i = argv.index("--stats")
+        out = argv[i + 1]
+        rest = argv[:i] + argv[i + 2:]
+        result = stats(rest[0] if rest else ".")
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump(result, fh)
+        return 0
+    rundir = argv[0] if argv else "."
+    try:
+        return place(rundir)
+    except ValueError as exc:
+        print(f"place_interfaces: {exc}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

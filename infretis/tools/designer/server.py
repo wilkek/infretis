@@ -1,0 +1,1091 @@
+"""HTTP server of InfRETISsimo, the rate-system designer of infretis (standard library only).
+
+    infretissimo [--workdir DIR] [--port 8765] [--host 127.0.0.1]     (or infretis-designer)
+
+On a cluster: ``ssh -L 8765:localhost:8765 user@login-node`` and open
+http://localhost:8765 in the browser on your machine.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import uuid
+from http import HTTPStatus
+
+import tomli_w
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
+
+from infretis.tools.designer import generate as gen
+from infretis.tools.designer.engines import ENGINES, write_native_conf
+from infretis.tools.designer import ops_oxdna
+from infretis.tools.designer.ops import candidates, choose, multi_candidates
+from infretis.tools.designer.xyz import parse_xyz
+
+STATIC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+
+
+def _workdir(system: Dict[str, Any], default: str) -> str:
+    wd = system.get("workdir") or default
+    return os.path.abspath(os.path.expanduser(wd))
+
+
+def _engine_settings_for_ops(system: Dict[str, Any]) -> Dict[str, Any]:
+    es = system.get("engine", {}).get("settings", {})
+    frozen = str(es.get("frozen") or "").replace(";", ",").replace(" ", ",")
+    return {"frozen": [int(x) for x in frozen.split(",") if x.strip()],
+            "temperature": float(es.get("temperature") or 0.1)}
+
+
+def is_oxdna(system: Dict[str, Any]) -> bool:
+    e = system.get("engine", {})
+    return e.get("class") == "lammps" and str(e.get("settings", {}).get("atom_style", "")).lower() == "oxdna"
+
+
+def api_detect(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Candidates for one transition.
+
+    Either ``xyz_a``/``xyz_b`` (plain structures) or ``system`` + ``transition``
+    (uses the states of the design: oxDNA block order parameters when the
+    engine is LAMMPS in oxdna mode, a combined order parameter when the
+    transition has several end states).
+    """
+    opts = body.get("options", {})
+    if "system" in body:
+        system = gen.normalize(body["system"])
+        t = next(x for x in system["transitions"] if x["id"] == body["transition"])
+        st = {x["id"]: x for x in system["states"]}
+        a = st[t["from"]]
+        bs = [st[x] for x in gen.targets_of(t)]
+        if not bs:
+            raise ValueError("the transition has no end state")
+        if is_oxdna(system):
+            sa = ops_oxdna.structure(a, system["engine"])
+            sbs = [ops_oxdna.structure(b, system["engine"]) for b in bs]
+            cands = ops_oxdna.candidates(sa, sbs, settings=_engine_settings_for_ops(system))
+            return {"candidates": cands, "auto": cands[0], "natoms": len(sa["pos"]), "box": sa["box"], "kind": "oxdna"}
+        xa = parse_xyz(a["xyz"])
+        xbs = [parse_xyz(b["xyz"]) for b in bs]
+        kw = dict(max_pairs=int(opts.get("max_pairs", 10)), contact_scale=float(opts.get("contact_scale", 1.3)),
+                  contact_cutoff=opts.get("contact_cutoff") or None, periodic=opts.get("periodic"))
+        if len(xbs) > 1:
+            cands = multi_candidates(xa, xbs, **kw)
+            return {"candidates": cands, "auto": cands[0], "natoms": len(xa["names"]), "box": xa["box"], "kind": "combined"}
+        cands = candidates(xa, xbs[0], **kw)
+        return {"candidates": cands, "auto": choose(cands), "natoms": len(xa["names"]), "box": xa["box"], "kind": "generic"}
+    a = parse_xyz(body["xyz_a"])
+    b = parse_xyz(body["xyz_b"])
+    cands = candidates(
+        a, b,
+        max_pairs=int(opts.get("max_pairs", 10)),
+        contact_scale=float(opts.get("contact_scale", 1.3)),
+        contact_cutoff=opts.get("contact_cutoff") or None,
+        periodic=opts.get("periodic"),
+    )
+    return {"candidates": cands, "auto": choose(cands), "natoms": len(a["names"]), "box": a["box"], "kind": "generic"}
+
+
+def api_auto(system: Dict[str, Any]) -> Dict[str, Any]:
+    """Autonomous mode: pick an order parameter for every transition without one."""
+    gen.normalize(system)
+    done = []
+    for t in system["transitions"]:
+        if t.get("op"):
+            continue
+        res = api_detect({"system": system, "transition": t["id"]})
+        t["candidates"] = res["candidates"]
+        t["op"] = res["auto"]
+        done.append(t["id"])
+    return {"system": system, "chosen": done}
+
+
+def api_convert_state(body: Dict[str, Any]) -> Dict[str, Any]:
+    """A state uploaded in the engine's format -> xyz for the page (the file is kept as native)."""
+    engine = body.get("engine", {})
+    text = body["content"]
+    name = body.get("filename", "")
+    if engine.get("class") == "lammps":
+        from infretis.tools.designer.engines import _type_map
+        from infretis.tools.designer.lammpsio import state_from_lammps
+
+        style = str(engine.get("settings", {}).get("atom_style", "full"))
+        info = state_from_lammps(text, style, _type_map(engine, []) if engine.get("settings", {}).get("type_map") else None)
+        return {**info, "native": {"name": name, "content": text}}
+    if engine.get("class") == "ase" or name.endswith((".traj", ".cif", ".pdb", ".gro", ".g96", ".vasp", ".POSCAR")):
+        import io
+
+        from ase.io import read
+
+        from infretis.tools.designer.xyz import write_xyz
+
+        fmt = None
+        if name.endswith(".g96"):
+            fmt = "gromos"
+        atoms = read(io.StringIO(text), format=fmt) if fmt or not name.endswith(".traj") else None
+        if atoms is None:
+            raise ValueError("binary .traj files cannot be uploaded as text; convert to extended xyz first")
+        box = [float(x) for x in atoms.cell.lengths()] if atoms.cell.volume > 0 else None
+        return {"xyz": write_xyz(list(atoms.get_chemical_symbols()), atoms.positions, box), "natoms": len(atoms),
+                "box": box, "native": {"name": name, "content": text}}
+    raise ValueError(f"cannot convert {name!r} for engine {engine.get('class')}; upload an xyz file")
+
+
+def json_safe(obj: Any) -> Any:
+    """NaN / inf become null: json.dumps writes them as NaN, which no browser parses (a whole reply, e.g. Status
+    with one run whose crossing probability is NaN, would be lost)."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: json_safe(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [json_safe(v) for v in obj]
+    return obj
+
+
+def api_partitions() -> List[str]:
+    """SLURM partitions of this cluster (empty when sinfo is not available)."""
+    try:
+        proc = subprocess.run(["sinfo", "-h", "-o", "%P"], capture_output=True, text=True, timeout=10)
+    except Exception:  # pylint: disable=broad-except
+        return []
+    out = []
+    for line in proc.stdout.split():
+        name = line.rstrip("*")
+        if name and name not in out:
+            out.append(name)
+    return out
+
+
+def _state_of_key(t: Dict[str, Any], key: str) -> str:
+    """State id of a probe key: "a" = start state, "b<k>" = k-th end state."""
+    if key == "a":
+        return t["from"]
+    return gen.targets_of(t)[int(key[1:] or 0)]
+
+
+def _patch_subcycles(toml_file: str, subcycles: int) -> None:
+    """Set [engine] subcycles of a probe run (its output frequency)."""
+    import tomli
+
+    with open(toml_file, "rb") as fh:
+        cfg = tomli.load(fh)
+    cfg["engine"]["subcycles"] = int(subcycles)
+    with open(toml_file, "wb") as fh:
+        tomli_w.dump(cfg, fh)
+
+
+def api_probe(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Run a short MD in one state with the order parameter of one transition."""
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    t = next(x for x in system["transitions"] if x["id"] == body["transition"])
+    which = body["state"]  # "a", "b0", "b1", ...
+    if which == "b":
+        which = "b0"
+    state_id = _state_of_key(t, which)
+    st = {s["id"]: s for s in system["states"]}
+    if not t.get("op"):
+        raise ValueError("choose an order parameter first")
+    spec = next(x for x in gen.directions(system) if x["t"] is t)
+    pdir = os.path.join(workdir, ".probe", spec["name"])
+    shutil.rmtree(pdir, ignore_errors=True)
+    # the probe needs increasing interfaces only formally: use the raw range
+    probe_spec = dict(spec)
+    probe_spec["t"] = {**t, "probe": {}}
+    probe_spec["override"] = None
+    gen.write_transition(system, probe_spec, pdir)
+    # the probe has its own output frequency (MD steps per recorded lambda)
+    settings = {**gen.DEFAULTS, **system.get("settings", {})}
+    sub = body.get("subcycles", settings.get("probe_subcycles"))
+    if sub not in (None, "") and system["engine"]["class"] != "gromacs":
+        sub, esub = gen._as_int(sub, "probe subcycles"), gen.engine_subcycles(system)   # pylint: disable=protected-access
+        if sub < esub:
+            raise ValueError(f"probe subcycles ({sub}) must be at least the engine's subcycles ({esub})")
+        _patch_subcycles(os.path.join(pdir, "infretis.toml"), sub)
+    conf = write_native_conf(system["engine"], st[state_id], pdir, basename=f"probe_{which}")
+    out = os.path.join(pdir, f"probe_{which}.json")
+    cmd = [sys.executable, "-m", "infretis.tools.designer.probe", pdir, conf, str(int(body.get("nsteps", 500))), out,
+           str(int(body.get("seed", 0)))]
+    proc = subprocess.run(cmd, cwd=pdir, capture_output=True, text=True, timeout=float(body.get("timeout", 3600)))
+    if proc.returncode != 0:
+        raise RuntimeError("probe failed:\n" + proc.stderr[-3000:])
+    with open(out, encoding="utf-8") as fh:
+        result = json.load(fh)
+    return result
+
+
+def _sbatch(script: str, cwd: str, extra: Optional[List[str]] = None) -> Tuple[Optional[int], str]:
+    """sbatch a script; note the job id in job.txt (a pending job has no log yet). Returns (id, message)."""
+    try:   # a script written on another cluster may name a partition this one does not have
+        with open(os.path.join(cwd, script), encoding="utf-8") as fh:
+            part = next((ln.split("=", 1)[1].strip() for ln in fh if ln.startswith("#SBATCH --partition=")), "")
+    except OSError:
+        part = ""
+    known = api_partitions() if part else []
+    if part and known and part not in known:
+        return None, (f"partition {part} does not exist on this cluster ({', '.join(known)}): pick one in Settings, "
+                      "then Regenerate (apply the current settings / MD)")
+    try:
+        proc = subprocess.run(["sbatch", "--parsable"] + (extra or []) + [script], cwd=cwd, capture_output=True, text=True)
+    except FileNotFoundError:
+        return None, "sbatch not found (not on a SLURM cluster): run the script by hand"
+    msg = (proc.stdout + proc.stderr).strip()
+    try:
+        jid = int(msg.split(";")[0].split()[0])
+    except (ValueError, IndexError):
+        return None, msg or "sbatch failed"
+    with open(os.path.join(cwd, "job.txt"), "w", encoding="utf-8") as fh:
+        fh.write(f"{jid}\n")
+    return jid, f"submitted job {jid}"
+
+
+# one submission at a time (two open pages, a double press): the check for a queued job and the sbatch belong together
+SUBMIT_LOCK = threading.Lock()
+
+
+def api_md(system: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """MD status per state (Run MD button)."""
+    return gen.md_status(system, _workdir(system, default_workdir))
+
+
+def api_submit_md(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """sbatch md.sh in every state folder whose MD is neither done nor queued / running.
+
+    Returns per state: message, job (the new or the still active job), new (submitted now / would be with dry).
+    """
+    with SUBMIT_LOCK:
+        return _submit_md(body, default_workdir)
+
+
+def _submit_md(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    system = body["system"]
+    workdir = _workdir(system, default_workdir)
+    wanted = set(body.get("states") or [])
+    dry = bool(body.get("dry"))
+    cancelled = {int(j) for j in body.get("assume_cancelled") or []}   # Restart: jobs it cancels first
+    out: Dict[str, Any] = {}
+    for key, info in gen.md_status(system, workdir).items():
+        if wanted and info["id"] not in wanted and key not in wanted:
+            continue
+        active = gen.job_active(info["dir"]) if info["exists"] else None
+        if active and int(active["job"]) in cancelled:
+            active = None
+        if info["done"]:
+            out[key] = {"message": f"MD done ({info['frames']} frames, {info['source']}): not submitted", "job": None, "new": False}
+        elif active:
+            out[key] = {"message": f"job {active['job']} already {active['state'].lower()}: not submitted again",
+                        "job": active["job"], "new": False}
+        elif info.get("failure") and not info["failure"]["inspected"] and not body.get("assume_inspected"):
+            f = info["failure"]
+            out[key] = {"message": f"job {f['job']} failed ({f['reason'] or f['state']}): inspect it on the MD page first",
+                        "job": None, "new": False, "blocked": True}
+        elif not info["generated"]:
+            out[key] = {"message": "not generated (press Generate runs)", "job": None, "new": False}
+        elif dry:
+            out[key] = {"message": "will be submitted", "job": None, "new": True}
+        else:
+            jid, msg = _sbatch("md.sh", info["dir"])
+            out[key] = {"message": msg, "job": jid, "new": jid is not None}
+    return out
+
+
+def api_submit(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """sbatch run.sh of every generated run that has not started, after the MD jobs of its states.
+
+    States without MD get their MD job submitted first; the run waits for
+    them (--dependency=afterok).  States whose MD is done (or put there by
+    hand) need no job.
+    """
+    with SUBMIT_LOCK:
+        return _submit(body, default_workdir)
+
+
+def _submit(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    system = body["system"]
+    workdir = _workdir(system, default_workdir)
+    wanted = set(body.get("runs") or [])
+    dry = bool(body.get("dry"))
+    cancelled = {int(j) for j in body.get("assume_cancelled") or []}   # Restart: jobs it cancels first
+    st = {x["id"]: x for x in gen.normalize(system)["states"]}
+    out = {}
+    new = 0
+    md_jobs: Dict[str, Optional[int]] = {}   # state slug -> job id (None: done)
+    md_msgs: Dict[str, str] = {}
+    for spec in gen.directions(system):
+        key = spec["name"]
+        if wanted and key not in wanted:
+            continue
+        tdir = os.path.join(workdir, "transitions", key)
+        if gen.excluded(spec["t"]):
+            out[key] = f"does not occur ({gen.excluded(spec['t'])}): no run"
+            continue
+        outcome = gen.run_outcome(tdir)
+        if outcome:
+            out[key] = f"does not occur in RETIS: {outcome.get('reason') or outcome.get('outcome')}"
+            continue
+        if not os.path.isfile(os.path.join(tdir, "run.sh")):
+            out[key] = "not generated"
+            continue
+        active = gen.job_active(tdir)
+        if active and int(active["job"]) not in cancelled:
+            out[key] = f"job {active['job']} already {active['state'].lower()}: not submitted again"
+            continue
+        fail = gen.failure(tdir)
+        if fail and not fail["inspected"] and not body.get("assume_inspected"):
+            out[key] = f"job {fail['job']} failed ({fail['reason'] or fail['state']}): inspect it on the RETIS page first"
+            continue
+        conv = gen.run_converged(tdir)
+        if conv and not body.get("continue_converged"):
+            out[key] = ("converged (" + conv.get("reason", "block error stable") + "): ▶ Restart on its RETIS sheet "
+                        "continues it without the automatic stop")
+            continue
+        resume = ""
+        if os.path.isdir(os.path.join(tdir, "load")):
+            prog = gen.run_progress(tdir)
+            if prog.get("failed_start"):
+                out[key] = "failed before its first infinit round: press Generate runs (it writes this run anew), then Run RETIS"
+                continue
+            if prog.get("finished"):
+                out[key] = f"finished (all {prog['rounds_total']} infinit rounds, production included)"
+                continue
+            resume = f"resume at infinit round {prog['cstep'] + 1} of {prog['rounds_total']}" + (
+                f" (production round of {prog['production_steps']} steps added)"
+                if len(prog["planned"]) > len(prog["rounds"]) else "")
+        deps = []
+        # the state MD only matters before a run starts and when its interfaces still come from it
+        try:
+            import tomli
+
+            with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+                source = (tomli.load(fh).get("designer") or {}).get("interfaces_source", "")
+        except (OSError, ValueError):
+            source = ""
+        needs_md = not resume and source not in ("hand", "md")
+        blocked = []
+        for sid in ([spec["from"]] + list(spec["targets"])) if needs_md else []:
+            sslug = gen.slug(st[sid]["name"])
+            if sslug not in md_jobs:
+                r = _submit_md({"system": system, "states": [sid], "dry": dry, "assume_inspected": body.get("assume_inspected"),
+                                "assume_cancelled": list(cancelled)}, default_workdir).get(sslug) or {}
+                md_jobs[sslug] = "blocked" if r.get("blocked") else (r.get("job") or ("new" if r.get("new") else None))
+                md_msgs[sslug] = r.get("message", "")
+                new += 1 if r.get("new") else 0
+            if md_jobs[sslug] == "blocked":
+                blocked.append(st[sid]["name"])
+            elif md_jobs[sslug]:
+                deps.append(md_jobs[sslug])
+        if blocked:
+            out[key] = f"not submitted: the MD of {', '.join(blocked)} failed (inspect it on the MD page first)"
+            continue
+        after = ", ".join(str(j) for j in sorted(set(map(str, deps))))
+        if conv:   # Restart after the automatic stop: it goes on without it
+            resume = (resume + "; " if resume else "") + "continues after it converged, without the automatic stop"
+        if dry:
+            out[key] = (resume + ": will be submitted" if resume else "will be submitted") + (" (after the MD of its states)" if deps else "")
+            new += 1
+            continue
+        extra = [f"--dependency=afterok:{':'.join(str(j) for j in sorted(set(deps)))}"] if deps else []
+        jid, msg = _sbatch("run.sh", tdir, extra)
+        if jid and conv:
+            gen.continue_converged(tdir)
+        new += 1 if jid else 0
+        out[key] = (resume + ": " if resume else "") + msg + (f" (after MD job{'s' if len(set(deps)) > 1 else ''} {after})" if deps else "")
+    if md_msgs:
+        out["MD"] = "; ".join(f"{k}: {v}" for k, v in md_msgs.items())
+    out["_new"] = new
+    return out
+
+
+def api_md_stats(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    """Order parameter of every run on the MD of its states: cached in <run>/md_stats.json, computed with compute=true.
+
+    Per run: {"transition", "keys": {key: {"state_id", "state", trace, hist, percentiles ...}}, "interfaces",
+    "proposed", "missing", "stale"}; a run without MD of any of its states has no keys.
+    """
+    from infretis.tools.designer import place_interfaces as P
+
+    progress = progress or (lambda text: None)
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    wanted = set(body.get("runs") or [])
+    states_wanted = set(body.get("states") or [])
+    md = gen.md_status(system, workdir)
+    done_ids = {v["id"] for v in md.values() if v["done"]}
+    out: Dict[str, Any] = {}
+    errors: Dict[str, str] = {}
+    if body.get("compute"):
+        # lambda of every attached run on every frame of each finished state MD, in one pass per MD (md_lambdas);
+        # an MD that ran with them already is skipped by md_lambdas itself
+        for v in md.values():
+            if not v["done"] or (states_wanted and v["id"] not in states_wanted):
+                continue
+            rundirs = []
+            for spec in gen.directions(system):
+                # all runs attached to this MD, also when only one was asked for: one pass serves them all
+                if v["id"] in [spec["from"]] + list(spec["targets"]):
+                    tdir = os.path.join(workdir, "transitions", spec["name"])
+                    if os.path.isfile(os.path.join(tdir, "infretis.toml")):
+                        rundirs.append(tdir)
+            if not rundirs:
+                continue
+            progress(f"λ of {len(rundirs)} run(s) on every frame of the MD of {v['state']}")
+            try:
+                proc = subprocess.run([sys.executable, "-m", "infretis.tools.designer.md_lambdas", v["dir"], *rundirs],
+                                      cwd=v["dir"], capture_output=True, text=True, timeout=float(body.get("timeout", 3600)))
+                if proc.returncode != 0:
+                    for rd in rundirs:
+                        errors[os.path.basename(rd)] = f"λ on every frame of {v['state']} failed:\n" + proc.stderr[-3000:]
+            except subprocess.TimeoutExpired:
+                for rd in rundirs:
+                    errors[os.path.basename(rd)] = f"λ on every frame of {v['state']} took too long"
+    for spec in gen.directions(system):
+        name = spec["name"]
+        if wanted and name not in wanted:
+            continue
+        ids = [spec["from"]] + list(spec["targets"])
+        if states_wanted and not states_wanted & set(ids):
+            continue
+        tdir = os.path.join(workdir, "transitions", name)
+        if not os.path.isfile(os.path.join(tdir, "infretis.toml")):
+            continue
+        keymap = {"a": spec["from"], **{f"b{k}": x for k, x in enumerate(spec["targets"])}}
+        cache = os.path.join(tdir, "md_stats.json")
+        sig = P.md_signature(tdir)
+        res = None
+        if os.path.isfile(cache):
+            with open(cache, encoding="utf-8") as fh:
+                res = json.load(fh)
+            if res.get("signature") != sig:
+                res = {**res, "stale": True}
+        has_md = bool(done_ids & set(ids))
+        error = errors.get(name, "")
+        if (res is None or res.get("stale")) and body.get("compute") and has_md:
+            progress(f"λ of {name} on the MD of its states")
+            # one run that fails must not stop the others: its error goes to its own card
+            try:
+                proc = subprocess.run([sys.executable, "-m", "infretis.tools.designer.place_interfaces", tdir, "--stats",
+                                       cache], cwd=tdir, capture_output=True, text=True,
+                                      timeout=float(body.get("timeout", 3600)))
+                if proc.returncode != 0:
+                    error = f"λ on the MD of {name} failed:\n" + proc.stderr[-3000:]
+                else:
+                    with open(cache, encoding="utf-8") as fh:
+                        res = json.load(fh)
+            except subprocess.TimeoutExpired:
+                error = f"λ on the MD of {name} took longer than {body.get('timeout', 3600)} s"
+        if res is not None and res.get("keys"):
+            import tomli
+
+            with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+                P.summarize(res, tomli.load(fh).get("designer") or {})
+        if res is None:
+            res = {"keys": {}, "missing": list(keymap), "needs_compute": has_md}
+        elif res.get("stale"):
+            res["needs_compute"] = has_md
+        for key, v in (res.get("keys") or {}).items():
+            v["state_id"] = keymap.get(key)
+        res["state_ids"] = keymap
+        res["transition"] = spec["t"]["id"]
+        if error:
+            res["error"] = error
+        out[name] = res
+    return out
+
+
+def api_md_page(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """The MD page of a state: temperature, skip, failure and log; the lambda traces of its runs (cached md_stats)."""
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    out = pages.md_page(system, workdir, body["state"])
+    out["runs"] = api_md_stats({"system": system, "states": [body["state"]], "compute": body.get("compute")}, default_workdir)
+    return out
+
+
+def api_md_skip(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Store the skipped start of a state's MD; the runs that use it recompute their lambda statistics."""
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    for spec in gen.directions(system):
+        if body["state"] in [spec["from"]] + list(spec["targets"]):
+            tdir = os.path.join(workdir, "transitions", spec["name"])
+            if os.path.isdir(os.path.join(tdir, "load")):
+                raise ValueError(f"{spec['name']} has started: its interfaces are fixed, the skip of this MD can no longer change")
+    skip = pages.set_skip(system, workdir, body["state"], body["skip"])
+    return {"skip": skip}
+
+
+def api_retis_page(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    tdir = os.path.join(workdir, "transitions", body["run"])
+    if progress:
+        progress(f"inft wham on {body['run']}")
+    out = pages.retis_page(system, tdir, compute=bool(body.get("compute")), fe2d=body.get("fe2d"))
+    out["run"] = body["run"]
+    return out
+
+
+def api_adjust_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Change the infinit rounds still to come and maxlength of a stopped or failed run (RETIS sheet).
+
+    A failed job counts as inspected afterwards: Run RETIS resumes the run with the new values.
+    """
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    tdir = os.path.join(workdir, "transitions", body["run"])
+    with SUBMIT_LOCK:
+        changes = pages.adjust_run(tdir, body.get("steps_per_iter"), body.get("maxlength"))
+        fail = gen.failure(tdir)
+        if changes and fail and not fail["inspected"]:
+            pages.mark_inspected(tdir)
+    return {"changes": changes}
+
+
+def api_stop_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """scancel the queued or running job of one run (RETIS sheet). infretis keeps restart.toml after every
+    move, so Restart (or Run RETIS) resumes where it stopped; a cancelled job is no failure."""
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    tdir = os.path.join(workdir, "transitions", body["run"])
+    with SUBMIT_LOCK:
+        active = gen.job_active(tdir)
+        if not active:
+            raise ValueError(f"{body['run']} has no queued or running job")
+        try:
+            proc = subprocess.run(["scancel", str(active["job"])], capture_output=True, text=True, timeout=30)
+        except FileNotFoundError as exc:
+            raise ValueError("scancel not found: is this a SLURM login node?") from exc
+        if proc.returncode != 0:
+            raise ValueError(f"scancel {active['job']} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    return {"job": active["job"], "message": f"job {active['job']} ({active['state'].lower()}) cancelled"}
+
+
+def api_stop_all(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """scancel every queued or running job of this project: the state MDs (md/*) and the runs (transitions/*).
+
+    dry: only list them (for the confirmation). Runs resume from restart.toml (Restart / Run RETIS);
+    a cancelled MD is written again by Run MD. Cancelled jobs are no failures.
+    """
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    jobs = []
+    for kind in ("md", "transitions"):
+        root = os.path.join(workdir, kind)
+        if not os.path.isdir(root):
+            continue
+        for name in sorted(os.listdir(root)):
+            folder = os.path.join(root, name)
+            active = gen.job_active(folder) if os.path.isdir(folder) else None
+            if active:
+                jobs.append({"what": ("MD " if kind == "md" else "") + name, "job": active["job"],
+                             "state": (active.get("state") or "").split()[0].lower() if active.get("state") else ""})
+    if body.get("dry") or not jobs:
+        return {"jobs": jobs, "message": "nothing queued or running" if not jobs else f"{len(jobs)} job(s)"}
+    with SUBMIT_LOCK:
+        try:
+            proc = subprocess.run(["scancel"] + [str(j["job"]) for j in jobs], capture_output=True, text=True, timeout=60)
+        except FileNotFoundError as exc:
+            raise ValueError("scancel not found: is this a SLURM login node?") from exc
+        if proc.returncode != 0:
+            raise ValueError(f"scancel failed: {proc.stderr.strip() or proc.stdout.strip()}")
+    return {"jobs": jobs, "message": "cancelled: " + ", ".join(f"{j['what']} (job {j['job']})" for j in jobs)}
+
+
+def _never_starts(job: int) -> str:
+    """The squeue reason of a pending job that can never start (it waits for a job that failed), else ''."""
+    try:
+        out = subprocess.run(["squeue", "-h", "-j", str(job), "-o", "%T %r"], capture_output=True, text=True,
+                             timeout=20).stdout.split()
+    except Exception:  # pylint: disable=broad-except
+        return ""
+    return out[1] if len(out) > 1 and out[0] == "PENDING" and "NeverSatisfied" in out[1] else ""
+
+
+def api_restart_all(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """The ↻ Restart RETIS button: restart what stopped, nothing new.
+
+    - every RETIS run with a restart.toml that is not queued, running, finished or converged resumes where it
+      stopped (a failed job is marked as inspected first; the plan lists its reason);
+    - every state MD that stopped before its end (failed, not done) is submitted again: probe.py continues it
+      from its last complete frame;
+    - queued jobs that can never start (they wait for a job that failed: DependencyNeverSatisfied) are
+      cancelled and queued again, after the MD that is continued now.
+    Runs that never started are left to Run RETIS. dry: the plan only.
+    """
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    failed, dead, runs, md_states = [], [], [], []
+    for kind in ("md", "transitions"):
+        root = os.path.join(workdir, kind)
+        for name in sorted(os.listdir(root)) if os.path.isdir(root) else []:
+            active = gen.job_active(os.path.join(root, name))
+            why = _never_starts(active["job"]) if active else ""
+            if why:
+                dead.append({"what": ("MD " if kind == "md" else "") + name, "job": active["job"], "reason": why,
+                             "folder": os.path.join(root, name)})
+    dead_runs = {d["what"] for d in dead if not d["what"].startswith("MD ")}
+    for key, info in gen.md_status(system, workdir).items():
+        f = info.get("failure")
+        if f and not info["done"]:
+            md_states.append(info["id"])
+            if not f["inspected"]:
+                failed.append({"what": "MD " + key, "folder": info["dir"], "job": f["job"], "reason": f["reason"] or f["state"]})
+    for spec in gen.directions(system):
+        tdir = os.path.join(workdir, "transitions", spec["name"])
+        if spec["name"] in dead_runs:
+            runs.append(spec["name"])
+            continue
+        if not os.path.isfile(os.path.join(tdir, "restart.toml")):
+            continue
+        runs.append(spec["name"])
+        f = gen.failure(tdir)
+        if f and not f["inspected"]:
+            failed.append({"what": spec["name"], "folder": tdir, "job": f["job"], "reason": f["reason"] or f["state"]})
+    sub = {"system": body["system"], "assume_inspected": True, "assume_cancelled": [d["job"] for d in dead]}
+    dry = body.get("dry", True)
+
+    def submit(dry_run: bool) -> Dict[str, Any]:
+        # the MDs first (a run that waits for one gets its new job as dependency), then the runs
+        res: Dict[str, Any] = {}
+        md = _submit_md({**sub, "states": md_states, "dry": dry_run}, default_workdir) if md_states else {}
+        res.update({"MD " + k: v["message"] for k, v in md.items()})
+        new = sum(1 for v in md.values() if v.get("new"))
+        if runs:
+            r = _submit({**sub, "runs": runs, "dry": dry_run}, default_workdir)
+            new += r.pop("_new", 0)
+            r.pop("MD", None)
+            res.update(r)
+        # one count per job (a dry plan would count the MD that the runs wait for twice)
+        res["_new"] = sum(1 for k, v in res.items() if "will be submitted" in str(v) or "submitted job" in str(v))
+        return res
+
+    def public(lst):
+        return [{k: v for k, v in x.items() if k != "folder"} for x in lst]
+
+    with SUBMIT_LOCK:
+        if dry:
+            return {"failed": public(failed), "cancel": public(dead), "submit": submit(True)}
+        for x in failed:
+            pages.mark_inspected(x["folder"])
+        if dead:
+            proc = subprocess.run(["scancel"] + [str(d["job"]) for d in dead], capture_output=True, text=True, timeout=60)
+            if proc.returncode != 0:
+                raise ValueError(f"scancel failed: {proc.stderr.strip() or proc.stdout.strip()}")
+            for _ in range(15):   # sbatch afterwards must not see them as queued
+                if not any(gen.job_active(d["folder"]) for d in dead):
+                    break
+                time.sleep(1)
+        res = submit(False)
+    return {"failed": public(failed), "cancel": public(dead), "submit": res}
+
+
+def api_regenerate(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Regenerate runs (mode settings: apply updated settings, keep progress; anew: start from zero) or the
+    state MDs (mode md) for the names given; dry: the plan only. Folders with an active job are never touched."""
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    with SUBMIT_LOCK:
+        return pages.regenerate(system, workdir, body.get("mode", "settings"), body.get("names"), bool(body.get("dry", True)))
+
+
+def api_restart_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """▶ Restart of one run: Run RETIS for this run only (resume where it stopped, never twice). A failed last job
+    does not block it: pressing Restart is the inspection, the job is marked as inspected."""
+    from infretis.tools.designer import pages
+
+    tdir = os.path.join(_workdir(body["system"], default_workdir), "transitions", body["run"])
+    with SUBMIT_LOCK:
+        fail = gen.failure(tdir) if os.path.isdir(tdir) else None
+        if fail and not fail["inspected"] and not body.get("dry"):
+            pages.mark_inspected(tdir)
+        r = _submit({"system": body["system"], "runs": [body["run"]], "dry": bool(body.get("dry")),
+                     "continue_converged": True, "assume_inspected": True}, default_workdir)
+        if fail and not fail["inspected"] and body["run"] in r:
+            r[body["run"]] = f"after the failed job {fail['job']} ({fail['reason'] or fail['state']}): " + str(r[body["run"]])
+    if body["run"] not in r and not os.path.isdir(os.path.join(_workdir(body["system"], default_workdir), "transitions", body["run"])):
+        r[body["run"]] = "no run folder yet: press Generate first"
+    return {"message": r.get(body["run"], "not found"), "new": r.get("_new", 0), "md": r.get("MD", "")}
+
+
+def api_active_paths(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """lambda(t) of the active path of every ensemble of a run (RETIS sheet; read-only)."""
+    from infretis.tools.designer import active
+
+    tdir = os.path.join(_workdir(body["system"], default_workdir), "transitions", body["run"])
+    out = active.active_paths(tdir)
+    out["run"] = body["run"]
+    return out
+
+
+EXPORT_FRAMES = 2000   # an export without a stride keeps about this many frames (all of a shorter path)
+
+
+def api_export_path(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    """Write one path to <run>/exports/ (extended XYZ for ase gui, oxDNA .dat/.top for oxView)."""
+    from infretis.tools.designer import active
+
+    tdir = os.path.join(_workdir(body["system"], default_workdir), "transitions", body["run"])
+    every = body.get("every")
+    if not every:
+        n = int(body.get("length") or 0)
+        every = max(1, -(-n // EXPORT_FRAMES)) if n else 1
+    if progress:
+        progress(f"writing path {body['pn']} of {body['run']}")
+    out = active.export_path(tdir, int(body["pn"]), every=int(every), formats=body.get("formats"))
+    out["run"] = body["run"]
+    return out
+
+
+def api_run_anew(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Put a run aside (transitions_failed/) so that Generate runs writes it anew (new lambda_A, order parameter ...)."""
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    with SUBMIT_LOCK:
+        return {"moved_to": pages.run_anew(workdir, body["run"])}
+
+
+def api_inspect(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Mark the failed job of an MD folder (state) or run as inspected: its Run button may be pressed again."""
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    if body.get("state"):
+        state = next(x for x in system["states"] if x["id"] == body["state"])
+        folder = gen.md_dir(workdir, state)
+    else:
+        folder = os.path.join(workdir, "transitions", body["run"])
+    return {"job": pages.mark_inspected(folder)}
+
+
+def api_md_file(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Put a trajectory made elsewhere into md/<state>/: a server path (copied) or an uploaded file."""
+    system = gen.normalize(body["system"])
+    workdir = _workdir(system, default_workdir)
+    state = next(x for x in system["states"] if x["id"] == body["state"])
+    mdir = gen.md_dir(workdir, state)
+    os.makedirs(mdir, exist_ok=True)
+    if body.get("path"):
+        src = os.path.abspath(os.path.expanduser(body["path"]))
+        if not os.path.isfile(src):
+            raise ValueError(f"not a file on the server: {src}")
+        dst = os.path.join(mdir, os.path.basename(src))
+        if os.path.abspath(dst) != src:
+            shutil.copy(src, dst)
+    else:
+        dst = os.path.join(mdir, os.path.basename(body["name"]))
+        with open(dst, "w", encoding="utf-8") as fh:
+            fh.write(body["content"])
+    # a trajectory put there by hand replaces the designer's MD
+    fjson = os.path.join(mdir, "md_frames.json")
+    if os.path.isfile(fjson):
+        os.remove(fjson)
+    fr = gen.md_frames(mdir, system["engine"]["class"])
+    if not fr:
+        raise ValueError(f"{os.path.basename(dst)} is not a trajectory the {system['engine']['class']} engine reads "
+                         f"(expected {', '.join(gen.TRAJ_EXT.get(system['engine']['class'], ('.xyz',)))})")
+    return {"file": dst, "frames": fr.get("n"), "md": gen.md_status(system, workdir)}
+
+
+MAX_READ = 64 * 1024 * 1024
+
+
+def api_files(path: str) -> Dict[str, Any]:
+    """List a folder on the server (the browser runs elsewhere and cannot see these files)."""
+    d = os.path.abspath(os.path.expanduser(path))
+    if not os.path.isdir(d):
+        return {"dir": d, "exists": False, "parent": os.path.dirname(d), "dirs": [], "files": []}
+    dirs, files = [], []
+    for name in sorted(os.listdir(d), key=str.lower):
+        if name.startswith("."):
+            continue
+        full = os.path.join(d, name)
+        if os.path.isdir(full):
+            dirs.append(name)
+        else:
+            files.append({"name": name, "size": os.path.getsize(full)})
+    parent = os.path.dirname(d)
+    return {"dir": d, "exists": True, "parent": parent if parent != d else None, "dirs": dirs, "files": files}
+
+
+def api_read_file(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a text file of the server, for use as a structure, engine file or toml."""
+    path = os.path.abspath(os.path.expanduser(str(body.get("path", ""))))
+    if not os.path.isfile(path):
+        raise ValueError(f"not a file: {path}")
+    if os.path.getsize(path) > MAX_READ:
+        raise ValueError(f"{path} is larger than {MAX_READ // 2**20} MB")
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return {"name": os.path.basename(path), "path": path, "content": fh.read()}
+
+
+def api_import_toml(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Engine, settings and leftover keys of an uploaded infretis.toml."""
+    return gen.import_toml(body["content"])
+
+
+def api_system_save(system: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    wd = _workdir(system, default_workdir)
+    os.makedirs(wd, exist_ok=True)
+    fname = os.path.join(wd, "system.json")
+    with open(fname, "w", encoding="utf-8") as fh:
+        json.dump(system, fh, indent=1)
+    return {"saved": fname}
+
+
+def api_system_load(workdir: str) -> Dict[str, Any]:
+    wd = os.path.abspath(os.path.expanduser(workdir))
+    fname = os.path.join(wd, "system.json")
+    if not os.path.isfile(fname):
+        return {"system": None, "workdir": wd}
+    with open(fname, encoding="utf-8") as fh:
+        return {"system": gen.normalize(json.load(fh)), "workdir": wd}
+
+
+# long requests (Generate probes every run end with a short MD; a probe alone can take a minute) run as
+# background jobs the page polls, because port forwards and browsers drop connections that stay open for minutes
+JOBS: Dict[str, Dict[str, Any]] = {}
+JOBS_LOCK = threading.Lock()
+
+
+def start_job(fn, label: str) -> str:
+    """Run fn(progress) in a thread; progress(text) updates the job status the page shows."""
+    jid = uuid.uuid4().hex[:12]
+    job = {"id": jid, "label": label, "status": "started", "done": False, "started": time.time()}
+    with JOBS_LOCK:
+        JOBS[jid] = job
+
+    def progress(text: str) -> None:
+        job["status"] = text
+
+    def run() -> None:
+        try:
+            job["result"] = fn(progress)
+        except Exception as err:  # pylint: disable=broad-except
+            job["error"] = f"{err}\n{traceback.format_exc()[-3000:]}"
+        job["done"] = True
+        job["finished"] = time.time()
+
+    threading.Thread(target=run, daemon=True).start()
+    return jid
+
+
+def api_job(jid: str) -> Dict[str, Any]:
+    with JOBS_LOCK:
+        job = JOBS.get(jid)
+        # forget finished jobs after a while
+        for k in [k for k, j in JOBS.items() if j.get("done") and time.time() - j.get("finished", 0) > 3600]:
+            del JOBS[k]
+    if not job:
+        raise ValueError(f"unknown job {jid}")
+    out = {"id": jid, "label": job["label"], "status": job["status"], "done": job["done"], "seconds": int(time.time() - job["started"])}
+    if job["done"]:
+        if "error" in job:
+            out["error"] = job["error"]
+        else:
+            out["result"] = job["result"]
+    return out
+
+
+def api_generate(system: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    progress = progress or (lambda text: None)
+    gen.normalize(system)
+    wd = _workdir(system, default_workdir)
+    # the interfaces are placed from the state MD when a run starts (place_interfaces
+    # in run.sh); Generate only writes the folders, including md/<state>/
+    progress("writing the MD and run directories")
+    made = gen.generate(system, wd)
+    return {"made": made, "system": system, "workdir": wd, "md": gen.md_status(system, wd)}
+
+
+class Handler(BaseHTTPRequestHandler):
+    """Routes: static page and the JSON API."""
+
+    workdir = "."
+
+    def log_message(self, fmt, *args):  # quieter
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def _json(self, status: int, payload: Any) -> None:
+        data = json.dumps(json_safe(payload)).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        query = {}
+        if "?" in self.path:
+            for item in self.path.split("?", 1)[1].split("&"):
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    query[k] = unquote(v)
+        try:
+            if path in ("/", "/index.html"):
+                with open(os.path.join(STATIC, "index.html"), "rb") as fh:
+                    data = fh.read()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")   # the page changes with the code: never serve a stale copy
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            elif path == "/legend_icon":
+                # your own picture for the folded legend: ~/.infretis_designer/legend_icon.{png,gif,svg,webp,jpg}
+                # (kept outside the repository; without one the page draws its paperclip)
+                types = {".png": "image/png", ".gif": "image/gif", ".svg": "image/svg+xml", ".webp": "image/webp", ".jpg": "image/jpeg"}
+                base = os.path.join(os.path.expanduser("~"), ".infretis_designer", "legend_icon")
+                found = next((base + ext for ext in types if os.path.isfile(base + ext)), None)
+                if not found:
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                with open(found, "rb") as fh:
+                    data = fh.read()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", types[os.path.splitext(found)[1]])
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            elif path == "/api/engines":
+                self._json(200, {"engines": ENGINES, "defaults": gen.DEFAULTS, "settings_help": gen.SETTINGS_HELP,
+                                 "workdir": os.path.abspath(self.workdir), "partitions": api_partitions()})
+            elif path == "/api/system":
+                self._json(200, api_system_load(query.get("workdir") or self.workdir))
+            elif path == "/api/job":
+                self._json(200, api_job(query.get("id", "")))
+            elif path == "/api/files":
+                self._json(200, api_files(query.get("dir") or self.workdir))
+            else:
+                self._json(404, {"error": "not found"})
+        except Exception as err:  # pylint: disable=broad-except
+            self._json(500, {"error": str(err), "trace": traceback.format_exc()})
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", 0))
+        body = json.loads(self.rfile.read(length) or b"{}")
+        try:
+            if self.path == "/api/detect":
+                self._json(200, api_detect(body))
+            elif self.path == "/api/auto":
+                self._json(200, api_auto(body["system"]))
+            elif self.path == "/api/system":
+                self._json(200, api_system_save(body["system"], self.workdir))
+            elif self.path == "/api/generate":
+                if body.get("async"):
+                    self._json(200, {"job": start_job(lambda progress: api_generate(body["system"], self.workdir, progress), "generate")})
+                else:
+                    self._json(200, api_generate(body["system"], self.workdir))
+            elif self.path == "/api/convert_state":
+                self._json(200, api_convert_state(body))
+            elif self.path == "/api/import_toml":
+                self._json(200, api_import_toml(body))
+            elif self.path == "/api/read_file":
+                self._json(200, api_read_file(body))
+            elif self.path == "/api/probe":
+                if body.get("async"):
+                    self._json(200, {"job": start_job(lambda progress: api_probe(body, self.workdir), "probe")})
+                else:
+                    self._json(200, api_probe(body, self.workdir))
+            elif self.path == "/api/md":
+                self._json(HTTPStatus.OK, api_md(body["system"], self.workdir))
+            elif self.path == "/api/submit_md":
+                self._json(HTTPStatus.OK, api_submit_md(body, self.workdir))
+            elif self.path == "/api/md_stats":
+                if body.get("async"):
+                    jid = start_job(lambda progress: api_md_stats(body, self.workdir, progress), "md_stats")
+                    self._json(HTTPStatus.OK, {"job": jid})
+                else:
+                    self._json(HTTPStatus.OK, api_md_stats(body, self.workdir))
+            elif self.path == "/api/md_page":
+                if body.get("async"):
+                    self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_md_page(body, self.workdir), "md_page")})
+                else:
+                    self._json(HTTPStatus.OK, api_md_page(body, self.workdir))
+            elif self.path == "/api/md_skip":
+                self._json(HTTPStatus.OK, api_md_skip(body, self.workdir))
+            elif self.path == "/api/retis_page":
+                if body.get("async"):
+                    self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_retis_page(body, self.workdir, progress), "retis_page")})
+                else:
+                    self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
+            elif self.path == "/api/adjust_run":
+                self._json(HTTPStatus.OK, api_adjust_run(body, self.workdir))
+            elif self.path == "/api/stop_run":
+                self._json(HTTPStatus.OK, api_stop_run(body, self.workdir))
+            elif self.path == "/api/regenerate":
+                self._json(HTTPStatus.OK, api_regenerate(body, self.workdir))
+            elif self.path == "/api/stop_all":
+                self._json(HTTPStatus.OK, api_stop_all(body, self.workdir))
+            elif self.path == "/api/restart_all":
+                self._json(HTTPStatus.OK, api_restart_all(body, self.workdir))
+            elif self.path == "/api/restart_run":
+                self._json(HTTPStatus.OK, api_restart_run(body, self.workdir))
+            elif self.path == "/api/active_paths":
+                self._json(HTTPStatus.OK, api_active_paths(body, self.workdir))
+            elif self.path == "/api/export_path":
+                self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_export_path(body, self.workdir, progress), "export_path")})
+            elif self.path == "/api/run_anew":
+                self._json(HTTPStatus.OK, api_run_anew(body, self.workdir))
+            elif self.path == "/api/inspect":
+                self._json(HTTPStatus.OK, api_inspect(body, self.workdir))
+            elif self.path == "/api/md_file":
+                self._json(HTTPStatus.OK, api_md_file(body, self.workdir))
+            elif self.path == "/api/submit":
+                self._json(200, api_submit(body, self.workdir))
+            elif self.path == "/api/status":
+                system = body["system"]
+                self._json(200, gen.status(system, _workdir(system, self.workdir)))
+            else:
+                self._json(404, {"error": "not found"})
+        except Exception as err:  # pylint: disable=broad-except
+            self._json(500, {"error": str(err), "trace": traceback.format_exc()})
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="Graphical designer for RETIS rate systems")
+    parser.add_argument("--workdir", default=".", help="where system.json and the runs live (default: cwd)")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--host", default="127.0.0.1")
+    args = parser.parse_args(argv)
+    Handler.workdir = os.path.abspath(args.workdir)
+    server = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"InfRETISsimo - compose your rate network: http://{args.host}:{args.port}/  (workdir {Handler.workdir})")
+    print(f"on a cluster: ssh -L {args.port}:localhost:{args.port} <login node>, then open the address locally")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

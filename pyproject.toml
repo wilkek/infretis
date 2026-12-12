@@ -56,6 +56,9 @@ ignore_missing_imports = true
 
 [tool.poetry.scripts]
 infretisrun = "infretis.bin:infretisrun"
+infretis-store = "infretis.tools.packed_store:main"
+infretis-designer = "infretis.tools.designer.server:main"
+infretissimo = "infretis.tools.designer.server:main"
 
 [tool.pytest.ini_options]
 markers = [

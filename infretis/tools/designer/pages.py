@@ -1,0 +1,857 @@
+"""The inspection pages of the designer: the MD of a state and a RETIS run.
+
+MD page: the temperature along the MD (as the engine reported it, or for a
+LAMMPS dump without it the translational kinetic temperature from the
+velocities) and the frames' order parameters (``md_stats``); the start of the
+MD that is skipped before lambda_A / lambda_B are taken (``md_skip.json``).
+
+RETIS page: ``inft wham`` on one round with fixed interfaces (the running
+round once it holds at least as many paths as the last completed one, as in
+the hand-made rate figures), reduced to ``<run>/inspect.json``: running
+averages of the flux, the crossing probability and the rate, P_cross(lambda)
+and the block errors. The WHAM folder itself is removed again (one file per
+run instead of twenty).
+"""
+
+from __future__ import annotations
+
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+import tomli
+
+from infretis.tools.designer import generate as gen
+
+MAX_POINTS = 400
+MIN_ROUND_PATHS = 200   # as the hand-made rate figures: the running round alone from this many paths on
+
+
+def log_tail(folder: str, n: int = 40) -> Tuple[str, str]:
+    """Last lines of the newest slurm-<id>.log of a folder (without the SLURM statistics block): (file, text)."""
+    logs = [f for f in os.listdir(folder) if re.fullmatch(r"slurm-\d+\.log", f)] if os.path.isdir(folder) else []
+    if not logs:
+        return "", ""
+    log = max(logs, key=lambda f: int(re.findall(r"\d+", f)[0]))
+    with open(os.path.join(folder, log), encoding="utf-8", errors="replace") as fh:
+        text = fh.read()[-60000:]
+    text = text.split("JOB STATISTICS")[0]
+    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip() and not ln.startswith("│ ") and not re.fullmatch(r"=+", ln.strip())]
+    return log, "\n".join(lines[-n:])
+
+
+def mark_inspected(folder: str) -> Optional[int]:
+    """Note that the newest failed job of a folder was looked at (the Run button may be pressed again)."""
+    info = gen.slurm_info(folder)
+    if not info:
+        return None
+    with open(os.path.join(folder, "inspected.txt"), "a", encoding="utf-8") as fh:
+        fh.write(f"{info['job']}\n")
+    return int(info["job"])
+
+
+def _sub(seq: List[Any], every: int) -> List[Any]:
+    return list(seq[::every])
+
+
+def md_temperature(mdir: str, fr: Dict[str, Any], engine: Dict[str, Any]) -> Tuple[Optional[List[float]], str]:
+    """Temperature along the MD, sampled like the lambda traces (every n-th frame, at most MAX_POINTS)."""
+    every = max(1, int(fr.get("n") or 0) // MAX_POINTS)
+    fjson = os.path.join(mdir, "md_frames.json")
+    if os.path.isfile(fjson):
+        with open(fjson, encoding="utf-8") as fh:
+            meta = json.load(fh)
+        if meta.get("temp") and any(t is not None for t in meta["temp"]):
+            return _sub(meta["temp"], every), "temperature reported by the engine"
+    settings = engine.get("settings") or {}
+    if engine.get("class") != "lammps" or not fr.get("frames"):
+        return None, "no temperature: the engine did not report one for this MD"
+    oxdna = str(settings.get("atom_style", "")).lower() == "oxdna"
+    if not oxdna and str(settings.get("units", "lj")).lower() != "lj":
+        return None, "no temperature: velocities in non-reduced units are not converted"
+    from infretis.classes.engines.lammps import read_lammpstrj_full
+
+    mass = float(settings.get("mass", 3.1575 if oxdna else 1.0))
+    temps: List[Optional[float]] = []
+    natoms: Dict[str, int] = {}
+    for fname, idx in fr["frames"][::every]:
+        path = os.path.join(mdir, fname)
+        if fname not in natoms:
+            with open(path, encoding="utf-8") as fh:
+                head = [fh.readline() for _ in range(4)]
+            natoms[fname] = int(head[3])
+        try:
+            _, _, vel, _, _ = read_lammpstrj_full(path, int(idx), natoms[fname])
+            temps.append(float(mass * np.sum(vel ** 2) / (3 * vel.shape[0])))
+        except Exception:  # pylint: disable=broad-except
+            temps.append(None)
+    return temps, f"translational kinetic temperature from the velocities (mass {mass:g}, k_B = 1)"
+
+
+_TEMP_CACHE: Dict[Any, Tuple[Optional[List[float]], str]] = {}
+
+
+def cached_md_temperature(mdir: str, fr: Dict[str, Any], engine: Dict[str, Any]) -> Tuple[Optional[List[float]], str]:
+    """md_temperature, kept in memory until the MD changes (reading ~400 frames takes seconds): opening an MD
+    page again is instant."""
+    files = [os.path.join(mdir, "md_frames.json")] + [os.path.join(mdir, f) for f in fr.get("files", [])]
+    key = (os.path.abspath(mdir), int(fr.get("n") or 0),
+           tuple((os.path.getmtime(f), os.path.getsize(f)) if os.path.isfile(f) else None for f in files),
+           json.dumps(engine.get("settings") or {}, sort_keys=True, default=str))
+    if key not in _TEMP_CACHE:
+        if len(_TEMP_CACHE) > 64:
+            _TEMP_CACHE.clear()
+        _TEMP_CACHE[key] = md_temperature(mdir, fr, engine)
+    return _TEMP_CACHE[key]
+
+
+def md_page(system: Dict[str, Any], workdir: str, state_id: str) -> Dict[str, Any]:
+    """Everything the MD page of a state shows, except the lambda traces (those come from md_stats)."""
+    gen.normalize(system)
+    state = next((x for x in system["states"] if x["id"] == state_id), None)
+    if state is None:
+        raise ValueError(f"state {state_id} is no longer in the drawing")
+    mdir = gen.md_dir(workdir, state)
+    s = {**gen.DEFAULTS, **system.get("settings", {})}
+    out: Dict[str, Any] = {"state": state["name"], "id": state_id, "dir": mdir, "exists": os.path.isdir(mdir)}
+    from infretis.tools.designer.place_interfaces import skip_of
+
+    out["skip"] = skip_of(mdir, float(s.get("md_skip", 0.2)))
+    out["skip_default"] = float(s.get("md_skip", 0.2))
+    fr = gen.md_frames(mdir, system["engine"]["class"]) if out["exists"] else None
+    if fr:
+        out.update(done=True, frames=fr.get("n"), source=fr["source"], files=fr.get("files", []))
+        out["temp"], out["temp_source"] = cached_md_temperature(mdir, fr, system["engine"])
+        out["every"] = max(1, int(fr.get("n") or 0) // MAX_POINTS)
+        try:
+            from infretis.tools.designer.engines import ENGINES
+
+            vals = {f["key"]: f.get("default") for f in ENGINES[system["engine"]["class"]]["fields"]}
+            vals.update(system["engine"].get("settings") or {})
+            out["target_temperature"] = float(vals.get("temperature"))
+        except (TypeError, ValueError, KeyError):
+            pass
+    else:
+        out["done"] = False
+    if out["exists"]:
+        out["slurm"] = gen.slurm_info(mdir)
+        out["failure"] = gen.failure(mdir)
+        out["log"], out["log_tail"] = log_tail(mdir)
+    return out
+
+
+def set_skip(system: Dict[str, Any], workdir: str, state_id: str, skip: float) -> float:
+    """Store the skipped start of a state's MD (the dragged line)."""
+    state = next(x for x in system["states"] if x["id"] == state_id)
+    mdir = gen.md_dir(workdir, state)
+    os.makedirs(mdir, exist_ok=True)
+    skip = min(0.95, max(0.0, float(skip)))
+    with open(os.path.join(mdir, "md_skip.json"), "w", encoding="utf-8") as fh:
+        json.dump({"skip": skip}, fh)
+    return skip
+
+
+# ----------------------------------------------------------------------------- RETIS
+def _rows(path: str) -> int:
+    with open(path, encoding="utf-8") as fh:
+        return sum(1 for ln in fh if ln.strip() and not ln.startswith("#"))
+
+
+def wham_input(tdir: str) -> Optional[Tuple[str, str, str]]:
+    """(toml, data file, what) of the round analysed: one round with fixed interfaces."""
+    cur_toml = os.path.join(tdir, "restart.toml")
+    if not os.path.isfile(cur_toml):
+        cur_toml = os.path.join(tdir, "infretis.toml")
+    with open(cur_toml, "rb") as fh:
+        cfg = tomli.load(fh)
+    data = os.path.join(tdir, (cfg.get("output") or {}).get("data_file", "infretis_data.txt"))
+    n_cur = _rows(data) if os.path.isfile(data) else 0
+    k = int((cfg.get("infinit") or {}).get("cstep", 0)) - 1
+    prev_data, prev_toml = os.path.join(tdir, f"infretis_data_{k + 1}.txt"), os.path.join(tdir, f"infretis_{k + 1}.toml")
+    n_prev = _rows(prev_data) if k >= 0 and os.path.isfile(prev_data) and os.path.isfile(prev_toml) else 0
+    rnd = (cfg.get("infinit") or {}).get("cstep", "?")
+    if n_cur >= MIN_ROUND_PATHS and n_cur >= n_prev:
+        return cur_toml, data, f"running infinit round {rnd} ({n_cur} paths)"
+    if n_prev >= 2:
+        return prev_toml, prev_data, f"last completed infinit round {k} ({n_prev} paths)"
+    if n_cur >= 2:
+        return cur_toml, data, f"running infinit round {rnd} ({n_cur} paths, few)"
+    return None
+
+
+def _signature(tdir: str) -> str:
+    parts = []
+    for f in sorted(glob.glob(os.path.join(tdir, "infretis_data*.txt")) + glob.glob(os.path.join(tdir, "restart.toml"))):
+        st = os.stat(f)
+        parts.append(f"{os.path.basename(f)}:{st.st_size}:{st.st_mtime}")
+    return "|".join(parts)
+
+
+def _table(path: str) -> np.ndarray:
+    try:
+        return np.atleast_2d(np.loadtxt(path, comments="#"))
+    except (OSError, ValueError):
+        return np.zeros((0, 0))
+
+
+def _thin(arr: np.ndarray, cols: Tuple[int, ...]) -> List[List[float]]:
+    if arr.size == 0:
+        return []
+    every = max(1, arr.shape[0] // MAX_POINTS)
+    keep = arr[::every]
+    if every > 1 and (arr.shape[0] - 1) % every:
+        keep = np.vstack([keep, arr[-1:]])
+    return [[float(row[c]) if np.isfinite(row[c]) else None for c in cols] for row in keep]
+
+
+def _err_avg(path: str) -> List[Optional[float]]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            first = fh.readline()
+        vals = first.split("[")[1].split("]")[0].split(",")
+        return [float(v) if v.strip() != "nan" else None for v in vals]
+    except (OSError, IndexError, ValueError):
+        return []
+
+
+def retis_page(system: Dict[str, Any], tdir: str, compute: bool = False, fe2d: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """The RETIS page of a run: cached inspect.json, recomputed with compute=True when the data changed."""
+    cache = os.path.join(tdir, "inspect.json")
+    sig = _signature(tdir)
+    res = None
+    if os.path.isfile(cache):
+        with open(cache, encoding="utf-8") as fh:
+            res = json.load(fh)
+        res["stale"] = res.get("signature") != sig
+    if (res is None or res.get("stale")) and compute:
+        old2d = (res or {}).get("fe2d") or {}
+        res = run_wham(system, tdir)
+        res["signature"] = sig
+        res["stale"] = False
+        ready, why = fe2d_ready(res)
+        if ready:   # the 2D free energy follows the rate once that has converged
+            res["fe2d"] = run_fe2d(tdir, old2d.get("ycol"))
+        elif old2d:
+            res["fe2d"] = {**old2d, "outdated": True}
+        with open(cache, "w", encoding="utf-8") as fh:
+            json.dump(res, fh)
+    if fe2d is not None and res is not None and res.get("status") == "ok":
+        res["fe2d"] = run_fe2d(tdir, fe2d.get("ycol"))
+        with open(cache, "w", encoding="utf-8") as fh:
+            json.dump(res, fh)
+    res = res or {"status": "not analysed yet"}
+    res["fe2d_ready"] = list(fe2d_ready(res))
+    if not (res.get("fe2d") or {}).get("columns"):
+        try:
+            with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+                cfg_ = tomli.load(fh)
+            cols = order_columns(tdir, cfg_)
+            res.setdefault("fe2d", {}).update(columns=cols, ycol=res.get("fe2d", {}).get("ycol") or default_ycol(cfg_, cols))
+        except (OSError, ValueError, KeyError):
+            pass
+    try:
+        res["diagnosis"] = diagnose(tdir)
+    except Exception as exc:  # pylint: disable=broad-except
+        res["diagnosis"] = {"error": str(exc), "ensembles": {}, "hints": []}
+    res["log"], res["log_tail"] = log_tail(tdir)
+    res["failure"] = gen.failure(tdir)
+    res["outcome"] = gen.run_outcome(tdir)
+    try:
+        with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+            cfg = tomli.load(fh)
+        d = cfg.get("designer") or {}
+        res["setup"] = {"interfaces": cfg["simulation"]["interfaces"], "safeguard": d.get("safeguard", []),
+                        "safeguard_notes": d.get("safeguard_notes", []),
+                        "storage": (cfg.get("output") or {}).get("storage", "dirs"), "storage_note": d.get("storage", ""),
+                        "order_parameter": d.get("order_parameter", ""), "steps_per_iter": cfg["infinit"].get("steps_per_iter"),
+                        "cstep": cfg["infinit"].get("cstep")}
+    except (OSError, ValueError, KeyError):
+        pass
+    return res
+
+
+def _wham_work(tdir: str, toml: str, data: str, work: str) -> Tuple[Dict[str, Any], int]:
+    """all.toml / all.txt in a scratch folder for inft wham; the paths are read from the run's own load/ (read-only)."""
+    import tomli_w
+
+    with open(toml, "rb") as fh:
+        cfg = tomli.load(fh)
+    cfg["simulation"]["load_dir"] = os.path.join(tdir, cfg["simulation"].get("load_dir", "load"))
+    with open(os.path.join(work, "all.toml"), "wb") as fh:
+        tomli_w.dump(cfg, fh)
+    shutil.copy(data, os.path.join(work, "all.txt"))
+    return cfg, _rows(os.path.join(work, "all.txt"))
+
+
+# ----------------------------------------------------------------------------- 2D free energy
+FE2D_MAX_REL_ERR = 0.2     # the 2D free energy is computed by itself once the rate is this well converged ...
+FE2D_MIN_REACTIVE = 10     # ... from at least this many reactive paths (the button computes it at any time)
+
+# columns of order.txt (0 = step) written by the designer's order parameters
+ORDER_COLUMNS = {
+    "BlockOpening": ["λ", "open pairs of the block", "segment distance (SU)", "open pairs of the other block",
+                     "z of segment 1 (SU)", "max backbone bond", "min backbone bond", "min excluded volume",
+                     "max |q|-1", "T of mobile nucleotides"],
+}
+FE2D_PREFERRED = {"BlockOpening": [4, 3, 2]}
+
+
+def _op_class(cfg: Dict[str, Any]) -> str:
+    op = cfg.get("orderparameter") or {}
+    return (op.get("main") or {}).get("class", "") if op.get("class") == "ForbiddenStates" else op.get("class", "")
+
+
+def order_columns(tdir: str, cfg: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+    """The columns of the run's order.txt besides lambda: [{col, label}] (empty when it only writes lambda)."""
+    if cfg is None:
+        with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+            cfg = tomli.load(fh)
+    arr = _some_order_arrays(tdir, cfg, 1)
+    width = arr[0].shape[1] if arr else 0
+    names = ORDER_COLUMNS.get(_op_class(cfg), [])
+    d = cfg.get("designer") or {}
+    out = []
+    for c in range(2, width):
+        label = names[c - 1] if c - 1 < len(names) else f"column {c}"
+        if d.get("end_state_column") and c == 1 + int(d["end_state_column"]):
+            label = "end state"
+        out.append({"col": c, "label": label})
+    return out
+
+
+def _some_order_arrays(tdir: str, cfg: Dict[str, Any], most: int) -> List[np.ndarray]:
+    """Order-parameter arrays of up to ``most`` live paths of a run (read-only)."""
+    load = os.path.join(tdir, cfg["simulation"].get("load_dir", "load"))
+    out: List[np.ndarray] = []
+    try:
+        from infretis.classes.packedstore import PackedStore
+
+        if PackedStore.is_packed(load):
+            store = PackedStore(load, readonly=True)
+            for pn in sorted(store.live_paths())[:most]:
+                out.append(np.atleast_2d(store.order_array(pn)))
+            return out
+    except ImportError:
+        pass
+    for name in sorted(os.listdir(load), key=lambda x: int(x) if x.isdigit() else -1)[:most] if os.path.isdir(load) else []:
+        f = os.path.join(load, name, "order.txt")
+        if os.path.isfile(f):
+            try:
+                out.append(np.atleast_2d(np.loadtxt(f, comments="#")))
+            except ValueError:
+                pass
+    return out
+
+
+def default_ycol(cfg: Dict[str, Any], cols: List[Dict[str, Any]]) -> Optional[int]:
+    """The column plotted against lambda unless one is chosen (oxDNA: the other block's open pairs)."""
+    have = [c["col"] for c in cols]
+    return next((c for c in FE2D_PREFERRED.get(_op_class(cfg), []) if c in have), have[0] if have else None)
+
+
+def fe2d_ready(res: Dict[str, Any]) -> Tuple[bool, str]:
+    """Whether the rate is converged enough for the 2D free energy to be computed by itself, and why not."""
+    if res.get("status") != "ok":
+        return False, "no WHAM result yet"
+    err = (res.get("rel_err") or {}).get("rate")
+    if res.get("reactive", 0) < FE2D_MIN_REACTIVE:
+        return False, f"{res.get('reactive', 0)} reactive paths (needs {FE2D_MIN_REACTIVE})"
+    if err is None or err > FE2D_MAX_REL_ERR:
+        return False, "rate not converged yet (block error " + ("unknown" if err is None else f"{100 * err:.0f} %") + f", needs <= {100 * FE2D_MAX_REL_ERR:.0f} %)"
+    return True, f"rate converged (block error {100 * err:.0f} %)"
+
+
+def run_fe2d(tdir: str, ycol: Optional[int] = None) -> Dict[str, Any]:
+    """2D free energy F(lambda, y) with inft wham -fener -xcol 1 -ycol y on the round wham_input picks."""
+    with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+        cfg0 = tomli.load(fh)
+    cols = order_columns(tdir, cfg0)
+    if not cols:
+        return {"status": "the order parameter writes no second column: nothing to plot against λ", "columns": []}
+    if not ycol or int(ycol) not in [c["col"] for c in cols]:
+        ycol = default_ycol(cfg0, cols)
+    ycol = int(ycol)
+    label = next((c["label"] for c in cols if c["col"] == ycol), f"column {ycol}")
+    picked = wham_input(tdir)
+    if not picked:
+        return {"status": "too few paths for WHAM yet", "columns": cols, "ycol": ycol}
+    toml, data, what = picked
+    # the y range from the paths themselves (1st-99th percentile of up to 200 paths)
+    sample = _some_order_arrays(tdir, cfg0, 200)
+    ys = np.concatenate([a[:, ycol] for a in sample if a.shape[1] > ycol]) if sample else np.zeros(0)
+    ys = ys[np.isfinite(ys)]
+    if ys.size < 2:
+        return {"status": f"no values in column {ycol}", "columns": cols, "ycol": ycol}
+    lo, hi = np.percentile(ys, 0.5), np.percentile(ys, 99.5)
+    if not hi > lo:
+        lo, hi = lo - 0.5, hi + 0.5
+    work = tempfile.mkdtemp(prefix="designer_fe2d_")
+    try:
+        cfg, n = _wham_work(tdir, toml, data, work)
+        intf = [float(x) for x in cfg["simulation"]["interfaces"]]
+        span = intf[-1] - intf[0]
+        args = ["inft", "wham", "-toml", "all.toml", "-data", "all.txt", "-nskip", str(n // 10), "-folder", "wham", "-fener",
+                "-xcol", "1", "-nbx", "60", "-minx", f"{intf[0] - 0.3 * span:.6g}", "-maxx", f"{intf[-1] + 0.05 * span:.6g}",
+                "-ycol", str(ycol), "-nby", "40", "-miny", f"{lo:.6g}", "-maxy", f"{hi:.6g}"]
+        proc = subprocess.run(args, cwd=work, capture_output=True, text=True, timeout=3600)
+        w = os.path.join(work, "wham")
+        try:
+            xs = np.loadtxt(os.path.join(w, "histo_xval.txt"))
+            yv = np.loadtxt(os.path.join(w, "histo_yval.txt"))
+            fe = np.atleast_2d(np.loadtxt(os.path.join(w, "histo_free_energy.txt")))
+        except (OSError, ValueError):
+            return {"status": "2D free energy failed", "error": (proc.stderr or proc.stdout)[-1500:], "columns": cols, "ycol": ycol}
+        if fe.shape != (len(xs), len(yv)) and fe.T.shape == (len(xs), len(yv)):
+            fe = fe.T
+        grid = [[float(v) if np.isfinite(v) else None for v in row] for row in fe]
+        return {"status": "ok", "source": what, "x": [float(v) for v in xs], "y": [float(v) for v in yv], "f": grid,
+                "ycol": ycol, "ylabel": label, "columns": cols, "lambda_a": intf[0], "lambda_b": intf[-1]}
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ----------------------------------------------------------------------------- diagnosis and adjustments
+MOVE_RX = re.compile(r"shooted (\w+) in ensembles: ([\d ]+?) with paths")
+STATUS_RX = re.compile(r"with status: (\w+) len: (\d+)(?: op: \[([-\d.eE+]+) ([-\d.eE+]+)\])?")
+STATUS_TEXT = {"ACC": "accepted", "BTX": "backward part too long (maxlength)", "FTX": "forward part too long (maxlength)",
+               "BTL": "backward part longer than this move's random length cap (detailed balance, not maxlength)",
+               "FTL": "forward part longer than this move's random length cap (detailed balance, not maxlength)", "NCR": "no crossing of the ensemble's interface",
+               "BWI": "backward part ends at the wrong interface", "KOB": "kicked outside", "REJ": "rejected (acceptance)",
+               "ERR": "engine error (unphysical frame / LAMMPS failure)", "UNP": "rejected by the order parameter (safeguard)",
+               "BTS": "backward part too short", "FTS": "forward part too short", "EXT": "extended", "MCR": "momenta change rejected"}
+
+
+def diagnose(tdir: str) -> Dict[str, Any]:
+    """What the moves of a run did (from sim.log): status counts per ensemble, path lengths against maxlength,
+    how far lambda got, and hints on what to change (infinit rounds, maxlength, lambda_A)."""
+    out: Dict[str, Any] = {"ensembles": {}, "hints": []}
+    try:
+        with open(os.path.join(tdir, "restart.toml" if os.path.isfile(os.path.join(tdir, "restart.toml")) else "infretis.toml"), "rb") as fh:
+            cfg = tomli.load(fh)
+    except (OSError, ValueError):
+        return out
+    intf = [float(x) for x in cfg["simulation"]["interfaces"]]
+    maxlen = int(cfg["simulation"]["tis_set"].get("maxlength", 0) or 0)
+    cur = cfg.get("current") or {}
+    inf = cfg.get("infinit") or {}
+    rounds = [int(x) for x in inf.get("steps_per_iter", [])]
+    k = int(inf.get("cstep", 0))
+    workers = int((cfg.get("runner") or {}).get("workers", 1) or 1)
+    out.update(interfaces=intf, maxlength=maxlen, maxop=cur.get("maxop"), round=k, rounds=rounds, workers=workers,
+               moves_in_round=cur.get("cstep"), round_length=rounds[k] if 0 <= k < len(rounds) else None)
+    log = os.path.join(tdir, "sim.log")
+    moves = []
+    if os.path.isfile(log):
+        with open(log, encoding="utf-8", errors="replace") as fh:
+            fh.seek(max(0, os.path.getsize(log) - 3_000_000))
+            pending = None
+            for ln in fh:
+                m = MOVE_RX.search(ln)
+                if m:
+                    pending = (m.group(1), int(m.group(2).split()[0]))
+                    continue
+                m = STATUS_RX.search(ln)
+                if m and pending:
+                    moves.append((pending[1], pending[0], m.group(1), int(m.group(2)), float(m.group(4)) if m.group(4) else None))
+                    pending = None
+    moves = moves[-2000:]
+    for ens, kind, st, length, mx in moves:
+        e = out["ensembles"].setdefault(ens, {"moves": 0, "status": {}, "lengths": [], "maxop": None})
+        e["moves"] += 1
+        e["status"][st] = e["status"].get(st, 0) + 1
+        e["lengths"].append(length)
+        if mx is not None:
+            e["maxop"] = mx if e["maxop"] is None else max(e["maxop"], mx)
+    for ens, e in out["ensembles"].items():
+        ls = e.pop("lengths")
+        e["mean_length"] = float(np.mean(ls)) if ls else None
+        e["max_length"] = int(max(ls)) if ls else None
+        e["name"] = "[0-]" if ens == 0 else f"[{ens - 1}+]"
+    out["status_text"] = STATUS_TEXT
+    # hints
+    h = out["hints"]
+    tot = sum(e["moves"] for e in out["ensembles"].values())
+    # only FTX/BTX hit maxlength; FTL/BTL are the random length cap of the shooting move ((L_old - 2)/u + 2, detailed
+    # balance), which rejects some trial paths whatever maxlength is (often about half in [0-] and [0+]): raising
+    # maxlength does not change them
+    too_long = {ens: sum(e["status"].get(x, 0) for x in ("BTX", "FTX")) for ens, e in out["ensembles"].items()}
+    for ens, n_long in too_long.items():
+        e = out["ensembles"][ens]
+        if e["moves"] >= 10 and n_long / e["moves"] >= 0.3:
+            h.append({"key": "maxlength", "text": f"{e['name']}: {n_long} of {e['moves']} trial paths hit maxlength = {maxlen}: raise maxlength"
+                      + (" (the [0-] paths have to come back over λ_A from inside the start state; if it rarely leaves the floor of its order parameter they are long)" if ens == 0 else "")})
+    errs = sum(e["status"].get("ERR", 0) for e in out["ensembles"].values())
+    if tot and errs / tot >= 0.2:
+        h.append({"key": "engine", "text": f"{errs} of {tot} trial paths ended in engine errors: check the log (unstable dynamics, time step)"})
+    pc = os.path.join(tdir, "last_infretis_pcross.txt")
+    if os.path.isfile(pc):
+        try:
+            p = np.atleast_2d(np.loadtxt(pc))
+            pos = p[p[:, 1] > 0]
+            if pos.size and pos[-1, 1] >= 1 - 1e-12:
+                h.append({"key": "rounds", "text": f"P_cross has not decayed yet (every path that got anywhere stops by λ = {pos[-1, 0]:.4g}): infinit cannot place interfaces from that; give the current round more moves"})
+        except ValueError:
+            pass
+    if out["round_length"] is not None and tot and out["round_length"] < 100 and k == 0:
+        h.append({"key": "rounds", "text": f"the first infinit round has only {out['round_length']} moves; the default protocol with {out.get('workers', 1)} workers is {gen.auto_rounds(out.get('workers', 1))} (5 x workers, growing) before the production round"})
+    try:
+        with open(os.path.join(tdir, "md_interfaces.json"), encoding="utf-8") as fh:
+            pa = (json.load(fh).get("percentiles") or {}).get("a") or {}
+        if pa and pa.get("p95") is not None and pa["p95"] < intf[0]:
+            h.append({"key": "lambda_a", "text": f"the start state's MD is above λ_A = {intf[0]:.4g} in less than 5 % of its frames (p95 {pa['p95']:.4g}, max {pa.get('max', float('nan')):.4g}): crossings of λ_A are rare, so the flux is small and [0-] paths are long. A lower λ_A (finer λ resolution, or set by hand) needs the run started anew"})
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def adjust_run(tdir: str, steps_per_iter: Optional[List[int]] = None, maxlength: Optional[int] = None) -> List[str]:
+    """Change the infinit rounds still to come and maxlength of a run that is not running (infretis.toml and
+    restart.toml; infinit takes them over when it resumes). Returns what changed."""
+    import time
+
+    import tomli_w
+
+    if gen.job_active(tdir):
+        raise ValueError("the run has a queued or running job: stop it first (scancel), then adjust")
+    files = [f for f in ("infretis.toml", "restart.toml") if os.path.isfile(os.path.join(tdir, f))]
+    cfgs = {}
+    for f in files:
+        with open(os.path.join(tdir, f), "rb") as fh:
+            cfgs[f] = tomli.load(fh)
+    main = cfgs["infretis.toml"]
+    k = int(main["infinit"].get("cstep", 0))
+    old_rounds = [int(x) for x in main["infinit"].get("steps_per_iter", [])]
+    done_moves = int(((cfgs.get("restart.toml") or {}).get("current") or {}).get("cstep", 0) or 0)
+    changes = []
+    if steps_per_iter is not None:
+        new = [int(x) for x in steps_per_iter]
+        if any(x <= 0 for x in new):
+            raise ValueError("every infinit round needs at least one move")
+        if new[:max(k, 0)] != old_rounds[:max(k, 0)]:
+            raise ValueError(f"rounds 1..{k} are done ({old_rounds[:k]}): only the rounds from {k + 1} on can change")
+        if len(new) <= k:
+            raise ValueError(f"the run is in round {k + 1}: keep at least {k + 1} rounds")
+        if k >= 0 and new[k] <= done_moves and (cfgs.get("restart.toml") or {}).get("infinit", {}).get("cstep") == k:
+            raise ValueError(f"round {k + 1} already has {done_moves} moves: give it more than that")
+        if new != old_rounds:
+            for c in cfgs.values():
+                c["infinit"]["steps_per_iter"] = new
+            changes.append(f"infinit rounds {old_rounds} -> {new}")
+            if main.get("designer", {}).get("production_steps") and new[-1] != old_rounds[-1]:
+                for c in cfgs.values():
+                    c.setdefault("designer", {})["production_steps"] = new[-1]
+    if maxlength is not None:
+        maxlength = int(maxlength)
+        old = int(main["simulation"]["tis_set"].get("maxlength", 0) or 0)
+        if maxlength < 10:
+            raise ValueError("maxlength must be at least 10")
+        if maxlength != old:
+            for c in cfgs.values():
+                c["simulation"]["tis_set"]["maxlength"] = maxlength
+            changes.append(f"maxlength {old} -> {maxlength}")
+    if changes:
+        for f, c in cfgs.items():
+            with open(os.path.join(tdir, f), "wb") as fh:
+                tomli_w.dump(c, fh)
+        with open(os.path.join(tdir, "adjustments.log"), "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  " + "; ".join(changes) + "\n")
+    return changes
+
+
+def run_anew(workdir: str, run: str) -> str:
+    """Move a run that is not running to transitions_failed/<run>_<time>; Generate runs then writes it anew."""
+    import time
+
+    tdir = os.path.join(workdir, "transitions", run)
+    if not os.path.isdir(tdir):
+        raise ValueError(f"{run} has no folder (already moved aside or never generated): press Generate to write it anew")
+    if gen.job_active(tdir):
+        raise ValueError("the run has a queued or running job: stop it first")
+    aside = os.path.join(workdir, "transitions_failed", f"{run}_{time.strftime('%Y%m%d-%H%M%S')}")
+    os.makedirs(os.path.dirname(aside), exist_ok=True)
+    shutil.move(tdir, aside)
+    return aside
+
+
+def run_wham(system: Dict[str, Any], tdir: str) -> Dict[str, Any]:
+    """inft wham on the round wham_input picks; the results reduced to plain lists."""
+    if not os.path.isdir(os.path.join(tdir, "load")):
+        return {"status": "the run has not started"}
+    picked = wham_input(tdir)
+    if not picked:
+        return {"status": "too few paths for WHAM yet"}
+    toml, data, what = picked
+    work = tempfile.mkdtemp(prefix="designer_wham_")
+    try:
+        cfg, n = _wham_work(tdir, toml, data, work)
+        intf = [float(x) for x in cfg["simulation"]["interfaces"]]
+        lam_b = intf[-1]
+        maxop = [float(ln.split()[2]) for ln in open(os.path.join(work, "all.txt"), encoding="utf-8")
+                 if ln.strip() and not ln.startswith("#")]
+        span = intf[-1] - intf[0]
+        fe = ["-fener", "-xcol", "1", "-nbx", "120", "-minx", f"{intf[0] - 0.3 * span:.6g}", "-maxx", f"{intf[-1] + 0.05 * span:.6g}"]
+        proc = subprocess.run(["inft", "wham", "-toml", "all.toml", "-data", "all.txt", "-nskip", str(n // 10),
+                               "-folder", "wham"] + fe, cwd=work, capture_output=True, text=True, timeout=1800)
+        w = os.path.join(work, "wham")
+        if proc.returncode != 0 or not os.path.isfile(os.path.join(w, "runav_rate.txt")):
+            return {"status": "wham failed", "error": (proc.stderr or proc.stdout)[-1500:], "source": what}
+        rate, flux = _table(os.path.join(w, "runav_rate.txt")), _table(os.path.join(w, "runav_flux.txt"))
+        pc, rpc = _table(os.path.join(w, "Pcross.txt")), _table(os.path.join(w, "runav_Pcross.txt"))
+        out: Dict[str, Any] = {
+            "status": "ok", "source": what, "n_paths": n, "reactive": int(sum(m >= lam_b for m in maxop)), "lambda_b": lam_b,
+            "rate": _thin(rate, (0, 2)), "flux": _thin(flux, (0, 2)), "pcross": _thin(pc, (0, 1)), "pcross_run": _thin(rpc, (0, 2)),
+            "block": {k: _thin(_table(os.path.join(w, f)), (0, c)) for k, f, c in
+                      (("rate", "errRATE.txt", 2), ("flux", "errFLUX.txt", 2), ("pcross", "errPtot.txt", 2))},
+            "rel_err": {"rate": (_err_avg(os.path.join(w, "errRATE.txt")) + [None, None])[1],
+                        "flux": (_err_avg(os.path.join(w, "errFLUX.txt")) + [None, None])[1],
+                        "pcross": (_err_avg(os.path.join(w, "errPtot.txt")) + [None, None])[1]},
+        }
+        # conditional free energy along lambda (k_B T), from the reweighted path ensemble
+        try:
+            xs = np.loadtxt(os.path.join(w, "histo_xval.txt"))
+            fs = np.loadtxt(os.path.join(w, "histo_free_energy.txt"))
+            out["free_energy"] = [[float(x), float(f) if np.isfinite(f) else None] for x, f in zip(xs, fs)]
+        except (OSError, ValueError):
+            out["free_energy"] = []
+        last = lambda a: float(a[-1, 2]) if a.size and a.shape[1] > 2 else None  # noqa: E731
+        out["summary"] = {"rate": last(rate), "flux": last(flux),
+                          "pcross_b": float(pc[-1, 1]) if pc.size else None}
+        eng = system["engine"]
+        try:
+            from infretis.tools.designer.engines import ENGINES
+
+            vals = {f["key"]: f.get("default") for f in ENGINES[eng["class"]]["fields"]}
+            vals.update(eng.get("settings") or {})
+            dt = float(vals.get("timestep")) * float(vals.get("subcycles"))
+            out["dt"] = dt
+            out["time_unit"] = gen.TIME_UNITS.get(eng["class"], "time units")
+        except (TypeError, ValueError, KeyError):
+            pass
+        return out
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ----------------------------------------------------------------------------- Regenerate (apply updated settings)
+# settings applied to a started run in place, as (designer setting, toml path)
+INPLACE_TOML = [("zero_momentum", ("simulation", "tis_set", "zero_momentum")),
+                ("n_jumps", ("simulation", "tis_set", "n_jumps")),
+                ("interface_cap", ("simulation", "tis_set", "interface_cap")),
+                ("pL", ("infinit", "pL")), ("skip", ("infinit", "skip")),
+                ("stop_when_converged", ("designer", "stop_when_converged")),
+                ("converge_every", ("designer", "converge_every")), ("converge_tol", ("designer", "converge_tol")),
+                ("converge_checks", ("designer", "converge_checks"))]
+KEPT_IN_PLACE = "kept as they are: workers, seed, storage, order parameter/safeguard and interfaces (Start anew for those)"
+
+
+def _get(c: Dict[str, Any], path: Tuple[str, ...]) -> Any:
+    for k in path:
+        if not isinstance(c, dict) or k not in c:
+            return None
+        c = c[k]
+    return c
+
+
+def _set(c: Dict[str, Any], path: Tuple[str, ...], value: Any) -> None:
+    for k in path[:-1]:
+        c = c.setdefault(k, {})
+    if value is None:
+        c.pop(path[-1], None)
+    else:
+        c[path[-1]] = value
+
+
+def _new_rounds(old: List[int], k: int, done_moves: int, new: List[int]) -> List[int]:
+    """Rounds of a started run with the new protocol: the done rounds stay; the current one and later follow the
+    new protocol at the same position (the production round stays last); the current round keeps its old
+    length when the new one is not longer than the moves it already has."""
+    k = max(k, 0)
+    if k >= len(old):
+        return old
+    old_short, new_short = old[:-1], new[:-1]
+    if k < len(old_short):
+        tail = new_short[k:] + [new[-1]]
+    else:                       # in the production round
+        tail = [new[-1]]
+    if tail[0] <= done_moves:
+        tail[0] = old[k]
+    return old[:k] + tail
+
+
+def _regen_run_plan(system: Dict[str, Any], spec: Dict[str, Any], tdir: str, mode: str) -> Dict[str, Any]:
+    """What Regenerate does with one run (mode settings: apply settings in place; anew: move aside, write anew)."""
+    item: Dict[str, Any] = {"name": spec["name"], "kind": "run", "ok": False, "changes": []}
+    if gen.excluded(spec["t"]):
+        item["action"] = "does not occur (excluded): no run"
+        return item
+    if not spec.get("op"):
+        item["action"] = "no order parameter: detect one first"
+        return item
+    active = gen.job_active(tdir) if os.path.isdir(tdir) else None
+    if active:
+        item["action"] = f"job {active['job']} queued or running: stop it first"
+        return item
+    if not os.path.isdir(os.path.join(tdir, "load")):
+        item.update(ok=True, action="not started: written anew with the current settings")
+        return item
+    prog = gen.run_progress(tdir)
+    if mode == "anew":
+        item.update(ok=True, action=("finished; " if prog.get("finished") else "")
+                    + "moved to transitions_failed/ and written anew (its paths stay there, unused): it starts from zero")
+        return item
+    # in place: write the run with the current settings into a scratch folder next to it, compare, merge
+    try:
+        with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+            main = tomli.load(fh)
+    except (OSError, ValueError) as exc:
+        item["action"] = f"infretis.toml unreadable ({exc}): Start anew instead"
+        return item
+    restart = None
+    if os.path.isfile(os.path.join(tdir, "restart.toml")):
+        with open(os.path.join(tdir, "restart.toml"), "rb") as fh:
+            restart = tomli.load(fh)
+    workers = int(main["runner"]["workers"])
+    sysw = json.loads(json.dumps(system))
+    sysw.setdefault("settings", {})["workers"] = workers           # never change the workers of a started run
+    # a scratch copy outside the project (only run.sh holds the folder, as an absolute path); same name: the job
+    # name comes from the folder
+    scratch = tempfile.mkdtemp(prefix="designer_regen_")
+    tmp = os.path.join(scratch, os.path.basename(tdir))
+    try:
+        new = gen.write_transition(sysw, spec, tmp)
+        with open(os.path.join(tmp, "run.sh"), encoding="utf-8") as fh:
+            run_sh = fh.read().replace(os.path.abspath(tmp), os.path.abspath(tdir))
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    with open(os.path.join(tdir, "run.sh"), encoding="utf-8") as fh:
+        old_sh = fh.read()
+    item["_run_sh"] = run_sh if run_sh != old_sh else None
+    if item["_run_sh"]:
+        diff = [ln for ln in run_sh.splitlines() if ln not in old_sh.splitlines()]
+        head = [ln.replace("#SBATCH ", "") for ln in diff if ln.startswith("#SBATCH")]
+        item["changes"].append("run.sh: " + ", ".join(head + (["script/environment refreshed"] if len(diff) > len(head) else [])))
+    item["_toml"] = {}
+    for key, path in INPLACE_TOML:
+        a, b = _get(main, path), _get(new, path)
+        if a != b:
+            item["_toml"][path] = b
+            item["changes"].append(f"{key} {a} -> {b}")
+    k = int(main["infinit"].get("cstep", 0))
+    old_rounds = [int(x) for x in main["infinit"].get("steps_per_iter", [])]
+    done_moves = int(((restart or {}).get("current") or {}).get("cstep", 0) or 0)
+    if not restart or int((restart.get("infinit") or {}).get("cstep", -9)) != k:
+        done_moves = 0
+    rounds = _new_rounds(old_rounds, k, done_moves, [int(x) for x in new["infinit"]["steps_per_iter"]])
+    item["_rounds"] = rounds if rounds != old_rounds else None
+    if item["_rounds"]:
+        item["changes"].append(f"infinit rounds {old_rounds} -> {rounds} (rounds 1..{max(k, 0)} done)")
+    ml = int(new["simulation"]["tis_set"]["maxlength"])
+    item["_maxlength"] = ml if ml != int(main["simulation"]["tis_set"].get("maxlength", 0) or 0) else None
+    if item["_maxlength"]:
+        item["changes"].append(f"maxlength {main['simulation']['tis_set'].get('maxlength')} -> {ml}")
+    if prog.get("finished") and not item["_rounds"]:
+        item["action"] = "finished: nothing to apply (Start anew to run it again)"
+        return item
+    item["ok"] = bool(item["changes"])
+    item["action"] = ("apply, keeping its paths and progress: " + "; ".join(item["changes"])) if item["ok"] \
+        else "settings already applied: nothing to change"
+    item["note"] = KEPT_IN_PLACE
+    return item
+
+
+def _regen_md_plan(system: Dict[str, Any], sid: str, mdir: str) -> Dict[str, Any]:
+    st = {s["id"]: s for s in system["states"]}
+    item: Dict[str, Any] = {"name": st[sid]["name"], "kind": "md", "id": sid, "ok": False, "changes": []}
+    active = gen.job_active(mdir) if os.path.isdir(mdir) else None
+    if active:
+        item["action"] = f"MD job {active['job']} queued or running: stop it first"
+    elif os.path.isfile(os.path.join(mdir, "md_frames.json")):
+        item.update(ok=True, action="done: its folder (frames) moved to md_old/ and written anew; Run MD runs it again "
+                    "(its skip setting is kept). Runs that have started keep their interfaces; runs that have not "
+                    "started take them from the new MD")
+    else:
+        item.update(ok=True, action="not done: written anew with the current settings")
+    return item
+
+
+def regenerate(system: Dict[str, Any], workdir: str, mode: str, names: Optional[List[str]] = None,
+               dry: bool = True) -> Dict[str, Any]:
+    """Regenerate runs or state MDs with updated settings. mode: settings (started runs keep their paths and
+    progress; the settings that can change on resume are applied), anew (runs start from zero; the old folder
+    goes to transitions_failed/), md (state MD folders written anew; a done MD goes to md_old/).
+    A folder with a queued or running job is never touched. dry: only the plan."""
+    import time
+
+    import tomli_w
+
+    if mode not in ("settings", "anew", "md"):
+        raise ValueError(f"unknown regenerate mode {mode}")
+    gen.normalize(system)
+    items = []
+    if mode == "md":
+        for sid in gen.states_in_runs(system):
+            mdir = gen.md_dir(workdir, gen._states(system)[sid])     # pylint: disable=protected-access
+            it = _regen_md_plan(system, sid, mdir)
+            it["_dir"] = mdir
+            items.append(it)
+    else:
+        for spec in gen.directions(system):
+            tdir = os.path.join(workdir, "transitions", spec["name"])
+            it = _regen_run_plan(system, spec, tdir, mode)
+            it["_dir"], it["_spec"] = tdir, spec
+            items.append(it)
+    chosen = [it for it in items if it["ok"] and (names is None or it["name"] in names)]
+    if not dry and chosen:
+        with open(os.path.join(workdir, "system.json"), "w", encoding="utf-8") as fh:
+            json.dump(system, fh, indent=1)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        for it in chosen:
+            d = it["_dir"]
+            if mode == "md":
+                skip = None
+                if os.path.isfile(os.path.join(d, "md_frames.json")):
+                    aside = os.path.join(workdir, "md_old", f"{os.path.basename(d)}_{stamp}")
+                    os.makedirs(os.path.dirname(aside), exist_ok=True)
+                    shutil.move(d, aside)
+                    skip = os.path.join(aside, "md_skip.json")
+                    it["done"] = f"moved to {aside}, written anew"
+                gen.write_md_dir(system, it["id"], d)
+                if skip and os.path.isfile(skip):
+                    shutil.copy2(skip, os.path.join(d, "md_skip.json"))
+                it.setdefault("done", "written anew")
+            elif not os.path.isdir(os.path.join(d, "load")):
+                gen.write_transition(system, it["_spec"], d)
+                it["done"] = "written anew"
+            elif mode == "anew":
+                aside = run_anew(workdir, it["name"])
+                gen.write_transition(system, it["_spec"], d)
+                it["done"] = f"moved to {aside}, written anew"
+            else:
+                if it.get("_rounds") or it.get("_maxlength"):
+                    adjust_run(d, it.get("_rounds"), it.get("_maxlength"))
+                files = [f for f in ("infretis.toml", "restart.toml") if os.path.isfile(os.path.join(d, f))]
+                if it["_toml"]:
+                    for f in files:
+                        with open(os.path.join(d, f), "rb") as fh:
+                            c = tomli.load(fh)
+                        for path, v in it["_toml"].items():
+                            _set(c, path, v)
+                        with open(os.path.join(d, f), "wb") as fh:
+                            tomli_w.dump(c, fh)
+                if it.get("_run_sh"):
+                    with open(os.path.join(d, "run.sh"), "w", encoding="utf-8") as fh:
+                        fh.write(it["_run_sh"])
+                with open(os.path.join(d, "adjustments.log"), "a", encoding="utf-8") as fh:
+                    fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  regenerate (settings): " + "; ".join(it["changes"]) + "\n")
+                fail = gen.failure(d)
+                if fail and not fail["inspected"]:
+                    mark_inspected(d)
+                it["done"] = "applied: " + "; ".join(it["changes"])
+    public = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
+    return {"mode": mode, "items": public, "applied": [] if dry else [it["name"] for it in chosen]}
