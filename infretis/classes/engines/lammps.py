@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import shlex
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 import numpy as np
 
 from infretis.classes.engines.enginebase import EngineBase
+from infretis.classes.packedstore import read_frame_text
 from infretis.classes.engines.engineparts import (
     ReadAndProcessOnTheFly,
     kinetic_energy,
@@ -113,11 +115,9 @@ def read_lammpstrj_full(
         - The atoms are sorted according to their index, so that
             (index-based) order calculations are correct.
     """
-    block_size = n_atoms + 9
-    box = np.genfromtxt(infile, skip_header=block_size * frame + 5, max_rows=3)
-    posvel = np.genfromtxt(
-        infile, skip_header=block_size * frame + 9, max_rows=n_atoms
-    )
+    text = read_frame_text(infile, frame, n_atoms + 9)
+    box = np.genfromtxt(io.StringIO(text), skip_header=5, max_rows=3)
+    posvel = np.genfromtxt(io.StringIO(text), skip_header=9, max_rows=n_atoms)
     id_sorted = np.argsort(posvel[:, 0])
     pos = posvel[id_sorted, 2:5]
     vel = posvel[id_sorted, 5:8]
@@ -943,6 +943,8 @@ class LAMMPSEngine(EngineBase):
             )
         return self._lmp
 
+    max_consecutive_errors = 10
+
     def _propagate_from_library(
         self,
         name: str,
@@ -1022,9 +1024,21 @@ class LAMMPSEngine(EngineBase):
                 vpot.append(lmp.get_thermo("pe"))
                 etot.append(lmp.get_thermo("etotal"))
                 temp.append(lmp.get_thermo("temp"))
-                order = self.calculate_order(
-                    system, xyz=pos, vel=vel, box=box, extra=extra
-                )
+                try:
+                    order = self.calculate_order(
+                        system, xyz=pos, vel=vel, box=box, extra=extra
+                    )
+                except Exception as err:  # pylint: disable=broad-except
+                    if not getattr(err, "reject", False):
+                        raise
+                    # the order parameter's guard refuses this frame: the
+                    # trial is rejected (status UNP), the run goes on
+                    status = f"rejected by the order parameter: {err}"
+                    path.rejected_by = str(err)
+                    logger.warning("%s: %s", name, status)
+                    msg_file.write(f"# {status}")
+                    success, stop = False, True
+                    break
                 msg_file.write(f'{step_nr} {" ".join([str(j) for j in order])}')
                 snapshot = {
                     "order": order,
@@ -1043,6 +1057,7 @@ class LAMMPSEngine(EngineBase):
             )
             # closes (and flushes) the dump files of this segment
             lmp.command("clear")
+            self._consecutive_errors = 0
         except Exception as err:
             # the instance may be in an undefined state, start a new one next time
             try:
@@ -1050,10 +1065,20 @@ class LAMMPSEngine(EngineBase):
             except Exception:  # pylint: disable=broad-except
                 pass
             self._lmp = None
-            raise RuntimeError(
+            self._consecutive_errors = getattr(self, "_consecutive_errors", 0) + 1
+            msg = (
                 f"LAMMPS (library) failed for {name} at phase point "
                 f"{step_nr}: {err}"
-            ) from err
+            )
+            if self._consecutive_errors > self.max_consecutive_errors:
+                raise RuntimeError(msg + " (too many consecutive failures)") from err
+            # a failed propagation rejects the move (status ERR) instead of
+            # ending the run; after max_consecutive_errors failures in a row
+            # it is treated as a real problem
+            logger.error("%s -> move rejected (%i in a row)", msg, self._consecutive_errors)
+            path.rejected_by = msg
+            os.chdir(cwd)
+            return False, msg
         finally:
             os.chdir(cwd)
         msg_file.write("# Propagation done.")

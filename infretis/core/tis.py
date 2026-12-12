@@ -428,6 +428,10 @@ def shoot(
     )
     if not success_forw:
         trial_path.status = "FTL"
+        if getattr(path_forw, "rejected_by", None):
+            # refused by the order parameter's guard (UNP) or an engine failure (ERR)
+            trial_path.status = "ERR" if "LAMMPS" in path_forw.rejected_by else "UNP"
+            return False, trial_path, trial_path.status
         # If we reached this point, the backward path was successful,
         # but the forward was not. For the case where the forward was
         # also successful, the length of the trial path cannot exceed

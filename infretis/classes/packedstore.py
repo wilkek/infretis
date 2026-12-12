@@ -1,0 +1,1162 @@
+"""Packed, append-only storage of accepted paths.
+
+The default storage (:py:class:`.PathStorage`) creates one directory per
+accepted path, holding three text files and an ``accepted`` directory with
+the trajectory files. A long RETIS run therefore creates 5-7 inodes per
+accepted path. This module stores the same information in a handful of
+files inside ``load_dir``::
+
+    index.txt         commit log: one line per stored path (+ releases, aliases)
+    order.txt         all per-path ``order.txt`` blocks, concatenated
+    energy.txt        all per-path ``energy.txt`` blocks, concatenated
+    traj.txt          all per-path ``traj.txt`` blocks, concatenated
+    traj_000000.<ext> trajectory chunk: verbatim frames of the engine's text
+                      trajectory format, i.e. a valid multi-frame trajectory
+    traj_000000.idx   byte offset and length of every frame in that chunk
+
+The ``order.txt``/``energy.txt``/``traj.txt`` blocks have exactly the
+format of the per-path files, so existing parsers only need to split the
+files on the ``# Cycle:`` header lines. A path's frames are copied in path
+order into the current chunk, so a freshly shot path is one contiguous
+byte range of one chunk. Frames that already live in a chunk (after a
+swap, a time reversal, or a partial reuse) are referenced, never copied.
+
+Safety model:
+
+* Only one process (the infretis scheduler) ever writes. Workers only read.
+* Every write is an append. A path exists only once its ``P`` line is in
+  ``index.txt``, and that line is written (and fsynced) after the frames
+  and the text blocks are on disk.
+* On opening for writing, the store truncates every file back to the state
+  recorded by the last complete commit line. So a crash at any point in a
+  commit (killed job, node failure, full disk) leaves a consistent store:
+  at worst the path being committed is lost, which infretis then redoes.
+* No binary container library is involved; every file is plain text (or
+  the engine's own trajectory text) and can be inspected with standard
+  tools.
+
+Chunk files are released when no live path references them anymore
+(``delete_old``), which keeps the number of files bounded by the number of
+chunks still referenced by live paths.
+
+Trajectory formats whose frames cannot be byte-copied (binary formats such
+as ASE ``.traj`` or GROMACS ``.trr``) use the *opaque* mode: every segment
+file written by the engine is moved into the load directory as its own
+chunk (``traj_000123.traj``), never appended to, with any side files of
+``keep_traj_fnames`` renamed alongside it (``traj_000123.edr``). The text
+blocks, the commit log, aliasing, reference counting and deletion work the
+same way; only the per-path directories disappear.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+import re
+import shutil
+from dataclasses import dataclass, field
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+
+import numpy as np
+
+from infretis.classes.formatter import (
+    EnergyFormatter,
+    EnergyPathFormatter,
+    OrderPathFormatter,
+    PathExtFormatter,
+)
+from infretis.classes.path import Path
+from infretis.classes.system import System
+
+# "main" is the logger infretis writes to sim.log
+logger = logging.getLogger("main")
+logger.addHandler(logging.NullHandler())
+
+INDEX_FILE = "index.txt"
+ORDER_FILE = "order.txt"
+ENERGY_FILE = "energy.txt"
+TRAJ_FILE = "traj.txt"
+CHUNK_RE = re.compile(r"^traj_(\d{6})(\.[A-Za-z0-9]+)$")
+DEFAULT_CHUNK_SIZE = 1 << 30  # 1 GiB
+
+INDEX_HEADER = (
+    "# infretis packed path store, version 1\n"
+    "# P pn cycle status length order_beg order_end energy_beg energy_end"
+    " traj_beg traj_end chunk chunk_end chunk_nframes uses\n"
+    "# R pn               (trajectory frames of pn released)\n"
+    "# A new_pn old_pn    (new_pn is an alias of old_pn)\n"
+    "# E ext [opaque]     (trajectory file extension; opaque: one segment"
+    " file per chunk)\n"
+    "# D pn               (pn forgotten: stored after the run's last saved"
+    " state, its number is given out again)\n"
+    "# U pn               (release of pn undone: it is active again after a"
+    " restart)\n"
+)
+TEXT_FORMATS = (".lammpstrj", ".xyz")
+
+
+def frame_lines_of(filename: str) -> int:
+    """Return the number of text lines per frame of a trajectory file.
+
+    Supported: LAMMPS ``.lammpstrj`` dumps (9 header lines + atoms) and
+    ``.xyz`` files (2 header lines + atoms), with a constant number of
+    atoms.
+    """
+    ext = os.path.splitext(filename)[1]
+    with open(filename, encoding="utf-8") as fh:
+        head = [fh.readline() for _ in range(4)]
+    if ext == ".lammpstrj":
+        if not head[0].startswith("ITEM: TIMESTEP"):
+            raise ValueError(f"{filename} is not a LAMMPS dump")
+        return int(head[3]) + 9
+    if ext == ".xyz":
+        return int(head[0]) + 2
+    raise ValueError(
+        f"Packed storage does not support '{ext}' trajectories ({filename})"
+    )
+
+
+def scan_frame_offsets(filename: str, frame_lines: int) -> np.ndarray:
+    """Return the byte offsets of the frames in a text trajectory.
+
+    The returned array has ``nframes + 1`` entries; the last one is the
+    end of the last complete frame. Incomplete trailing frames are ignored.
+    The file is streamed, so arbitrarily large files are fine.
+    """
+    starts = [0]
+    nlines = 0
+    pos = 0
+    block = 8 << 20
+    with open(filename, "rb") as fh:
+        while True:
+            data = fh.read(block)
+            if not data:
+                break
+            arr = np.frombuffer(data, dtype=np.uint8)
+            newlines = np.flatnonzero(arr == 10)
+            if newlines.size:
+                counts = nlines + np.arange(1, newlines.size + 1)
+                ends = newlines[counts % frame_lines == 0]
+                starts.extend((pos + ends + 1).tolist())
+                nlines += newlines.size
+            pos += len(data)
+    return np.asarray(starts, dtype=np.int64)
+
+
+def _read_idx_lines(idx_file: str) -> np.ndarray:
+    """Read a chunk ``.idx`` file into an (n, 2) int64 array."""
+    with open(idx_file, "rb") as fh:
+        data = fh.read()
+    # only complete lines count (a reader may see a partial append)
+    last = data.rfind(b"\n")
+    data = data[: last + 1] if last >= 0 else b""
+    if not data:
+        return np.zeros((0, 2), dtype=np.int64)
+    return np.array(
+        [line.split() for line in data.decode().splitlines() if line],
+        dtype=np.int64,
+    ).reshape(-1, 2)
+
+
+_IDX_CACHE: Dict[str, Tuple[int, np.ndarray]] = {}
+
+
+def chunk_offsets(idx_file: str) -> np.ndarray:
+    """Return the (offset, length) table of a chunk, cached by file size."""
+    size = os.path.getsize(idx_file)
+    hit = _IDX_CACHE.get(idx_file)
+    if hit is not None and hit[0] == size:
+        return hit[1]
+    table = _read_idx_lines(idx_file)
+    _IDX_CACHE[idx_file] = (size, table)
+    return table
+
+
+def idx_file_of(traj_file: str) -> str:
+    """Return the name of the ``.idx`` side file of a chunk file."""
+    return os.path.splitext(traj_file)[0] + ".idx"
+
+
+def read_frame_text(traj_file: str, idx: int, frame_lines: int) -> str:
+    """Return the text of frame ``idx`` of a text trajectory.
+
+    A chunk of the packed store is read with one seek through its
+    ``.idx`` table; any other file is read by skipping lines.
+    """
+    idx_file = idx_file_of(traj_file)
+    if os.path.isfile(idx_file):
+        table = chunk_offsets(idx_file)
+        if idx < len(table):
+            offset, length = table[idx]
+            with open(traj_file, "rb") as fh:
+                fh.seek(int(offset))
+                return fh.read(int(length)).decode("utf-8")
+        raise IndexError(f"Frame {idx} not in {traj_file} ({len(table)})")
+    lines: List[str] = []
+    with open(traj_file, encoding="utf-8") as fh:
+        for _ in range(idx * frame_lines):
+            if not fh.readline():
+                raise IndexError(f"Frame {idx} not in {traj_file}")
+        for _ in range(frame_lines):
+            line = fh.readline()
+            if not line:
+                raise IndexError(f"Frame {idx} incomplete in {traj_file}")
+            lines.append(line)
+    return "".join(lines)
+
+
+@dataclass
+class PathRecord:
+    """One committed path."""
+
+    pn: int
+    cycle: int
+    status: str
+    length: int
+    order: Tuple[int, int]
+    energy: Tuple[int, int]
+    traj: Tuple[int, int]
+    chunk: int
+    chunk_end: int
+    chunk_nframes: int
+    uses: List[int] = field(default_factory=list)
+
+    def to_line(self) -> str:
+        """Format the commit line."""
+        uses = ",".join(str(i) for i in self.uses) or "-"
+        return (
+            f"P {self.pn} {self.cycle} {self.status} {self.length} "
+            f"{self.order[0]} {self.order[1]} "
+            f"{self.energy[0]} {self.energy[1]} "
+            f"{self.traj[0]} {self.traj[1]} "
+            f"{self.chunk} {self.chunk_end} {self.chunk_nframes} {uses}\n"
+        )
+
+    @classmethod
+    def from_line(cls, line: str) -> PathRecord:
+        """Parse a commit line."""
+        tok = line.split()
+        if len(tok) != 15 or tok[0] != "P":
+            raise ValueError(line)
+        uses = [] if tok[14] == "-" else [int(i) for i in tok[14].split(",")]
+        return cls(
+            pn=int(tok[1]),
+            cycle=int(tok[2]),
+            status=tok[3],
+            length=int(tok[4]),
+            order=(int(tok[5]), int(tok[6])),
+            energy=(int(tok[7]), int(tok[8])),
+            traj=(int(tok[9]), int(tok[10])),
+            chunk=int(tok[11]),
+            chunk_end=int(tok[12]),
+            chunk_nframes=int(tok[13]),
+            uses=uses,
+        )
+
+
+def _fsync_dir(dirname: str) -> None:
+    """Flush directory metadata (new files, truncations) to disk."""
+    try:
+        fd = os.open(dirname, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _append(filename: str, data: bytes) -> Tuple[int, int]:
+    """Append bytes to a file, fsync, return (begin, end) offsets."""
+    with open(filename, "ab") as fh:
+        beg = fh.tell()
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+        end = fh.tell()
+    return beg, end
+
+
+def _truncate(filename: str, size: int, notes: List[str]) -> None:
+    if not os.path.isfile(filename):
+        return
+    if os.path.getsize(filename) > size:
+        notes.append(
+            f"Truncated {os.path.basename(filename)} from "
+            f"{os.path.getsize(filename)} to {size} bytes"
+        )
+        with open(filename, "r+b") as fh:
+            fh.truncate(size)
+            fh.flush()
+            os.fsync(fh.fileno())
+
+
+class PackedStore:
+    """Append-only, single-writer store of accepted paths."""
+
+    target = "packed-archive"
+
+    def __init__(
+        self,
+        load_dir: str,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        readonly: bool = False,
+    ) -> None:
+        """Open (and, if writable, recover) the store in ``load_dir``."""
+        self.load_dir = os.path.abspath(load_dir)
+        self.chunk_size = int(chunk_size)
+        self.readonly = readonly
+        self.ext: Optional[str] = None
+        # opaque: segment files are moved as a whole, one per chunk
+        self.opaque = False
+        self.records: Dict[int, PathRecord] = {}
+        self.aliases: Dict[int, int] = {}
+        self.released: Set[int] = set()
+        self.chunk_refs: Dict[int, Set[int]] = {}
+        self.cur_chunk = 0
+        self.cur_end = 0
+        self.cur_nframes = 0
+        self.keep_traj_fnames: list = []
+        # what recovery did on opening; logged by the caller as well since
+        # the store is often opened before the log file exists
+        self.notes: List[str] = []
+        self._index_size = -1
+        self._open()
+        for note in self.notes:
+            logger.warning("Packed store recovery: %s", note)
+
+    def refresh(self) -> None:
+        """Re-read the index if another store object appended to it.
+
+        inftools' infinit runs infretis in its own process and adds
+        aliases between rounds; a cached store object must see them.
+        """
+        try:
+            size = os.path.getsize(self.index_file)
+        except OSError:
+            return
+        if size != self._index_size:
+            self._open()
+
+    # ------------------------------------------------------------------
+    # files
+    # ------------------------------------------------------------------
+    @property
+    def index_file(self) -> str:
+        return os.path.join(self.load_dir, INDEX_FILE)
+
+    @property
+    def order_file(self) -> str:
+        return os.path.join(self.load_dir, ORDER_FILE)
+
+    @property
+    def energy_file(self) -> str:
+        return os.path.join(self.load_dir, ENERGY_FILE)
+
+    @property
+    def traj_file(self) -> str:
+        return os.path.join(self.load_dir, TRAJ_FILE)
+
+    def chunk_file(self, chunk: int) -> str:
+        """Return the file name of a chunk."""
+        if self.ext is None:
+            raise RuntimeError("Trajectory extension not known yet")
+        return os.path.join(self.load_dir, f"traj_{chunk:06d}{self.ext}")
+
+    def chunk_idx_file(self, chunk: int) -> str:
+        """Return the ``.idx`` file name of a chunk."""
+        return os.path.join(self.load_dir, f"traj_{chunk:06d}.idx")
+
+    def is_chunk_file(self, filename: str) -> Optional[int]:
+        """Return the chunk number if ``filename`` is a chunk of this store."""
+        full = os.path.abspath(filename)
+        if os.path.dirname(full) != self.load_dir:
+            return None
+        match = CHUNK_RE.match(os.path.basename(full))
+        if match is None or match.group(2) == ".idx":
+            return None
+        if self.ext is not None and match.group(2) != self.ext:
+            return None
+        return int(match.group(1))
+
+    @staticmethod
+    def is_packed(load_dir: str) -> bool:
+        """Check if ``load_dir`` holds a packed store."""
+        return os.path.isfile(os.path.join(load_dir, INDEX_FILE))
+
+    # ------------------------------------------------------------------
+    # open / recover
+    # ------------------------------------------------------------------
+    def _open(self) -> None:
+        if not os.path.isfile(self.index_file):
+            if self.readonly:
+                raise FileNotFoundError(self.index_file)
+            os.makedirs(self.load_dir, exist_ok=True)
+            for name in (self.order_file, self.energy_file, self.traj_file):
+                open(name, "ab").close()
+            with open(self.index_file, "w", encoding="utf-8") as fh:
+                fh.write(INDEX_HEADER)
+            _fsync_dir(self.load_dir)
+        last_good = self._read_index()
+        if not self.readonly:
+            self._recover(last_good)
+        self._index_size = os.path.getsize(self.index_file)
+
+    def _parse_index(self) -> List[Tuple[int, int, str]]:
+        """Parse the commit log into (line_start, line_end, text) entries.
+
+        Parsing stops at the first partial or malformed line.
+        """
+        entries: List[Tuple[int, int, str]] = []
+        with open(self.index_file, "rb") as fh:
+            raw = fh.read()
+        pos = 0
+        for line in raw.splitlines(keepends=True):
+            if not line.endswith(b"\n"):
+                break  # partial last line
+            text = line.decode("utf-8", errors="replace").strip()
+            if text and not text.startswith("#"):
+                try:
+                    if text.startswith("P "):
+                        PathRecord.from_line(text)
+                    elif text.startswith("R "):
+                        int(text.split()[1])
+                    elif text.startswith("A "):
+                        _, new, old = text.split()
+                        int(new), int(old)
+                    elif text.startswith("E "):
+                        text.split()[1]
+                    elif text.startswith(("D ", "U ")):
+                        int(text.split()[1])
+                    else:
+                        raise ValueError(text)
+                except (ValueError, IndexError):
+                    self.notes.append(f"Ignored bad index line: {text!r}")
+                    break
+            entries.append((pos, pos + len(line), text))
+            pos += len(line)
+        return entries
+
+    def _apply(self, entries: List[Tuple[int, int, str]]) -> None:
+        """Rebuild the in-memory state from index entries."""
+        self.records = {}
+        self.aliases = {}
+        self.released = set()
+        self.chunk_refs = {}
+        self.cur_chunk, self.cur_end, self.cur_nframes = 0, 0, 0
+        last: Optional[PathRecord] = None
+        for _, _, text in entries:
+            if not text or text.startswith("#"):
+                continue
+            if text.startswith("P "):
+                rec = PathRecord.from_line(text)
+                self.records[rec.pn] = rec
+                for chunk in rec.uses:
+                    self.chunk_refs.setdefault(chunk, set()).add(rec.pn)
+                last = rec
+            elif text.startswith("R "):
+                self._mark_released(int(text.split()[1]))
+            elif text.startswith("A "):
+                _, new, old = text.split()
+                try:
+                    self._add_alias(int(new), int(old))
+                except KeyError:
+                    logger.warning("Alias of unknown path ignored: %r", text)
+            elif text.startswith("E "):
+                tok = text.split()
+                self.ext = tok[1]
+                self.opaque = len(tok) > 2 and tok[2] == "opaque"
+            elif text.startswith("D "):
+                self._drop(int(text.split()[1]))
+            elif text.startswith("U "):
+                self._unrelease(int(text.split()[1]))
+        if last is not None:
+            self.cur_chunk = last.chunk
+            self.cur_end = last.chunk_end
+            self.cur_nframes = last.chunk_nframes
+        # forget chunks nothing refers to anymore
+        self.chunk_refs = {
+            chunk: refs
+            for chunk, refs in self.chunk_refs.items()
+            if refs or chunk == self.cur_chunk
+        }
+
+    def _consistent(self, rec: PathRecord) -> bool:
+        """Check that the files hold everything a commit line promises."""
+        for name, span in (
+            (self.order_file, rec.order),
+            (self.energy_file, rec.energy),
+            (self.traj_file, rec.traj),
+        ):
+            if not os.path.isfile(name) or os.path.getsize(name) < span[1]:
+                return False
+        if rec.chunk_end > 0:
+            chunk = self.chunk_file(rec.chunk)
+            idx = self.chunk_idx_file(rec.chunk)
+            if not os.path.isfile(chunk) or not os.path.isfile(idx):
+                return False
+            if os.path.getsize(chunk) < rec.chunk_end:
+                return False
+            if len(_read_idx_lines(idx)) < rec.chunk_nframes:
+                return False
+        if rec.pn not in self.released:
+            for chunk in rec.uses:
+                if not os.path.isfile(self.chunk_file(chunk)):
+                    return False
+        return True
+
+    def _read_index(self) -> int:
+        """Parse the commit log. Return the byte end of the last good line.
+
+        When the store is writable, the last commit is checked against
+        the data files; a commit whose data is not fully there (which
+        cannot happen with ordered, fsynced writes, but is cheap to
+        guard against) is rolled back, together with everything after it.
+        """
+        entries = self._parse_index()
+        self._apply(entries)
+        while not self.readonly and self.records:
+            last_i = max(
+                i for i, (_, _, t) in enumerate(entries) if t.startswith("P ")
+            )
+            if self._consistent(PathRecord.from_line(entries[last_i][2])):
+                break
+            self.notes.append(
+                f"Rolled back incomplete commit: {entries[last_i][2]!r}"
+            )
+            entries = entries[:last_i]
+            self._apply(entries)
+        return entries[-1][1] if entries else 0
+
+    def _recover(self, good_end: int) -> None:
+        """Truncate everything written after the last complete commit."""
+        notes = self.notes
+        _truncate(self.index_file, good_end, notes)
+        last = None
+        if self.records:
+            last = max(self.records.values(), key=lambda r: r.order[1])
+        if last is None:
+            for name in (self.order_file, self.energy_file, self.traj_file):
+                _truncate(name, 0, notes)
+        else:
+            _truncate(self.order_file, last.order[1], notes)
+            _truncate(self.energy_file, last.energy[1], notes)
+            _truncate(self.traj_file, last.traj[1], notes)
+        if self.ext is not None and not self.opaque:
+            # the current chunk: back to the committed end
+            _truncate(self.chunk_file(self.cur_chunk), self.cur_end, notes)
+            idx = self.chunk_idx_file(self.cur_chunk)
+            if os.path.isfile(idx):
+                table = _read_idx_lines(idx)
+                if len(table) > self.cur_nframes:
+                    notes.append(
+                        f"Truncated {os.path.basename(idx)} from "
+                        f"{len(table)} to {self.cur_nframes} frames"
+                    )
+                    keep = table[: self.cur_nframes]
+                    with open(idx, "w", encoding="utf-8") as fh:
+                        for off, length in keep:
+                            fh.write(f"{off} {length}\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+        if self.ext is not None:
+            # chunks created after the last commit, or no longer referenced
+            for entry in os.scandir(self.load_dir):
+                match = CHUNK_RE.match(entry.name)
+                if match is None:
+                    continue
+                chunk = int(match.group(1))
+                # opaque: cur_chunk is the next free id, nothing is
+                # appended, so every id >= cur_chunk is uncommitted
+                stale = chunk >= self.cur_chunk if self.opaque else (
+                    chunk > self.cur_chunk
+                )
+                if stale or (
+                    chunk < self.cur_chunk and chunk not in self.chunk_refs
+                ):
+                    notes.append(f"Removed stale chunk file {entry.name}")
+                    os.remove(entry.path)
+        _fsync_dir(self.load_dir)
+
+    # ------------------------------------------------------------------
+    # bookkeeping helpers
+    # ------------------------------------------------------------------
+    def _mark_released(self, pn: int) -> None:
+        self.released.add(pn)
+        rec = self.records.get(self.aliases.get(pn, pn))
+        if rec is None:
+            return
+        for chunk in rec.uses:
+            refs = self.chunk_refs.get(chunk)
+            if refs is not None:
+                refs.discard(pn)
+
+    def _drop(self, pn: int) -> None:
+        """Forget pn (a path or an alias) and its references to chunks."""
+        if pn in self.aliases:
+            old = self.aliases.pop(pn)
+            rec = self.records.get(old)
+        else:
+            rec = self.records.pop(pn, None)
+        if rec is not None:
+            for chunk in rec.uses:
+                refs = self.chunk_refs.get(chunk)
+                if refs is not None:
+                    refs.discard(pn)
+        self.released.discard(pn)
+
+    def _unrelease(self, pn: int) -> None:
+        self.released.discard(pn)
+        rec = self.records.get(self.aliases.get(pn, pn))
+        if rec is not None:
+            for chunk in rec.uses:
+                self.chunk_refs.setdefault(chunk, set()).add(pn)
+
+    def forget_after(self, next_pn: int, active: Iterable[int] = ()) -> List[str]:
+        """Match the store to a run's saved state (restart.toml) on a restart.
+
+        A job that stops between storing a path and saving its state (killed,
+        time limit, disk full) leaves paths in the store that the saved state
+        does not know: their numbers (>= ``next_pn``, the saved traj_num) are
+        given out again after the restart. They are forgotten here, as the
+        directory storage overwrote such a folder. A path of the saved
+        ``active`` set that the lost moves released is taken back, as long as
+        its frames are still there. Returns what was done (for the log).
+        """
+        if self.readonly:
+            raise PermissionError("Store opened read-only")
+        done: List[str] = []
+        active = [int(a) for a in active]
+        late = sorted((p for p in set(self.records) | set(self.aliases) if p >= int(next_pn)), reverse=True)
+        for pn in late:   # aliases (higher numbers) before the paths they point to
+            if pn in active:
+                raise ValueError(f"Path {pn} is active in the saved state but numbered after it (traj_num {next_pn})")
+            self._index_append(f"D {pn}\n")
+            self._drop(pn)
+            done.append(f"forgot path {pn}: stored after the last saved state (traj_num {next_pn})")
+        for pn in active:
+            if pn not in self.released:
+                continue
+            rec = self.records.get(self.aliases.get(pn, pn))
+            missing = [] if rec is None else [
+                f for f, _, _ in self.frames(pn) if not os.path.isfile(f)
+            ] if not self.opaque else [
+                self.chunk_file(c) for c in rec.uses if not os.path.isfile(self.chunk_file(c))
+            ]
+            if rec is None or missing:
+                raise ValueError(f"Active path {pn} was released and its frames are gone: the run cannot restart here")
+            self._index_append(f"U {pn}\n")
+            self._unrelease(pn)
+            done.append(f"took back path {pn}: active in the saved state, released by a move that was lost")
+        return done
+
+    def _add_alias(self, new: int, old: int) -> None:
+        old = self.aliases.get(old, old)
+        rec = self.records[old]
+        self.aliases[new] = old
+        for chunk in rec.uses:
+            self.chunk_refs.setdefault(chunk, set()).add(new)
+
+    def _index_append(self, line: str) -> None:
+        if self.readonly:
+            raise PermissionError("Store opened read-only")
+        self._index_size = _append(self.index_file, line.encode("utf-8"))[1]
+
+    def live_paths(self) -> Set[int]:
+        """Path numbers whose frames are still on disk."""
+        live = (set(self.records) | set(self.aliases)) - self.released
+        return live
+
+    def has_path(self, pn: int) -> bool:
+        """Check if a path is stored and not released."""
+        return self.aliases.get(pn, pn) in self.records and pn not in (
+            self.released
+        )
+
+    # ------------------------------------------------------------------
+    # writing
+    # ------------------------------------------------------------------
+    def _ensure_ext(self, filename: str) -> None:
+        ext = os.path.splitext(filename)[1]
+        if self.ext is None:
+            self.opaque = ext not in TEXT_FORMATS
+            if not self.opaque:
+                frame_lines_of(filename)  # raises if malformed
+                if self.keep_traj_fnames:
+                    raise ValueError(
+                        "keep_traj_fnames is not supported for packed "
+                        f"{ext} chunks"
+                    )
+            self.ext = ext
+            self._index_append(f"E {ext}{' opaque' if self.opaque else ''}\n")
+        elif ext != self.ext:
+            raise ValueError(
+                f"Trajectory extension {ext} differs from store's {self.ext}"
+            )
+
+    def _move_files(
+        self, path: Path, move: bool
+    ) -> Tuple[List[Tuple[str, int]], List[int]]:
+        """Opaque mode: every new segment file becomes its own chunk."""
+        configs: List[Tuple[str, int]] = []
+        uses: Set[int] = set()
+        moved: Dict[str, int] = {}
+        for phasepoint in path.phasepoints:
+            src, idx = phasepoint.config
+            chunk = self.is_chunk_file(src)
+            if chunk is None:
+                src = os.path.abspath(src)
+                if src not in moved:
+                    self._ensure_ext(src)
+                    chunk = self.cur_chunk
+                    self.cur_chunk += 1
+                    transfer = shutil.move if move else shutil.copy2
+                    transfer(src, self.chunk_file(chunk))
+                    base = os.path.splitext(src)[0]
+                    for side_ext in self.keep_traj_fnames:
+                        side = base + side_ext
+                        if os.path.isfile(side):
+                            transfer(
+                                side,
+                                os.path.join(
+                                    self.load_dir, f"traj_{chunk:06d}{side_ext}"
+                                ),
+                            )
+                    moved[src] = chunk
+                chunk = moved[src]
+            configs.append((self.chunk_file(chunk), 0 if idx is None else int(idx)))
+            uses.add(chunk)
+        return configs, sorted(uses)
+
+    def _copy_frames(self, path: Path) -> Tuple[List[Tuple[str, int]], List[int]]:
+        """Copy the frames of ``path`` that are not yet in a chunk.
+
+        Returns the new (file, index) configs and the chunks used.
+        """
+        configs: List[Tuple[str, int]] = []
+        uses: Set[int] = set()
+        src_offsets: Dict[str, np.ndarray] = {}
+        src_handles: Dict[str, Any] = {}
+        chunk_fh = None
+        idx_fh = None
+        try:
+            for phasepoint in path.phasepoints:
+                src, idx = phasepoint.config
+                chunk = self.is_chunk_file(src)
+                if chunk is not None:
+                    configs.append((self.chunk_file(chunk), int(idx)))
+                    uses.add(chunk)
+                    continue
+                if idx is None:
+                    idx = 0
+                src = os.path.abspath(src)
+                if src not in src_offsets:
+                    self._ensure_ext(src)
+                    src_offsets[src] = scan_frame_offsets(
+                        src, frame_lines_of(src)
+                    )
+                    src_handles[src] = open(src, "rb")
+                offs = src_offsets[src]
+                if idx + 1 >= len(offs):
+                    raise IndexError(
+                        f"Frame {idx} not complete in {src} "
+                        f"({len(offs) - 1} frames)"
+                    )
+                fh = src_handles[src]
+                fh.seek(int(offs[idx]))
+                data = fh.read(int(offs[idx + 1] - offs[idx]))
+                if chunk_fh is None:
+                    chunk_fh = open(self.chunk_file(self.cur_chunk), "ab")
+                    idx_fh = open(self.chunk_idx_file(self.cur_chunk), "a")
+                    if chunk_fh.tell() != self.cur_end:
+                        raise RuntimeError(
+                            f"Chunk {self.cur_chunk} has size "
+                            f"{chunk_fh.tell()}, expected {self.cur_end}"
+                        )
+                chunk_fh.write(data)
+                idx_fh.write(f"{self.cur_end} {len(data)}\n")
+                configs.append((self.chunk_file(self.cur_chunk), self.cur_nframes))
+                uses.add(self.cur_chunk)
+                self.cur_end += len(data)
+                self.cur_nframes += 1
+        finally:
+            for fh in src_handles.values():
+                fh.close()
+            if chunk_fh is not None:
+                chunk_fh.flush()
+                os.fsync(chunk_fh.fileno())
+                chunk_fh.close()
+            if idx_fh is not None:
+                idx_fh.flush()
+                os.fsync(idx_fh.fileno())
+                idx_fh.close()
+        return configs, sorted(uses)
+
+    def store(
+        self, path: Path, cycle: int, status: str = "ACC", move: bool = True
+    ) -> Path:
+        """Store an accepted path; return a copy pointing into the store.
+
+        ``move`` only matters in opaque mode: the engine's segment files
+        are moved (default) or copied into the store.
+        """
+        if self.readonly:
+            raise PermissionError("Store opened read-only")
+        if path.path_number is None:
+            raise ValueError("Path has no path number")
+        pn = int(path.path_number)
+        if pn in self.records or pn in self.aliases:
+            raise ValueError(f"Path {pn} is already stored")
+        if self.ext is None and path.phasepoints:
+            self._ensure_ext(path.phasepoints[0].config[0])
+        if self.opaque:
+            configs, uses = self._move_files(path, move)
+        else:
+            configs, uses = self._copy_frames(path)
+        new_path = path.copy()
+        for phasepoint, config in zip(new_path.phasepoints, configs):
+            phasepoint.config = config
+        # text blocks, in the classic per-path formats
+        order = self._block(OrderPathFormatter(), cycle, new_path, status)
+        energy = self._block(EnergyPathFormatter(), cycle, new_path, status)
+        traj = self._block(PathExtFormatter(), cycle, new_path, status)
+        o_span = _append(self.order_file, order)
+        e_span = _append(self.energy_file, energy)
+        t_span = _append(self.traj_file, traj)
+        rec = PathRecord(
+            pn=pn,
+            cycle=int(cycle),
+            status=status,
+            length=new_path.length,
+            order=o_span,
+            energy=e_span,
+            traj=t_span,
+            chunk=self.cur_chunk,
+            chunk_end=self.cur_end,
+            chunk_nframes=self.cur_nframes,
+            uses=uses,
+        )
+        self._index_append(rec.to_line())
+        self.records[pn] = rec
+        for chunk in uses:
+            self.chunk_refs.setdefault(chunk, set()).add(pn)
+        # roll the chunk between paths, never inside one
+        if not self.opaque and self.cur_end >= self.chunk_size:
+            self.cur_chunk += 1
+            self.cur_end = 0
+            self.cur_nframes = 0
+        return new_path
+
+    @staticmethod
+    def _block(fmt: Any, cycle: int, path: Path, status: str) -> bytes:
+        lines = [f"{line}\n" for line in fmt.format(cycle, (path, status))]
+        return "".join(lines).encode("utf-8")
+
+    def output(self, step: int, data: Dict[str, Any]) -> Path:
+        """Same interface as :py:meth:`.PathStorage.output`."""
+        return self.store(data["path"], step)
+
+    def import_dir(self, pdir: str, pn: Optional[int] = None) -> Optional[Path]:
+        """Import a path stored in the classic directory layout.
+
+        A directory whose trajectory files were already deleted
+        (``delete_old``) is imported as text only: its blocks are kept
+        and the path is marked released. None is returned in that case.
+        """
+        from infretis.classes.path import load_path  # circular import
+
+        if pn is None:
+            pn = int(os.path.basename(pdir.rstrip(os.sep)))
+        cycle, status = 0, "ACC"
+        with open(os.path.join(pdir, "traj.txt"), encoding="utf-8") as fh:
+            first = fh.readline()
+        match = re.match(r"#\s*Cycle:\s*(\d+),\s*status:\s*(\w+)", first)
+        if match:
+            cycle, status = int(match.group(1)), match.group(2)
+        try:
+            path = load_path(pdir)
+        except AssertionError:
+            self._import_text_only(pdir, pn, cycle, status)
+            return None
+        path.path_number = pn
+        return self.store(path, cycle, status, move=False)
+
+    def _import_text_only(
+        self, pdir: str, pn: int, cycle: int, status: str
+    ) -> None:
+        """Keep the text blocks of a path whose frames are gone."""
+        if pn in self.records or pn in self.aliases:
+            raise ValueError(f"Path {pn} is already stored")
+        spans = []
+        for name in (ORDER_FILE, ENERGY_FILE, TRAJ_FILE):
+            src = os.path.join(pdir, name)
+            data = b""
+            if os.path.isfile(src):
+                with open(src, "rb") as fh:
+                    data = fh.read()
+                if data and not data.endswith(b"\n"):
+                    data += b"\n"
+            spans.append(_append(os.path.join(self.load_dir, name), data))
+        length = sum(
+            1 for _ in self._data_lines(self._read_span(self.traj_file, spans[2]))
+        )
+        rec = PathRecord(
+            pn=pn,
+            cycle=cycle,
+            status=status,
+            length=length,
+            order=spans[0],
+            energy=spans[1],
+            traj=spans[2],
+            chunk=self.cur_chunk,
+            chunk_end=self.cur_end,
+            chunk_nframes=self.cur_nframes,
+            uses=[],
+        )
+        self._index_append(rec.to_line() + f"R {pn}\n")
+        self.records[pn] = rec
+        self._mark_released(pn)
+
+    def alias(self, new_pn: int, old_pn: int) -> None:
+        """Make ``new_pn`` refer to the stored path ``old_pn``."""
+        if not self.has_path(old_pn):
+            raise KeyError(f"Path {old_pn} is not in the store")
+        if new_pn in self.records or new_pn in self.aliases:
+            raise ValueError(f"Path {new_pn} is already stored")
+        self._index_append(f"A {new_pn} {old_pn}\n")
+        self._add_alias(new_pn, old_pn)
+
+    @staticmethod
+    def is_link(load_dir: str, pn: Any) -> bool:
+        """Aliases are reference counted, so nothing needs protecting."""
+        return False
+
+    @staticmethod
+    def release_txt(load_dir: str, pn: Any) -> None:
+        """The text blocks are small and stay in the store."""
+        return None
+
+    def release(
+        self, load_dir: Any, pn: Any, adresses: Optional[Iterable[str]] = None
+    ) -> None:
+        """Drop the trajectory frames of ``pn`` (delete_old).
+
+        Same call signature as :py:meth:`.PathStorage.release`; the
+        ``load_dir`` and ``adresses`` arguments are not needed here.
+        The text blocks stay; chunk files whose frames are no longer
+        referenced by any live path are deleted.
+        """
+        pn = int(pn)
+        if pn in self.released or not self.has_path(pn):
+            return
+        self._index_append(f"R {pn}\n")
+        self._mark_released(pn)
+        self._gc()
+
+    def _gc(self) -> None:
+        for chunk, refs in list(self.chunk_refs.items()):
+            if refs or chunk == self.cur_chunk:
+                continue
+            prefix = f"traj_{chunk:06d}."
+            for entry in os.scandir(self.load_dir):
+                if entry.name.startswith(prefix):
+                    os.remove(entry.path)
+            self.chunk_refs.pop(chunk)
+            _IDX_CACHE.pop(self.chunk_idx_file(chunk), None)
+
+    # ------------------------------------------------------------------
+    # reading
+    # ------------------------------------------------------------------
+    def _read_span(self, filename: str, span: Tuple[int, int]) -> str:
+        with open(filename, "rb") as fh:
+            fh.seek(span[0])
+            return fh.read(span[1] - span[0]).decode("utf-8")
+
+    def record(self, pn: int) -> PathRecord:
+        """Return the record of a path (aliases resolved)."""
+        return self.records[self.aliases.get(pn, pn)]
+
+    def order_block(self, pn: int) -> str:
+        """Return the ``order.txt`` text of a path."""
+        return self._read_span(self.order_file, self.record(pn).order)
+
+    def energy_block(self, pn: int) -> str:
+        """Return the ``energy.txt`` text of a path."""
+        return self._read_span(self.energy_file, self.record(pn).energy)
+
+    def traj_block(self, pn: int) -> str:
+        """Return the ``traj.txt`` text of a path."""
+        return self._read_span(self.traj_file, self.record(pn).traj)
+
+    @staticmethod
+    def _data_lines(text: str) -> Iterable[List[str]]:
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                yield stripped.split()
+
+    def order_array(self, pn: int) -> np.ndarray:
+        """Return the order parameters of a path, shape (length, ncol)."""
+        rows = [[float(i) for i in tok] for tok in self._data_lines(self.order_block(pn))]
+        return np.asarray(rows, dtype=np.float64)
+
+    def energy_array(self, pn: int) -> np.ndarray:
+        """Return the energies of a path, shape (length, 5)."""
+        rows = [[float(i) for i in tok] for tok in self._data_lines(self.energy_block(pn))]
+        return np.asarray(rows, dtype=np.float64)
+
+    def frames(self, pn: int) -> List[Tuple[str, int, bool]]:
+        """Return (chunk file, frame index, vel_rev) for every frame."""
+        out = []
+        for tok in self._data_lines(self.traj_block(pn)):
+            fname = os.path.join(self.load_dir, tok[1])
+            out.append((fname, int(tok[2]), int(tok[3]) == -1))
+        return out
+
+    def frame_text(self, filename: str, idx: int) -> str:
+        """Return the text of one frame of a chunk file."""
+        if self.opaque:
+            raise NotImplementedError(
+                f"Frames of {self.ext} files cannot be read as text"
+            )
+        if os.path.isfile(idx_file_of(filename)):
+            return read_frame_text(filename, idx, 0)
+        return read_frame_text(filename, idx, frame_lines_of(filename))
+
+    def load(self, pn: int) -> Path:
+        """Load a path, like :py:func:`infretis.classes.path.load_path`."""
+        if pn in self.released:
+            raise FileNotFoundError(f"Frames of path {pn} were released")
+        frames = self.frames(pn)
+        order = self.order_array(pn)[:, 1:]
+        if len(frames) != len(order):
+            raise ValueError(f"Path {pn}: {len(frames)} frames, {len(order)} order rows")
+        path = Path()
+        for (fname, idx, rev), orderp in zip(frames, order):
+            frame = System()
+            frame.order = orderp
+            frame.config = (fname, idx)
+            frame.vel_rev = rev
+            path.phasepoints.append(frame)
+        energy = self.energy_array(pn)
+        if len(energy) == len(frames):
+            terms = EnergyFormatter.ENERGY_TERMS  # vpot, ekin, etot, temp
+            cols = {key: energy[:, i + 1] for i, key in enumerate(terms)}
+            path.update_energies(
+                cols["ekin"], cols["vpot"], cols["etot"], cols["temp"]
+            )
+        path.path_number = pn
+        path.status = self.record(pn).status
+        return path
+
+    def unpack(
+        self,
+        pn: int,
+        out_dir: str,
+        start: Optional[int] = None,
+        stop: Optional[int] = None,
+    ) -> str:
+        """Write a path (or the steps ``start``..``stop`` of it, both
+        inclusive) as a classic path directory ``out_dir/<pn>``.
+
+        The trajectory file holds only the selected frames, in path
+        order; ``traj.txt`` keeps the original step numbers in its first
+        column and indexes the new file from 0. ``order.txt`` and
+        ``energy.txt`` are the corresponding lines of the stored blocks.
+        """
+        if not self.has_path(pn):
+            raise FileNotFoundError(f"Path {pn} is not in the store")
+        frames = self.frames(pn)
+        start = 0 if start is None else max(int(start), 0)
+        stop = len(frames) - 1 if stop is None else min(int(stop), len(frames) - 1)
+        if stop < start:
+            raise ValueError(f"Empty step range {start}..{stop} for path {pn}")
+        pdir = os.path.join(out_dir, str(pn))
+        acc = os.path.join(pdir, "accepted")
+        os.makedirs(acc, exist_ok=True)
+
+        def _slice(block: str) -> str:
+            kept = []
+            for line in block.splitlines():
+                tok = line.split()
+                if not tok or line.lstrip().startswith("#"):
+                    kept.append(line)
+                elif start <= int(tok[0]) <= stop:
+                    kept.append(line)
+            return "\n".join(kept) + "\n"
+
+        with open(os.path.join(pdir, "order.txt"), "w", encoding="utf-8") as fh:
+            fh.write(_slice(self.order_block(pn)))
+        with open(os.path.join(pdir, "energy.txt"), "w", encoding="utf-8") as fh:
+            fh.write(_slice(self.energy_block(pn)))
+        lines = []
+        if self.opaque:
+            # whole segment files; only those the selected steps need
+            for fname in sorted({f for f, _, _ in frames[start : stop + 1]}):
+                shutil.copy2(fname, os.path.join(acc, os.path.basename(fname)))
+            for i, (fname, idx, rev) in enumerate(frames[start : stop + 1]):
+                lines.append(
+                    f"{start + i:>10}  {os.path.basename(fname):>20s}  "
+                    f"{idx:>10}  {-1 if rev else 1:>5}"
+                )
+        else:
+            traj_name = f"traj_{pn}{self.ext}"
+            with open(os.path.join(acc, traj_name), "w", encoding="utf-8") as fh:
+                for i, (fname, idx, rev) in enumerate(frames[start : stop + 1]):
+                    fh.write(self.frame_text(fname, idx))
+                    lines.append(
+                        f"{start + i:>10}  {traj_name:>20s}  {i:>10}  "
+                        f"{-1 if rev else 1:>5}"
+                    )
+        header = self.traj_block(pn).splitlines()[:2]
+        if start > 0 or stop < len(frames) - 1:
+            header[0] += f", steps: {start}-{stop} of {len(frames)}"
+        with open(os.path.join(pdir, "traj.txt"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(header + lines) + "\n")
+        return pdir
+
+    def __str__(self) -> str:
+        """Return basic info."""
+        return (
+            f"{self.__class__.__name__} in {self.load_dir}: "
+            f"{len(self.records)} paths, {len(self.released)} released, "
+            f"{len(self.chunk_refs)} chunks"
+            f"{' (opaque ' + self.ext + ')' if self.opaque else ''}"
+        )
+
+
+_STORES: Dict[str, PackedStore] = {}
+
+
+def get_store(load_dir: str, chunk_size: int = DEFAULT_CHUNK_SIZE) -> PackedStore:
+    """Return the (single) writable store object of a load directory."""
+    key = os.path.abspath(load_dir)
+    if key not in _STORES:
+        _STORES[key] = PackedStore(key, chunk_size=chunk_size)
+    else:
+        _STORES[key].refresh()
+    return _STORES[key]
+
+
+def storage_mode(config: Dict[str, Any]) -> str:
+    """Return the storage mode of a configuration: 'dirs' or 'packed'."""
+    mode = config.get("output", {}).get("storage", None)
+    load_dir = config["simulation"].get("load_dir", "load")
+    if mode is None:
+        mode = "packed" if PackedStore.is_packed(load_dir) else "dirs"
+    if mode not in ("dirs", "packed"):
+        raise ValueError(f"Unknown [output] storage = '{mode}'")
+    return mode
+
+
+def path_on_disk(config: Dict[str, Any], pn: int) -> bool:
+    """Check that the files of path ``pn`` exist for a restart."""
+    load_dir = config["simulation"].get("load_dir", "load")
+    if storage_mode(config) == "packed":
+        if not PackedStore.is_packed(load_dir):
+            return False
+        return get_store(load_dir).has_path(int(pn))
+    return os.path.isfile(os.path.join(load_dir, str(pn), "traj.txt"))

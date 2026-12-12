@@ -325,9 +325,20 @@ class EngineBase(metaclass=ABCMeta):
         system.vel_rev = reverse
         # Propagate from this point:
         # msg_file.write(f'# Interfaces: {ensemble["interfaces"]}')
-        success, status = self._propagate_from(
-            name, path, system, ens_set, msg_file, reverse=reverse
-        )
+        try:
+            success, status = self._propagate_from(
+                name, path, system, ens_set, msg_file, reverse=reverse
+            )
+        except Exception as err:  # pylint: disable=broad-except
+            # an order parameter that refuses a frame (an exception with
+            # reject = True, e.g. the designer's safeguard against entering
+            # another state) rejects the trial (status UNP); the run goes on
+            if not getattr(err, "reject", False):
+                raise
+            status = f"rejected by the order parameter: {err}"
+            path.rejected_by = str(err)
+            msg_file.write(f"# {status}")
+            success = False
         self.steps += path.length
 
         # Reset to initial state:

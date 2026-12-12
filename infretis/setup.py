@@ -9,6 +9,7 @@ import tomli
 from infretis.asyncrunner import aiorunner, future_list
 from infretis.classes.engines.factory import create_engines
 from infretis.classes.formatter import get_log_formatter
+from infretis.classes.packedstore import path_on_disk
 from infretis.classes.path import load_paths_from_disk
 from infretis.classes.repex import REPEX_state
 from infretis.core.tis import run_md
@@ -120,10 +121,9 @@ def setup_config(
         curr["restarted_from"] = config["current"]["cstep"]
 
         # check active paths:
-        load_dir = config["simulation"].get("load_dir", "trajs")
         for act in config["current"]["active"]:
-            store_p = os.path.join(load_dir, str(act), "traj.txt")
-            if not os.path.isfile(store_p):
+            if not path_on_disk(config, act):
+                logger.info("Path %s not found in storage, exit.", act)
                 return None
     else:
         # no 'current' in toml, start from step 0.

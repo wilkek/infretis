@@ -12,6 +12,7 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Dict,
+    Iterable,
     List,
     Optional,
     Tuple,
@@ -955,6 +956,28 @@ class PathStorage(OutputBase):
             self.__class__.__name__,
         )
         return False
+
+    @staticmethod
+    def is_link(load_dir: str, pn: Any) -> bool:
+        """Check if the directory of path ``pn`` is a symbolic link."""
+        return os.path.islink(os.path.join(load_dir, str(pn)))
+
+    @staticmethod
+    def release(load_dir: str, pn: Any, adresses: Iterable[str]) -> None:
+        """Delete the trajectory files of path ``pn`` (delete_old)."""
+        for adress in adresses:
+            if os.path.isfile(adress):
+                os.remove(adress)
+
+    @staticmethod
+    def release_txt(load_dir: str, pn: Any) -> None:
+        """Delete the text files and directory of path ``pn``."""
+        for txt in ("order.txt", "traj.txt", "energy.txt"):
+            txt_adress = os.path.join(load_dir, str(pn), txt)
+            if os.path.isfile(txt_adress):
+                os.remove(txt_adress)
+        os.rmdir(os.path.join(load_dir, str(pn), "accepted"))
+        os.rmdir(os.path.join(load_dir, str(pn)))
 
     def __str__(self) -> str:
         """Return basic info."""

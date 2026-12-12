@@ -11,6 +11,7 @@ from numpy.random import default_rng
 
 from infretis.classes.engines.factory import assign_engines
 from infretis.classes.formatter import PathStorage
+from infretis.classes.packedstore import get_store, storage_mode
 from infretis.core.core import make_dirs
 from infretis.core.tis import calc_cv_vector
 
@@ -57,10 +58,32 @@ class REPEX_state:
     def __init__(self, config, minus=False):
         """Initiate REPEX given confic dict from *toml file."""
         self.config = config
-        # storage of additional trajectory files
-        self.pstore.keep_traj_fnames = config.get("output", {}).get(
-            "keep_traj_fnames", []
-        )
+        self.storage = storage_mode(config)
+        if self.storage == "packed":
+            # one set of append-only files instead of a directory per path
+            self.pstore = get_store(
+                config["simulation"]["load_dir"],
+                chunk_size=config.get("output", {}).get(
+                    "chunk_size", 1 << 30
+                ),
+            )
+            self.pstore.keep_traj_fnames = config.get("output", {}).get(
+                "keep_traj_fnames", []
+            )
+            logger.info("Path storage: %s", self.pstore)
+            for note in self.pstore.notes:
+                logger.warning("Packed store recovery: %s", note)
+            # paths stored after the saved state (the job stopped in between) get their numbers again
+            cur = config.get("current", {})
+            if "traj_num" in cur:
+                for note in self.pstore.forget_after(cur["traj_num"], cur.get("active", [])):
+                    logger.warning("Packed store restart: %s", note)
+        else:
+            self.pstore = PathStorage()
+            # storage of additional trajectory files
+            self.pstore.keep_traj_fnames = config.get("output", {}).get(
+                "keep_traj_fnames", []
+            )
         # set rng
         if "restarted_from" in config["current"]:
             self.set_rgen()
@@ -402,6 +425,66 @@ class REPEX_state:
     def live_paths(self):
         """Return list of live paths."""
         return [traj.path_number for traj in self._trajs[:-1]]
+
+    @staticmethod
+    def _remove_path_dir(load_dir, pn):
+        """Archive and remove the directory of a deleted path.
+
+        order.txt and energy.txt are appended to <load_dir>/paths.h5 as
+        datasets "<pn>/order.txt" and "<pn>/energy.txt" (the layout that
+        `inft wham -h5` reads for the free energy); then the directory is
+        removed, so a finished move leaves no inode behind. Symlinked
+        directories and directories that still hold a trajectory are kept.
+        Without h5py the directory is left in place.
+        """
+        path_dir = os.path.join(load_dir, str(pn))
+        if os.path.islink(path_dir) or not os.path.isdir(path_dir):
+            return
+        acc = os.path.join(path_dir, "accepted")
+        if os.path.isdir(acc) and os.listdir(acc):
+            return
+        try:
+            try:
+                import h5py  # pylint: disable=import-outside-toplevel
+                import numpy as np  # pylint: disable=import-outside-toplevel
+            except ImportError:
+                h5py = None
+            if h5py is not None:
+                with h5py.File(os.path.join(load_dir, "paths.h5"), "a") as h5f:
+                    for txt in ("order.txt", "energy.txt"):
+                        f = os.path.join(path_dir, txt)
+                        if os.path.isfile(f):
+                            key = f"{pn}/{txt}"
+                            if key not in h5f:
+                                data = np.loadtxt(f, ndmin=2)
+                                h5f.create_dataset(key, data=data, compression="gzip")
+            else:
+                # fallback without h5py: one gzip text archive, blocks
+                # "# path <pn> <file>" + the file's lines (gzip members can
+                # be appended); restore_paths.py in inftools-free form:
+                # split on the "# path" lines
+                import gzip  # pylint: disable=import-outside-toplevel
+                with gzip.open(os.path.join(load_dir, "paths_archive.txt.gz"), "at") as gz:
+                    for txt in ("order.txt", "energy.txt"):
+                        f = os.path.join(path_dir, txt)
+                        if os.path.isfile(f):
+                            gz.write(f"# path {pn} {txt}\n")
+                            with open(f) as fh:
+                                gz.write(fh.read())
+        except Exception as err:  # pylint: disable=broad-except
+            logger.warning("could not archive %s (%s): keeping it", path_dir, err)
+            return
+        for txt in ("order.txt", "traj.txt", "energy.txt"):
+            f = os.path.join(path_dir, txt)
+            if os.path.isfile(f):
+                os.remove(f)
+        if os.path.isdir(acc):
+            os.rmdir(acc)
+        try:
+            os.rmdir(path_dir)
+        except OSError as err:
+            logger.warning("could not remove %s: %s", path_dir, err)
+
 
     def locked_paths(self):
         """Return list of locked paths."""
@@ -934,31 +1017,31 @@ class REPEX_state:
                         pn_old_del, del_dic = next(iter(self.pn_olds.items()))
                         load_dir = self.config["simulation"]["load_dir"]
                         if self.config["output"]["keep_maxop_trajs"]:
-                            path_dir = os.path.join(load_dir, pn_old_del)
                             # delete trajectory files if low orderp (infinit)
                             # and directory is not a symlink
                             if del_dic["max_op"][
                                 0
-                            ] < self.maxop and not os.path.islink(path_dir):
-                                # update maxop and then delete|
-                                for adress in del_dic["adress"]:
-                                    os.remove(adress)
+                            ] < self.maxop and not self.pstore.is_link(
+                                load_dir, pn_old_del
+                            ):
+                                self.pstore.release(
+                                    load_dir, pn_old_del, del_dic["adress"]
+                                )
+                                # the path is gone: remove its directory as
+                                # well (order/traj/energy files), otherwise
+                                # every move leaves 5 inodes behind
+                                if self.storage == "dirs":
+                                    self._remove_path_dir(
+                                        load_dir, pn_old_del
+                                    )
                         else:
                             # delete trajectory files
-                            for adress in del_dic["adress"]:
-                                os.remove(adress)
+                            self.pstore.release(
+                                load_dir, pn_old_del, del_dic["adress"]
+                            )
                         # delete txt files
                         if self.config["output"].get("delete_old_all", False):
-                            for txt in ("order.txt", "traj.txt", "energy.txt"):
-                                txt_adress = os.path.join(
-                                    load_dir, pn_old_del, txt
-                                )
-                                if os.path.isfile(txt_adress):
-                                    os.remove(txt_adress)
-                            os.rmdir(
-                                os.path.join(load_dir, pn_old_del, "accepted")
-                            )
-                            os.rmdir(os.path.join(load_dir, pn_old_del))
+                            self.pstore.release_txt(load_dir, pn_old_del)
                         # pop the deleted path.
                         self.pn_olds.pop(pn_old_del)
                     # keep delete list:

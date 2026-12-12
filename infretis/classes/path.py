@@ -473,10 +473,25 @@ def _load_energies_for_path(path: Path, dirname: str) -> None:
 
 def load_paths_from_disk(config: Dict[str, Any]) -> List[Path]:
     """Load paths from disk."""
+    # imported here to avoid a circular import
+    from infretis.classes.packedstore import get_store, storage_mode
+
     load_dir = config["simulation"]["load_dir"]
+    packed = storage_mode(config) == "packed"
     paths = []
     for pnumber in config["current"]["active"]:
-        new_path = load_path(os.path.join(load_dir, str(pnumber)))
+        if packed:
+            store = get_store(load_dir)
+            pdir = os.path.join(load_dir, str(pnumber))
+            if not store.has_path(int(pnumber)) and os.path.isdir(pdir):
+                # initial paths in the classic one-directory-per-path
+                # layout: import them into the store (the directories
+                # are left untouched and can be removed afterwards)
+                logger.info("Importing %s into the packed store", pdir)
+                store.import_dir(pdir, int(pnumber))
+            new_path = store.load(int(pnumber))
+        else:
+            new_path = load_path(os.path.join(load_dir, str(pnumber)))
         status = "re" if "restarted_from" in config["current"] else "ld"
         ### TODO: important for shooting move if 'ld' is set. need a smart way
         ### to remember if status is 'sh' or 'wf' etc. maybe in the toml file.

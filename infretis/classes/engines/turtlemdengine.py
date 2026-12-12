@@ -26,6 +26,7 @@ from turtlemd.system.particles import Particles as TParticles
 from turtlemd.system.system import System as TSystem
 
 from infretis.classes.engines.enginebase import EngineBase
+from infretis.classes.packedstore import read_frame_text
 from infretis.classes.engines.engineparts import (
     convert_snapshot,
     kinetic_energy,
@@ -160,18 +161,23 @@ class TurtleMDEngine(EngineBase):
             idx: The frame number we look for.
             out_file: The file to dump to.
         """
-        for i, snapshot in enumerate(read_xyz_file(traj_file)):
-            if i == idx:
-                box, xyz, vel, names = convert_snapshot(snapshot)
-                if os.path.isfile(out_file):
-                    logger.debug("TurtleMD will overwrite %s", out_file)
-                write_xyz_trajectory(
-                    out_file, xyz, vel, names, box, append=False
-                )
-                return
-        logger.error(
-            "TurtleMD could not extract index %i from %s!", idx, traj_file
-        )
+        # A frame of a xyz trajectory is itself a valid xyz file, so it
+        # is copied verbatim (one seek when the file has a .idx table).
+        try:
+            text = read_frame_text(
+                traj_file, idx, self.particles.npart + 2
+            )
+        except IndexError:
+            logger.error(
+                "TurtleMD could not extract index %i from %s!",
+                idx,
+                traj_file,
+            )
+            return
+        if os.path.isfile(out_file):
+            logger.debug("TurtleMD will overwrite %s", out_file)
+        with open(out_file, "w", encoding="utf-8") as outfile:
+            outfile.write(text)
 
     def _propagate_from(
         self,
