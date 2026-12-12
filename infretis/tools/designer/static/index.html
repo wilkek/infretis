@@ -368,6 +368,16 @@
   body.p-rates .state { cursor:move; }
   .edge text.caption, svg text.caption { font-size:11.5px; fill:#475569; }
   .edge g.lbl { cursor:move; }
+  .edge text.barrier { font-size:11px; fill:#6d28d9; font-weight:500; }
+  /* Rates page, left: units and reference values of the figure */
+  aside.rates-side { display:none; border-right:1px solid var(--line); }
+  body.p-rates aside.rates-side { display:block; }
+  body.p-rates main { grid-template-columns:270px minmax(0, 1fr) var(--rw); }
+  aside.rates-side .pair { display:flex; gap:6px; align-items:center; }
+  aside.rates-side .pair input { width:110px; }
+  aside.rates-side .calc { font-size:12px; color:var(--muted); margin:4px 0 2px; line-height:1.45; }
+  aside.rates-side .calc b { color:var(--ink); font-weight:600; }
+  aside.rates-side button.preset { font-size:12px; padding:2px 8px; }
 </style>
 </head>
 <body>
@@ -401,6 +411,7 @@
 <div id="space-warn" class="infobox" hidden></div>
 <nav id="steps"></nav>
 <main>
+  <aside class="rates-side" id="rates-side"></aside>
   <aside class="left">
     <h3 title="The browser runs on your computer and cannot see the files on the cluster: this list shows them. Drag an entry onto the canvas (structure of a new state), onto a state or the right panel (its structure), onto an engine file line, or double-click it: .toml = settings, lammps.data etc. = engine file, anything else = structure.">Files on the server</h3>
     <div id="files-head" class="hint" style="display:flex;gap:6px;align-items:center"><button id="files-up" title="parent folder">↑</button><span id="files-dir" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span><button id="files-refresh" title="refresh">⟳</button><button id="files-use" title="use the folder shown here as the project folder (loads its system.json)">use this folder</button></div>
@@ -713,7 +724,7 @@ function showPage(p) {
   $("#page-md").classList.toggle("open", p === "md"); $("#page-retis").classList.toggle("open", p === "retis"); $("#page-cv").classList.toggle("open", p === "cv");
   if (p !== "scheme" && mode !== "select") setMode("select");
   if (p === "md") renderMdPage(); else if (p === "retis") renderRetisPage(false); else if (p === "cv") renderCvPage();
-  else { draw(); renderInspector(); if (p === "rates") fitZoom(false); else applyZoom(); }
+  else { if (p === "rates") renderRatesSide(); draw(); renderInspector(); if (p === "rates") fitZoom(false); else applyZoom(); }
   rememberHere();
   if (p === "rates" && !STATE_FE && Object.keys(STATUS || {}).length) refreshStateFE().then(() => { if (PAGE === "rates") { draw(); renderInspector(); fitZoom(false); } });
   renderSteps();
@@ -757,11 +768,35 @@ function sciText(v, err) {
   const e = Math.floor(Math.log10(v) + 1e-12), m = v / Math.pow(10, e), pw = e ? " \u00d7 10" + String(e).replace(/[-0-9]/g, c => SUP[c]) : "";
   return err > 0 ? (pw ? "(" : "") + m.toFixed(2) + " \u00b1 " + (err / Math.pow(10, e)).toFixed(2) + (pw ? ")" : "") + pw : m.toFixed(2) + pw;
 }
-// rate of a run (times a branch share) as the figure shows it, and its unit
+// ---------- units of the Rates page (sys.rates_view, saved with the project): the length of one simulation
+// time unit, the unit the rates are shown per, a reference rate k0 (barriers), the free-energy unit
+const SEC = { s: 1, ms: 1e-3, "\u00b5s": 1e-6, ns: 1e-9, ps: 1e-12, fs: 1e-15 };
+const EUNITS = { kBT: { name: "k_BT", per: null }, "kJ/mol": { name: "kJ/mol", per: 0.0083144626 }, "kcal/mol": { name: "kcal/mol", per: 0.0019872043 }, eV: { name: "eV", per: 8.617333262e-5 }, meV: { name: "meV", per: 8.617333262e-2 } };
+function RV() { return sys.rates_view || {}; }
+function engVal(key) { const st = (sys.engine && sys.engine.settings) || {}; if (st[key] !== undefined && st[key] !== "") return st[key]; const e = ENGINES[sys.engine.class]; const f = e && (e.fields || []).find(x => x.key === key); return f ? f.default : undefined; }
+function simTimeUnit() { const u = { ase: "fs", gromacs: "ps", cp2k: "fs" }[sys.engine.class]; return u || "time units"; }
+// seconds per simulation time unit: known for fs / ps engines, typed in for the others (oxDNA: 3.03 ps)
+function tuSec() { const u = simTimeUnit(); if (SEC[u]) return SEC[u]; const v = RV(), x = parseFloat(v.tu_value); return x > 0 && SEC[v.tu_unit] ? x * SEC[v.tu_unit] : null; }
+// factor from "per simulation time unit" to the unit shown, and its name
+function rateOut() { const ts = tuSec(), d = RV().per || "s"; return ts && d !== "sim" && SEC[d] ? { f: SEC[d] / ts, unit: d, phys: true } : { f: 1, unit: simTimeUnit(), phys: false }; }
+function unitInv(u) { return u + "\u207b\u00b9"; }
+// temperature of the runs in K (oxDNA: reduced T x 3000 K), or the one typed in
+function tempK() { const v = parseFloat(RV().T); if (v > 0) return v; const t = parseFloat(engVal("temperature")); if (!(t > 0)) return null; return isOxdna() && t < 2 ? t * 3000 : t; }
+function eOut() { const u = EUNITS[RV().e_unit || "kBT"] || EUNITS.kBT, T = tempK(); return u.per && T ? { f: u.per * T, name: u.name } : { f: 1, name: "k_BT" }; }
+// k0 in "per simulation time unit" (null: not given or not convertible)
+function k0Sim() { const v = RV(), k = parseFloat(v.k0); if (!(k > 0)) return null; const u = v.k0_unit || "s"; if (u === "sim") return k; const ts = tuSec(); return ts && SEC[u] ? k * ts / SEC[u] : null; }
+// rate of a run (times a branch share) as the figure shows it, its unit and (with k0) its barrier
 function figRate(info, share = 1) {
   const r = info && info.rate; if (!r) return null;
-  const v = (r.per_time !== undefined ? r.per_time : r.per_phase_point) * share, re = +r.rel_err;
-  return { text: "k = " + sciText(v, re > 0 ? v * re : 0), unit: r.per_time !== undefined ? r.time_unit : "phase point" };
+  const re = +r.rel_err;
+  if (r.per_time === undefined) { const v = r.per_phase_point * share; return { text: "k = " + sciText(v, re > 0 ? v * re : 0), unit: "phase point" }; }
+  const c = rateOut(), v = r.per_time * share * c.f, out = { text: "k = " + sciText(v, re > 0 ? v * re : 0), unit: c.unit };
+  const k0 = k0Sim();
+  if (k0 && RV().barriers !== false) {   // effective barrier: dF = -k_BT ln(k / k0); its error = the relative error of k
+    const e = eOut(), b = -Math.log(r.per_time * share / k0) * e.f, be = re > 0 ? re * e.f : 0;
+    out.barrier = "\u0394F\u2021 = " + b.toFixed(2) + (be ? " \u00b1 " + be.toFixed(2) : "") + " " + e.name;
+  }
+  return out;
 }
 function rateText(info) {
   if (!info || !info.exists) return "";
@@ -900,7 +935,7 @@ function draw() {
       if (PAGE === "rates") {
         const share = targets.length > 1 ? (fwd && fwd.end_states && fwd.end_states.weighted_fractions ? fwd.end_states.weighted_fractions[tgt.name] : null) : 1;
         const fr = !why && fwd && fwd.rate && share !== null && share !== undefined ? figRate(fwd, share) : null;
-        if (fr) { lines.push({ text: fr.text, cls: "rate" }); RATE_UNITS.add(fr.unit); }
+        if (fr) { lines.push({ text: fr.text, cls: "rate" }); if (fr.barrier) lines.push({ text: fr.barrier, cls: "barrier" }); RATE_UNITS.add(fr.unit); }
         else { g.classList.add("norate"); lines.push(why ? { text: why[0], cls: "rate " + (why[1] || "") } : { text: fwd && fwd.rate ? "share unknown" : (rateText(fwd) || "no rate yet"), cls: "rate pending" }); }
         sideText(g, path, multi ? 0.6 : 0.5, lines, -4, t.id + "/" + k);
         return;
@@ -965,8 +1000,11 @@ function richText(t, str) {
 function drawCaption() {
   const b = drawingBox(); if (!b) return;
   const parts = [];
-  if (RATE_UNITS.size) parts.push("rate constants k per " + [...RATE_UNITS].map(u => u.replace(/units$/, "unit")).join(" / "));
-  if (STATE_FE && STATE_FE.groups) parts.push("free energies F in k_BT" + (STATE_FE.complete ? "" : " (* from an incomplete network)"));
+  if (RATE_UNITS.size) parts.push("rate constants k in " + [...RATE_UNITS].map(u => SEC[u] ? unitInv(u) : "1/" + u.replace(/units$/, "unit")).join(" / "));
+  const eu = eOut(), T = tempK();
+  if (STATE_FE && STATE_FE.groups) parts.push("free energies F in " + eu.name + (STATE_FE.complete ? "" : " (* from an incomplete network)"));
+  if (k0Sim() && RV().barriers !== false) parts.push("\u0394F\u2021 = \u2212k_BT ln(k/k\u2080), k\u2080 = " + sciText(+RV().k0, 0) + " " + (RV().k0_unit === "sim" ? "1/time unit" : unitInv(RV().k0_unit || "s")));
+  if (T && (eu.name !== "k_BT" || k0Sim())) parts.push("T = " + (+T.toFixed(1)) + " K");
   if (!parts.length) return;
   const t = document.createElementNS(svgNS, "text"); t.setAttribute("class", "caption"); t.setAttribute("x", b.x0); t.setAttribute("y", b.y1 + 26);
   richText(t, parts.join("; ") + "; \u00b1 error estimate of the run");
@@ -1752,7 +1790,7 @@ $("#btn-md").onclick = async () => {
   } catch (e) { log(e.message, "bad"); }
   busy(false); await refreshAll(); renderInspector();
 };
-$("#btn-load").onclick = async () => { SAVE_DIR = null; busy(true, "loading"); try { const r = await api("/api/system?workdir=" + encodeURIComponent($("#workdir").value)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); STATUS_KNOWN = false; VIEW_X = 0; VIEW_Y = 0; markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("loaded " + r.workdir + " — type a new project name to continue in a new folder (everything is kept)", "ok"); workdirInfo(); await refreshAll(); if (PAGE === "rates") fitZoom(false); else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); };
+$("#btn-load").onclick = async () => { SAVE_DIR = null; busy(true, "loading"); try { const r = await api("/api/system?workdir=" + encodeURIComponent($("#workdir").value)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); STATUS_KNOWN = false; VIEW_X = 0; VIEW_Y = 0; markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("loaded " + r.workdir + " — type a new project name to continue in a new folder (everything is kept)", "ok"); workdirInfo(); await refreshAll(); if (PAGE === "rates") { renderRatesSide(); draw(); renderInspector(); fitZoom(false); } else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); };
 $("#btn-auto").onclick = async () => { sync(); busy(true, "detecting order parameters"); try { const r = await api("/api/auto", { system: sys }); sys = r.system; resetUndo(); log("order parameters chosen for " + r.chosen.length + " transitions", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); draw(); renderInspector(); };
 $("#btn-generate").onclick = async () => { if (!needName()) return; sync(); busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; markSaved(sys.workdir || $("#workdir").value); log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
 $("#btn-submit").onclick = async () => {
@@ -2130,10 +2168,47 @@ function scriptBox(pg, target, active) {
 }
 function logBox(name, tail, open) { if (!tail) return el("span", {}); const d = el("details", open ? { open: "" } : {}, el("summary", { class: "hint" }, "end of " + name), el("pre", { class: "log" }, tail)); return d; }
 // the rates page: the drawing (read-only) with the rates; this panel lists them
+// the left panel of the Rates page: time step, rate unit, k0, free-energy unit
+function renderRatesSide() {
+  const box = $("#rates-side"); if (!box) return; box.innerHTML = "";
+  const v = RV(), set = (k, val) => { sys.rates_view = Object.assign({}, sys.rates_view, { [k]: val }); if (val === "" || val === undefined) delete sys.rates_view[k]; redrawRates(); };
+  const sel = (opts, cur, on) => { const x = el("select", { onchange: () => on(x.value) }); opts.forEach(([val, txt]) => { const o = el("option", { value: val }, txt); if (val === cur) { o.selected = true; o.setAttribute("selected", ""); } x.append(o); }); return x; };
+  const num = (cur, ph, on) => { const x = el("input", { type: "text", value: cur === undefined ? "" : String(cur), placeholder: ph }); x.onchange = () => { const t = x.value.trim(); if (t && !(parseFloat(t) > 0)) { log("a positive number please", "bad"); x.value = cur === undefined ? "" : String(cur); return; } on(t); }; return x; };
+  const su = simTimeUnit(), ts = tuSec(), units = Object.keys(SEC);
+  // time step
+  box.append(el("h3", {}, "Time"));
+  const dtv = parseFloat(engVal("timestep")), sub = parseFloat(engVal("subcycles")), dt = dtv * sub;
+  if (!SEC[su]) {
+    box.append(el("label", { class: "f" }, "1 simulation time unit is", el("div", { class: "pair" }, num(v.tu_value, isOxdna() ? "3.03" : "length", x => set("tu_value", x)), sel(units.map(u => [u, u]), v.tu_unit || "ps", x => set("tu_unit", x))),
+      el("span", {}, isOxdna() ? "oxDNA: 1 time unit \u2248 3.03 ps (from its length, mass and energy units)" : "the engine's time unit in physical time")));
+    if (isOxdna()) box.append(el("button", { class: "preset", onclick: () => { sys.rates_view = Object.assign({}, sys.rates_view, { tu_value: "3.03", tu_unit: "ps" }); redrawRates(); } }, "use oxDNA: 3.03 ps"));
+  } else box.append(el("div", { class: "calc" }, "The engine counts time in " + su + "."));
+  const phys = x => { if (!ts) return ""; const sec = x * ts; const u = units.find(k => sec >= SEC[k]) || "fs"; return " = " + (+(sec / SEC[u]).toPrecision(3)) + " " + u; };
+  box.append(isFinite(dt) ? el("div", { class: "calc" }, "time step " + dtv + " \u00d7 " + sub + " subcycles = ", el("b", {}, (+dt.toPrecision(4)) + " " + su + phys(dt)), " per phase point (one point on a path)") : el("div", { class: "calc" }, "time step: not set"));
+  box.append(el("label", { class: "f" }, "Show the rates per", sel([["s", "second (s\u207b\u00b9)"], ["ms", "ms (ms\u207b\u00b9)"], ["\u00b5s", "\u00b5s (\u00b5s\u207b\u00b9)"], ["ns", "ns (ns\u207b\u00b9)"], ["ps", "ps (ps\u207b\u00b9)"], ["fs", "fs (fs\u207b\u00b9)"], ["sim", "simulation time unit"]], v.per || "s", x => set("per", x)),
+    el("span", {}, ts ? "" : "needs the length of the time unit above")));
+  // free-energy unit
+  box.append(el("h3", {}, "Free energy"));
+  const T = tempK(), Teng = parseFloat(engVal("temperature"));
+  box.append(el("label", { class: "f" }, "Unit", sel(Object.entries(EUNITS).map(([k, u]) => [k, u.name]), v.e_unit || "kBT", x => set("e_unit", x))));
+  box.append(el("label", { class: "f" }, "Temperature of the runs (K)", num(v.T, T ? String(+T.toFixed(2)) : "K", x => set("T", x)),
+    el("span", {}, (isOxdna() && Teng > 0 ? "from the engine: T = " + Teng + " (oxDNA units) \u00d7 3000 K" : Teng > 0 ? "from the engine: " + Teng + " K" : "not in the engine settings: type it") + "; type a value to override")));
+  if (T) { const kT = EUNITS[v.e_unit || "kBT"]; box.append(el("div", { class: "calc" }, "k_BT = " + [["kJ/mol", 0.0083144626], ["kcal/mol", 0.0019872043], ["meV", 8.617333262e-2]].map(([n, f]) => (f * T).toFixed(3) + " " + n).join(" = "))); }
+  // reference rate
+  box.append(el("h3", {}, "Reference rate k\u2080"));
+  box.append(el("div", { class: "calc" }, "From an experiment or a prefactor (e.g. k_BT/h). With it every arrow shows an effective barrier \u0394F\u2021 = \u2212k_BT ln(k/k\u2080)."));
+  box.append(el("label", { class: "f" }, "k\u2080", el("div", { class: "pair" }, num(v.k0, "e.g. 1e6", x => set("k0", x)), sel(units.map(u => [u, unitInv(u)]).concat([["sim", "1/time unit"]]), v.k0_unit || "s", x => set("k0_unit", x)))));
+  if (T) box.append(el("button", { class: "preset", onclick: () => { sys.rates_view = Object.assign({}, sys.rates_view, { k0: (1.380649e-23 * T / 6.62607015e-34).toExponential(3), k0_unit: "s" }); redrawRates(); } }, "use k_BT/h = " + (1.380649e-23 * T / 6.62607015e-34).toExponential(2) + " s\u207b\u00b9"));
+  if (v.k0 && !k0Sim()) box.append(el("div", { class: "calc", style: "color:var(--warn)" }, "k\u2080 in physical units needs the length of the simulation time unit (above)."));
+  const cb = el("input", { type: "checkbox" }); cb.checked = v.barriers !== false; cb.onchange = () => set("barriers", cb.checked ? undefined : false);
+  box.append(el("label", { class: "f", style: "display:flex;gap:6px;align-items:center" }, cb, "show the barriers on the arrows"));
+}
+function redrawRates() { renderRatesSide(); if (PAGE !== "rates") return; draw(); renderInspector(); fitZoom(false); }
+function panelRate(v) { const fr = figRate(v); if (!fr) return rateText(v); return fr.text.replace(/^k = /, "") + " " + (SEC[fr.unit] ? unitInv(fr.unit) : "/" + fr.unit) ; }
 function renderRatesPanel(box) {
   box.innerHTML = ""; box.append(el("h3", {}, "Rates"), el("div", { class: "hint" }, "A figure of the rate network. Drag the states and the rate boxes to arrange it (Ctrl+A: everything at once; double-click a box: back next to its arrow); nothing can be deleted here. Click an arrow for its RETIS page, a state for its MD page. Without a rate the arrow is dashed and says why. Fit (bottom right) shows the whole figure."));
   const tb = el("table", {}, el("tr", {}, el("th", {}, "run"), el("th", {}, "rate / state")));
-  sys.transitions.forEach(t => { const v = RATES[t.id], note = arrowNote(t, v); tb.append(el("tr", {}, el("td", {}, el("span", { class: "dot " + (v ? runDot(v, t) : (t.exclude ? "off" : "")) }), " " + runName(t)), el("td", { class: note && note[1] === "bad" ? "bad" : "" }, note ? note[0] : v ? (v.rate ? rateText(v) : runState(v)) : "not generated"))); });
+  sys.transitions.forEach(t => { const v = RATES[t.id], note = arrowNote(t, v); tb.append(el("tr", {}, el("td", {}, el("span", { class: "dot " + (v ? runDot(v, t) : (t.exclude ? "off" : "")) }), " " + runName(t)), el("td", { class: note && note[1] === "bad" ? "bad" : "" }, note ? note[0] : v ? (v.rate ? panelRate(v) : runState(v)) : "not generated"))); });
   box.append(tb);
   if (Object.keys(STATUS || {}).length) box.append(el("div", { class: "row" }, analyseAllButton()));
   box.append(freeEnergyCard());
@@ -2265,7 +2340,8 @@ function stateF(name) {
   if (!STATE_FE || !STATE_FE.groups) return "";
   const g = STATE_FE.groups.find(x => x.states.includes(name));
   if (!g) return "F: needs more rates";
-  return "F = " + fF(g.F[name], g.F_err && g.F_err[name]) + " k_BT" + (STATE_FE.complete ? "" : " *");
+  const e = eOut(), f = x => x === null || x === undefined ? x : x * e.f;
+  return "F = " + fF(f(g.F[name]), g.F_err && f(g.F_err[name])) + " " + e.name + (STATE_FE.complete ? "" : " *");
 }
 function freeEnergyCard() {
   const box = el("div", { class: "fecard" }, el("h3", {}, "Free energy of the states"));
@@ -2273,9 +2349,10 @@ function freeEnergyCard() {
   if (!fe) { box.append(el("div", { class: "hint" }, Object.keys(STATUS || {}).length ? "computing…" : "appears once runs have rates")); return box; }
   if (fe.error) { box.append(el("div", { class: "bad" }, fe.error)); return box; }
   if (fe.note) { box.append(el("div", { class: "hint" }, fe.note)); return box; }
+  const eu = eOut(), ec = x => x === null || x === undefined ? x : x * eu.f;   // the unit picked on the left
   const groupTable = g => {
-    const tb = el("table", {}, el("tr", {}, el("th", {}, "state"), el("th", {}, "F (k_BT)"), el("th", {}, "population")));
-    [...g.states].sort((a, b) => g.F[a] - g.F[b]).forEach(n => tb.append(el("tr", {}, el("td", {}, shownByName(n)), el("td", { class: "num" }, fF(g.F[n], g.F_err && g.F_err[n])), el("td", { class: "num" }, fP(g.populations[n])))));
+    const tb = el("table", {}, el("tr", {}, el("th", {}, "state"), el("th", {}, "F (" + eu.name + ")"), el("th", {}, "population")));
+    [...g.states].sort((a, b) => g.F[a] - g.F[b]).forEach(n => tb.append(el("tr", {}, el("td", {}, shownByName(n)), el("td", { class: "num" }, fF(ec(g.F[n]), g.F_err && ec(g.F_err[n]))), el("td", { class: "num" }, fP(g.populations[n])))));
     return tb;
   };
   if (fe.complete) {
@@ -2291,8 +2368,8 @@ function freeEnergyCard() {
     (fe.isolated || []).forEach(n => box.append(el("div", { class: "hint" }, el("b", {}, n), ": " + (!into.has(n) && !outof.has(n) ? "no rate into or out of it yet" : !into.has(n) ? "rates out of it, but none into it yet" : "rates into it, but none out of it yet"))));
   }
   if ((fe.pairs || []).length && (fe.complete || fe.groups.some(g => g.states.length > 2))) {
-    const tb = el("table", {}, el("tr", {}, el("th", {}, "pair alone"), el("th", {}, "ΔF (k_BT)")));
-    fe.pairs.forEach(p => tb.append(el("tr", {}, el("td", {}, "F(" + p.b + ") − F(" + p.a + ")"), el("td", { class: "num" }, fF(p.dF, p.dF_err)))));
+    const tb = el("table", {}, el("tr", {}, el("th", {}, "pair alone"), el("th", {}, "ΔF (" + eu.name + ")")));
+    fe.pairs.forEach(p => tb.append(el("tr", {}, el("td", {}, "F(" + shownByName(p.b) + ") − F(" + shownByName(p.a) + ")"), el("td", { class: "num" }, fF(ec(p.dF), ec(p.dF_err))))));
     box.append(el("div", { class: "hint" }, "Each pair alone, ΔF = −k_BT ln(k_ab / k_ba); differs from the network when other paths between the two states matter:"), tb);
   }
   if ((fe.missing || []).length) {
