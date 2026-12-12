@@ -1,0 +1,267 @@
+"""Tests of the designer modules of the roadmap: modules, prefs, network, arrhenius, outsource."""
+
+import os
+
+import numpy as np
+import pytest
+
+from infretis.tools.designer import arrhenius as A
+from infretis.tools.designer import modules as M
+from infretis.tools.designer import network as N
+from infretis.tools.designer import outsource as O
+from infretis.tools.designer import prefs as P
+
+
+@pytest.fixture(autouse=True)
+def _prefs(tmp_path, monkeypatch):
+    monkeypatch.setenv("INFRETISSIMO_PREFS", str(tmp_path / "prefs"))
+
+
+# ------------------------------------------------------------------ modules
+
+def test_modules_requires_and_pages():
+    sys_ = {}
+    assert M.pages(sys_) == ["scheme", "md", "retis", "rates"]
+    M.set_modules(sys_, ["predictive"])
+    assert sys_["modules"] == ["cv", "predictive"]          # required module switched on along
+    assert M.pages(sys_) == ["scheme", "md", "retis", "cv", "predictive", "rates"]
+    assert M.check(["predictive"]) == {"predictive": "needs CVs + free energy"}
+    with pytest.raises(ValueError):
+        M.set_modules(sys_, ["nonsense"])
+    d = {x["id"]: x for x in M.describe(sys_)}
+    assert d["cv"]["enabled"] and not d["temperature"]["enabled"]
+
+
+# ------------------------------------------------------------------ prefs
+
+def _project(path):
+    path.mkdir(parents=True)
+    (path / "system.json").write_text("{}")
+    return str(path)
+
+
+def test_prefs_start_rules(tmp_path):
+    assert P.start_project()["reason"] == "first start"
+    a = _project(tmp_path / "a")
+    b = _project(tmp_path / "b")
+    P.remember(a, page="retis", selection={"run": "A_to_B", "T": None})
+    P.remember(b, page="md")
+    s = P.start_project()
+    assert s["project"] == b and s["page"] == "md"
+    s = P.start_project(explicit=a)                          # infretissimo play inside a project
+    assert s["project"] == a and s["page"] == "retis" and s["selection"] == {"run": "A_to_B"}
+    assert P.start_project(explicit=str(tmp_path))["project"] == b    # not a project: ignored
+    os.remove(os.path.join(b, "system.json"))
+    s = P.start_project()
+    assert s["project"] is None and "gone" in s["reason"]
+    assert [r["exists"] for r in P.recent()] == [False, True]
+    with pytest.raises(ValueError):
+        P.remember(a, page="nope")
+
+
+def test_prefs_broken_file_and_settings(tmp_path):
+    os.makedirs(P.prefs_dir(), exist_ok=True)
+    with open(P.prefs_file(), "w") as fh:
+        fh.write("{broken")
+    assert P.load() == {"last": None, "projects": {}, "settings": {}}
+    P.set_setting("outsource_parent", "/x")
+    assert P.setting("outsource_parent") == "/x"
+    assert P.load()["settings"] == {"outsource_parent": "/x"}
+
+
+# ------------------------------------------------------------------ network
+
+def _chain(k1, k2, b=1.0):
+    st = ["a", "b"]
+    ed = [{"source": "a", "target": "b", "rate": k1, "dr": [[b]]}, {"source": "a", "target": "b", "rate": k2, "dr": [[-b]]},
+          {"source": "b", "target": "a", "rate": k2, "dr": [[b]]}, {"source": "b", "target": "a", "rate": k1, "dr": [[-b]]}]
+    return st, ed
+
+
+def test_chain_exact_vs_population_weighted():
+    st, ed = _chain(3.0, 1.0)
+    d = N.diffusion(st, ed)
+    assert d["D"][0, 0] == pytest.approx(2 * 3 * 1 / 4)      # 2 k1 k2 b² / (k1 + k2)  (SI)
+    assert d["D_pw"][0, 0] == pytest.approx(2.0)              # (k1 + k2) b² / 2
+    assert np.allclose(d["drift"], 0)
+
+
+def test_diffusion_matches_eigenvalue_random_biased_network():
+    rng = np.random.default_rng(1)
+    st = list("ABCD")
+    ed = [{"source": s, "target": t, "rate": rng.uniform(0.5, 2), "dr": rng.normal(size=(rng.integers(1, 4), 3)).tolist()}
+          for s in st for t in st for _ in range(2)]
+    d = N.diffusion(st, ed)
+    assert np.abs(d["drift"]).max() > 0.1
+    assert np.allclose(d["D"], N.diffusion_numeric(st, ed, h=1e-4), atol=1e-5)
+
+
+def test_cubic_vacancy_loops_only():
+    # one site class, 12 equivalent neighbours (fcc-like halide sublattice of cubic CsPbX3): D = k a²/... per axis
+    a = 1.0
+    vecs = [[s1 * a / 2, s2 * a / 2, 0] for s1 in (1, -1) for s2 in (1, -1)]
+    vecs += [[s1 * a / 2, 0, s2 * a / 2] for s1 in (1, -1) for s2 in (1, -1)]
+    vecs += [[0, s1 * a / 2, s2 * a / 2] for s1 in (1, -1) for s2 in (1, -1)]
+    k = 12.0
+    res = N.analyse(["V"], [{"source": "V", "target": "V", "rate": k, "dr": vecs}])
+    assert res["populations"] == {"V": 1.0}
+    D = np.array(res["D"])
+    assert np.allclose(D, np.eye(3) * k * (8 * (a / 2) ** 2) / 12 / 2)   # ½ Σ k/12 Δr_x² over 8 vectors with x ≠ 0
+    assert np.allclose(D, res["D_pw"])
+
+
+def test_populations_detailed_balance_mfpt():
+    st = ["A", "B", "C"]
+    E = {"A": 0.0, "B": 1.0, "C": 0.5}
+    ed = []
+    for s in st:
+        for t in st:
+            if s != t:
+                ed.append({"source": s, "target": t, "rate": np.exp(-(max(E[s], E[t]) + 2 - E[s]))})
+    res = N.analyse(st, ed, kT=1.0)
+    p = np.array([res["populations"][s] for s in st])
+    assert np.allclose(p, np.exp(-np.array([E[s] for s in st])) / np.exp(-np.array([E[s] for s in st])).sum())
+    assert res["free_energy"]["B"] == pytest.approx(1.0)
+    assert all(abs(x["flux_ratio"] - 1) < 1e-10 for x in res["detailed_balance"])
+    K = N.generator(st, ed)
+    tau = N.mfpt(K, [2])
+    assert tau[2] == 0 and tau[0] > 0
+    # two-state check: MFPT = 1/k
+    K2 = N.generator(["x", "y"], [{"source": "x", "target": "y", "rate": 4.0}, {"source": "y", "target": "x", "rate": 1.0}])
+    assert N.mfpt(K2, [1])[0] == pytest.approx(0.25)
+
+
+def test_disconnected_network_reported():
+    res = N.analyse(["A", "B", "C"], [{"source": "A", "target": "B", "rate": 1.0}, {"source": "B", "target": "A", "rate": 1.0}])
+    assert "problem" in res and len(res["components"]) == 2
+    with pytest.raises(ValueError):
+        N.analyse(["A"], [{"source": "A", "target": "X", "rate": 1.0}])
+
+
+def test_bootstrap_errors():
+    st, ed = _chain(3.0, 1.0)
+    for e in ed:
+        e["sigma"] = 0.1 * e["rate"]
+    b = N.bootstrap(st, ed, n=200)
+    assert 0 < b["D"][0][0] < 0.5
+    assert N.tensor_summary(np.diag([1.0, 3.0, 4.0]))["z_over_xy"] == pytest.approx(2.0)
+
+
+# ------------------------------------------------------------------ arrhenius
+
+def test_arrhenius_recovers_parameters():
+    T = np.array([275, 288, 300, 313, 325.0])
+    Ea, k0 = 0.25, 1e13
+    k = k0 * np.exp(-Ea / (A.KB * T))
+    f = A.fit(T, k, sigma=0.05 * k)
+    assert f["Ea"] == pytest.approx(Ea, rel=1e-8) and f["k0"] == pytest.approx(k0, rel=1e-6)
+    assert f["r2"] == pytest.approx(1.0)
+    p = A.predict(f, 600.0)
+    assert p["extrapolated"] and p["k"] == pytest.approx(k0 * np.exp(-Ea / (A.KB * 600)), rel=1e-6)
+    assert p["k_lo"] < p["k"] < p["k_hi"]
+    # noisy data: errors of the right size
+    rng = np.random.default_rng(0)
+    kn = k * np.exp(rng.normal(0, 0.1, len(T)))
+    fn = A.fit(T, kn, sigma=0.1 * kn)
+    assert abs(fn["Ea"] - Ea) < 4 * fn["Ea_err"]
+    fu = A.fit(T, kn)                       # unweighted: error from the scatter
+    assert np.isfinite(fu["Ea_err"]) and not fu["weighted"]
+    with pytest.raises(ValueError):
+        A.fit([300, 300], [1, 2])
+
+
+def test_branching():
+    pool = A.branching_pooled([0.5, 0.6], [0.1, 0.1])
+    assert pool["pi"] == pytest.approx(0.55)
+    T = np.array([340, 350, 360, 370, 380.0])
+    pi = 1 / (1 + np.exp(-(0.3 - 0.05 / (A.KB * T))))
+    f = A.branching_fit(T, pi, sigma=np.full(5, 0.02))
+    assert f["dE"] == pytest.approx(0.05, rel=1e-6)
+
+
+# ------------------------------------------------------------------ outsource
+
+def _no_jobs(_):
+    return []
+
+
+def _make_project(tmp_path, failed=False):
+    proj = tmp_path / "home" / "proj"
+    (proj / "transitions" / "A_to_B" / "load").mkdir(parents=True)
+    (proj / "md" / "A").mkdir(parents=True)
+    (proj / "system.json").write_text("{}")
+    (proj / "transitions" / "A_to_B" / "load" / "traj.txt").write_text("x" * 1000)
+    os.symlink("A_to_B", proj / "transitions" / "alias")
+    if failed:
+        (proj / "transitions_failed" / "old").mkdir(parents=True)
+    return proj
+
+
+@pytest.mark.parametrize("force_copy", [False, True])
+@pytest.mark.parametrize("failed", [False, True])
+def test_outsource_only_runs_and_back(tmp_path, monkeypatch, force_copy, failed):
+    proj = _make_project(tmp_path, failed)
+    target = tmp_path / "big" / "proj_runs"
+    monkeypatch.setattr(O, "MARGIN_BYTES", 0)
+    assert O.suggestion(str(proj)) == ""
+    pl = O.plan(str(proj), str(target), jobs_fn=_no_jobs)
+    assert pl["problems"] == []
+    assert [m["dir"] for m in pl["moves"]] == ["transitions", "transitions_failed"]
+    assert pl["moves"][1]["create"] is (not failed)
+    res = O.outsource(str(proj), str(target), jobs_fn=_no_jobs, force_copy=force_copy)
+    assert res["moved"][0]["how"] == ("copy" if force_copy else "rename")
+    # only the runs moved: the project folder, system.json and md/ stay
+    assert not proj.is_symlink() and (proj / "system.json").is_file() and not (proj / "md").is_symlink()
+    for d in ("transitions", "transitions_failed"):
+        assert (proj / d).is_symlink() and os.path.realpath(proj / d) == str(target / d)
+    assert (proj / "transitions" / "A_to_B" / "load" / "traj.txt").read_text() == "x" * 1000
+    assert os.path.islink(target / "transitions" / "alias")
+    # putting a run aside stays a rename on the target storage
+    os.rename(proj / "transitions" / "A_to_B", proj / "transitions_failed" / "A_to_B_1")
+    assert (target / "transitions_failed" / "A_to_B_1" / "load" / "traj.txt").exists()
+    st = O.status(str(proj))
+    assert st["outsourced"] and st["target"] == str(target)
+    assert O.suggestion(str(proj)) == str(tmp_path / "big" / "proj")
+    assert "already" in " ".join(O.plan(str(proj), str(target), jobs_fn=_no_jobs)["problems"])
+    assert "already" in " ".join(O.plan(str(proj), str(tmp_path / "other"), jobs_fn=_no_jobs)["problems"])
+    O.bring_back(str(proj), jobs_fn=_no_jobs, force_copy=force_copy)
+    for d in ("transitions", "transitions_failed"):
+        assert (proj / d).is_dir() and not (proj / d).is_symlink()
+    assert (proj / "transitions_failed" / "A_to_B_1" / "load" / "traj.txt").exists()
+    assert not target.exists()                       # emptied outsource folder removed
+
+
+def test_outsource_moves_cwd(tmp_path, monkeypatch):
+    proj = _make_project(tmp_path)
+    target = tmp_path / "big" / "runs"
+    monkeypatch.setattr(O, "MARGIN_BYTES", 0)
+    monkeypatch.chdir(proj / "transitions" / "A_to_B")
+    O.outsource(str(proj), str(target), jobs_fn=_no_jobs, force_copy=True)
+    assert os.path.realpath(os.getcwd()) == str(target / "transitions" / "A_to_B")
+
+
+def test_outsource_refuses(tmp_path, monkeypatch):
+    proj = _make_project(tmp_path)
+    target = tmp_path / "big" / "runs"
+    p = lambda t, **kw: " ".join(O.plan(str(proj), t, jobs_fn=kw.get("jobs_fn", _no_jobs))["problems"])
+    assert "enter the folder" in p("")
+    assert "absolute" in p("relative/path")
+    assert "inside the project" in p(str(proj / "md" / "x"))
+    assert "SLURM" in p(str(target), jobs_fn=lambda q: [{"job": "42", "name": "x", "state": "RUNNING", "workdir": q}])
+    (target / "transitions").mkdir(parents=True)
+    assert "exists already" in p(str(target))
+    assert "not a designer project" in " ".join(O.plan(str(tmp_path), str(target), jobs_fn=_no_jobs)["problems"])
+    monkeypatch.setattr(O, "space", lambda q: {"path": q, "free": 10, "total": 100, "inodes_total": 0, "inodes_free": 0})
+    assert "not enough room" in p(str(tmp_path / "big" / "runs2"))
+    with pytest.raises(ValueError):
+        O.outsource(str(proj), str(tmp_path / "big" / "runs2"), jobs_fn=_no_jobs)
+    assert not (proj / "transitions").is_symlink()
+    with pytest.raises(ValueError):
+        O.bring_back(str(proj), jobs_fn=_no_jobs)
+
+
+def test_space_warning(monkeypatch, tmp_path):
+    monkeypatch.setattr(O, "space", lambda p: {"free": 1 << 30, "total": 200 << 30, "inodes_total": 100, "inodes_free": 50})
+    assert "nearly full" in O.warning(str(tmp_path))
+    monkeypatch.setattr(O, "space", lambda p: {"free": 100 << 30, "total": 200 << 30, "inodes_total": 100, "inodes_free": 50})
+    assert O.warning(str(tmp_path)) == ""
