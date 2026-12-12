@@ -59,14 +59,16 @@ storage keeps the same information in a handful of append-only files:
 ```toml
 [output]
 storage = "packed"        # default: "dirs" (one directory per path)
-chunk_size = 1073741824   # bytes per trajectory chunk file (default 1 GiB)
+chunk_size = 268435456    # a new chunk file starts after this size (default 256 MiB)
+compact_below = 0.5       # compact a chunk whose live frames are below this fraction (0: never)
+compact_max_copy = 536870912  # bytes copied at most per compaction (default 512 MiB)
 ```
 
 The load directory then contains
 
 | file | content |
 |---|---|
-| `index.txt` | commit log: one `P` line per stored path, `R` lines for released frames, `A` lines for aliases |
+| `index.txt` | commit log: one `P` line per stored path, `R` lines for released frames, `A` lines for aliases, `M` lines for paths whose frames compaction copied |
 | `order.txt`, `energy.txt`, `traj.txt` | the per-path blocks of all paths, concatenated (same format as the per-path files) |
 | `traj_000000.lammpstrj` (or `.xyz`) | trajectory chunk: the frames of the stored paths, verbatim, i.e. a valid multi-frame trajectory |
 | `traj_000000.idx` | byte offset and length of every frame of the chunk |
@@ -86,7 +88,20 @@ Properties:
   copied or moved. Chunk files are deleted when no live path references them
   anymore (`delete_old`). The number of files is therefore bounded by the
   number of chunks still referenced by live paths, independent of the length
-  of the run.
+  of the run. A new chunk starts only between two paths, so a path longer
+  than `chunk_size` is still one contiguous range of one (larger) chunk.
+* Compaction: a chunk is deleted only once every path with frames in it is
+  released, so one long-lived path would keep a whole chunk of released
+  frames on disk. After the releases of a move, and at every start (and so
+  at every infinit round), a chunk whose live frames take less than
+  `compact_below` of it is compacted: its live frames are copied to the end
+  of the current chunk, the paths that used them get a new `traj.txt` block
+  and an `M` line, and the old chunk is deleted. Chunks used by a path that
+  is out at a worker wait until it is back; at most `compact_max_copy` bytes
+  are copied at a time (512 MiB take about 1.5 s on a cluster file system,
+  in the scheduler only, the workers go on). A compaction cut off at any
+  point leaves a consistent store: before its `M` lines the copied frames
+  are truncated away, after them the old chunk is removed on opening.
 * Shooting points are read with one seek through the `.idx` table instead of
   parsing the file from the start.
 * Initial paths in the classic layout (`load/0`, `load/1`, ...) are imported
@@ -131,10 +146,20 @@ The MD engine itself (LAMMPS, GROMACS, ...) is the cluster's own; name it in the
 the `env_line` setting (e.g. `module load ...`), which is put into every job script.
 
 ```
-infretis-designer --workdir my_system --port 8765
-# on a cluster: ssh -L 8765:localhost:8765 <login node>, then open
-# http://localhost:8765 in your own browser
+infretissimo play --workdir my_system      # ♪ starts it (= start): in the background, also after the terminal is closed
+infretissimo status                        # running? where, and how to open it
+infretissimo fine                          # ends it (= stop); the SLURM jobs of the runs go on without it
+infretissimo encore                        # once more (= restart), e.g. after a code update
+infretissimo log                           # the last lines of its log
+# then open http://localhost:8765 in your own browser; on a cluster first, on your computer:
+#   ssh -L 8765:localhost:8765 <login node>      (VS Code remote forwards the port by itself)
+# --port N for another port; without a command (infretissimo --workdir my_system) it runs in the
+# terminal until Ctrl+C
 ```
+
+`start` notes the process, machine and port in `~/.infretis_designer/server-<port>.json`: a second
+`start` finds the running server, and on another login node `start` / `stop` say where it runs instead
+of starting a second one on the same project.
 
 Workflow on the page:
 
@@ -382,6 +407,28 @@ Workflow on the page:
    anew with its skip kept; Run MD runs it again; runs that have started
    keep their interfaces). The RETIS sheet of a run has the same two
    Regenerate buttons for that run alone, and ▶ Start / ▶ Restart.
+
+   **λ_B, λ cap and the setup rounds (infinit, after every short round).**
+   *λ cap* (`interface_cap`, default *auto*): set at λ₉₀, the lowest λ
+   from which ≥ 90 % of the paths go on to λ_B (none while no path has
+   reached λ_B); a number fixes it, *none* switches it off. *λ_B check*:
+   when the paths that reach λ_B are not committed (P_cross still falls
+   steeply at λ_B), infinit moves λ_B further into B for the next round
+   (setting "Move λ_B ...", default yes): one step, to the next low
+   quantile (0.1, 0.5, 1, 2, 5, 10, 20 %) of the end state's MD
+   (`[infinit] lambda_b_guesses`, written by place_interfaces); only when
+   at least 20 paths reach λ_B (`lambda_b_min_paths`), at most twice
+   (`lambda_b_max_moves`), never without those guesses.
+   The rounds before a move are not combined with the later ones, and a
+   path that stopped at the old λ_B is not picked again. *Extra rounds*
+   (default at most 5, as long as the last setup round): added before
+   production while P_cross does not reach λ_B or right after λ_B moved.
+   *Converged*: the setup rounds still to come are dropped once every
+   interface moved by less than 0.2 × its spacing (P_cross reaching λ_B,
+   λ_B staying). Never during the production run. λ_B and the cap can be
+   set by hand in the Setup card of the RETIS sheet: before the start into
+   infretis.toml, afterwards as `infinit_edits.toml`, which infinit applies
+   at the end of the current round.
 11. **State MD settings.** "State MD length (MD steps)" and "MD subcycles"
    (MD steps between recorded frames) are typed integers; frames = MD steps
    / subcycles. The MD subcycles are at least the engine's subcycles (the

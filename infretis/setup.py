@@ -26,6 +26,127 @@ class TOMLConfigError(Exception):
     #    super().__init__(message)
 
 
+def repair_active_paths(config: dict, paths: list, ensembles: dict) -> list:
+    """Discard active paths that do not start and end in a state.
+
+    Such a path is incomplete (an MD that failed or was cut short, accepted
+    by an older version): it cannot be an ensemble's path, and its weights
+    break the replica exchange. Its ensemble gets another active path that
+    is valid there (the nearest ensemble's), under a new path number (an
+    alias of it in the packed store, a symlink otherwise), as infinit does
+    between rounds; the incomplete path is released and never counted.
+    """
+    from infretis.classes.packedstore import get_store, storage_mode
+    from infretis.classes.path import load_path
+    from infretis.core.tis import path_end_problem
+
+    bad = {}
+    for i, path in enumerate(paths):
+        problem = path_end_problem(path, ensembles[i])
+        if problem:
+            bad[i] = problem
+    if not bad:
+        return paths
+    cur = config["current"]
+    load_dir = config["simulation"]["load_dir"]
+    packed = storage_mode(config) == "packed"
+    store = get_store(load_dir) if packed else None
+    for i, problem in bad.items():
+        ens = ensembles[i]
+        left, middle, right = ens["interfaces"]
+        start_cond = ens["start_cond"]
+        old = paths[i]
+        cands = []
+        for j, cand in enumerate(paths):
+            if j in bad or path_end_problem(cand, ens):
+                continue
+            if cand.get_start_point(left, right) not in start_cond:
+                continue
+            if i >= 1 and cand.ordermax[0] <= middle:
+                continue  # does not cross the ensemble's interface
+            cands.append((abs(j - i), j))
+        if not cands:
+            raise RuntimeError(
+                f"Active path {old.path_number} of ensemble {i:03d} {problem}, "
+                "and no other active path is valid there: replace it by hand "
+                "(restart.toml [current] active) or start the run anew."
+            )
+        j = min(cands)[1]
+        src = paths[j].path_number
+        new_pn = int(cur["traj_num"])
+        cur["traj_num"] = new_pn + 1
+        if packed:
+            store.alias(new_pn, int(src))
+            new_path = store.load(new_pn)
+        else:
+            os.symlink(
+                os.path.abspath(os.path.join(load_dir, str(src))),
+                os.path.join(load_dir, str(new_pn)),
+                target_is_directory=True,
+            )
+            new_path = load_path(os.path.join(load_dir, str(new_pn)))
+        new_path.generated = old.generated
+        new_path.maxlen = old.maxlen
+        new_path.path_number = new_pn
+        logger.warning(
+            "Active path %s of ensemble %03d %s: discarded; the ensemble "
+            "continues with path %s (a copy of active path %s).",
+            old.path_number, i, problem, new_pn, src,
+        )
+        paths[i] = new_path
+        cur["active"][i] = new_pn
+        cur.get("frac", {}).pop(str(old.path_number), None)
+        if packed and int(old.path_number) not in [int(a) for a in cur["active"]]:
+            store.release(load_dir, int(old.path_number))
+    return paths
+
+
+def release_unused_paths(config: dict) -> int:
+    """Release the stored paths a (re)started run cannot use any more.
+
+    With delete_old and the packed store: every live path but the active
+    ones and, with keep_maxop_trajs, the one with the highest order
+    parameter. Paths the run replaced wait in a delete queue that lives
+    only in memory, and infinit continues every round with aliases of the
+    active paths: without this, every restart and every infinit round
+    left their trajectories on disk for good. Returns the number released.
+    """
+    from infretis.classes.packedstore import get_store, storage_mode
+
+    if storage_mode(config) != "packed" or not config["output"].get(
+        "delete_old", False
+    ):
+        return 0
+    load_dir = config["simulation"]["load_dir"]
+    store = get_store(load_dir)
+    active = {int(a) for a in config["current"]["active"]}
+    live = store.live_paths()
+    keep = set(active)
+    if config["output"].get("keep_maxop_trajs", False):
+        best, best_op = None, float("-inf")
+        for pn in live:
+            try:
+                op = float(store.order_array(pn)[:, 1].max())
+            except Exception:  # pylint: disable=broad-except
+                continue
+            if op > best_op:
+                best, best_op = pn, op
+        if best is not None:
+            keep.add(best)
+    unused = sorted(live - keep)
+    for pn in unused:
+        store.release(load_dir, pn)
+    if unused:
+        logger.info(
+            "Released %i stored paths the run does not use any more "
+            "(kept: %i active%s).",
+            len(unused),
+            len(active),
+            " and the highest-lambda path" if len(keep) > len(active) else "",
+        )
+    return len(unused)
+
+
 def setup_internal(config: dict) -> Tuple[dict, REPEX_state]:
     """Run the various setup functions.
 
@@ -47,7 +168,11 @@ def setup_internal(config: dict) -> Tuple[dict, REPEX_state]:
 
     # load paths from disk and add to repex
     paths = load_paths_from_disk(config)
+    paths = repair_active_paths(config, paths, state.ensembles)
     state.load_paths(paths)
+    release_unused_paths(config)
+    if state.storage == "packed":
+        state.compact_store(protect=())
 
     # create first md_items dict
     md_items = {

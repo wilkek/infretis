@@ -63,9 +63,7 @@ class REPEX_state:
             # one set of append-only files instead of a directory per path
             self.pstore = get_store(
                 config["simulation"]["load_dir"],
-                chunk_size=config.get("output", {}).get(
-                    "chunk_size", 1 << 30
-                ),
+                chunk_size=config.get("output", {}).get("chunk_size", None),
             )
             self.pstore.keep_traj_fnames = config.get("output", {}).get(
                 "keep_traj_fnames", []
@@ -485,6 +483,34 @@ class REPEX_state:
         except OSError as err:
             logger.warning("could not remove %s: %s", path_dir, err)
 
+
+    def compact_store(self, protect=None):
+        """Compact the packed store and update the paths held in memory.
+
+        Chunks used by locked paths (out at a worker) are left for later.
+        A failed compaction changes nothing and does not stop the run.
+        """
+        from infretis.classes.packedstore import (  # pylint: disable=import-outside-toplevel
+            COMPACT_BELOW,
+            COMPACT_MAX_COPY,
+            apply_remap,
+        )
+
+        out = self.config.get("output", {})
+        if protect is None:
+            protect = self.locked_paths()
+        try:
+            remap = self.pstore.compact(
+                protect=protect,
+                below=float(out.get("compact_below", COMPACT_BELOW)),
+                max_copy=int(out.get("compact_max_copy", COMPACT_MAX_COPY)),
+            )
+        except Exception as err:  # pylint: disable=broad-except
+            logger.warning(
+                "Packed store compaction failed, nothing changed (%s)", err
+            )
+            return
+        apply_remap(self._trajs, remap)
 
     def locked_paths(self):
         """Return list of locked paths."""
@@ -1052,6 +1078,10 @@ class REPEX_state:
                         }
             pn_news.append(out_traj.path_number)
             self.add_traj(ens_num, out_traj, valid=out_traj.weights)
+
+        # released paths can leave chunks mostly unused: copy what is live
+        if self.storage == "packed" and self.pstore.compact_due:
+            self.compact_store()
 
         # record weights
         locked_trajs = self.locked_paths()

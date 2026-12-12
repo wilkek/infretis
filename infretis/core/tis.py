@@ -243,6 +243,30 @@ def wirefence_weight_and_pick(
     return n_frames, path.empty_path(maxlen=path.maxlen)
 
 
+def path_end_problem(path: InfPath, ens_set: Dict[str, Any]) -> Optional[str]:
+    """Why a path cannot be an accepted path of an ensemble, or None.
+
+    Every accepted path starts and ends in a state: at or below the left
+    interface (A, or lambda_-1 for [0-]) or at or above the right one (B,
+    or lambda_A for [0-]). A path that stops in between is incomplete:
+    e.g. an MD run that failed or was cut short (out of memory).
+    """
+    if not path.phasepoints:
+        return "empty path"
+    left, _, right = ens_set["interfaces"]
+    if path.get_start_point(left, right) not in ("L", "R"):
+        return (
+            f"starts at {path.phasepoints[0].order[0]:.6g}, between the "
+            f"states ({left:g}, {right:g})"
+        )
+    if path.get_end_point(left, right) not in ("L", "R"):
+        return (
+            f"ends at {path.phasepoints[-1].order[0]:.6g}, between the "
+            f"states ({left:g}, {right:g}): incomplete"
+        )
+    return None
+
+
 def select_shoot(
     picked: Dict[int, Any],
     start_cond: Tuple[str, ...] = ("L",),
@@ -314,6 +338,27 @@ def select_shoot(
             accept, new_paths, status = quantis_swap_zero(picked, engines)
         else:
             accept, new_paths, status = retis_swap_zero(picked, engines)
+
+    # never accept a path that does not start and end in a state (an MD that
+    # failed or stopped early): it would break the path weights for good
+    if accept:
+        ens_of = (
+            [picked[-1]["ens"], picked[0]["ens"]]
+            if len(picked) == 2
+            else [next(iter(picked.values()))["ens"]]
+        )
+        for ens_i, new_path in zip(ens_of, new_paths):
+            problem = path_end_problem(new_path, ens_i)
+            if problem:
+                logger.error(
+                    "Trial path in %s rejected (NEP): %s",
+                    ens_i["ens_name"],
+                    problem,
+                )
+                accept, status = False, "NEP"
+        if not accept:
+            for new_path in new_paths:
+                new_path.status = "NEP"
 
     logger.info(f"Move was {accept} with status {status}\n")
     return accept, new_paths, status
@@ -638,9 +683,11 @@ def extender(
         logger.debug("Trying to extend backwards")
         source_seg_copy = source_seg.copy()
 
-        shoot_backwards(
+        if not shoot_backwards(
             back_segment, source_seg_copy, sh_pt, ens_set, engine, start_cond
-        )
+        ):
+            # too long, wrong interface or a failed MD
+            return False, source_seg_copy, source_seg_copy.status
         trial_path = paste_paths(
             back_segment,
             source_seg,
@@ -655,11 +702,19 @@ def extender(
         forth_segment = source_seg.empty_path(
             maxlen=ens_set["tis_set"]["maxlength"]
         )
-        engine.propagate(forth_segment, ens_set, sh_pt)
+        success_forth, _ = engine.propagate(forth_segment, ens_set, sh_pt)
 
         trial_path.phasepoints = (
             trial_path.phasepoints[:-1] + forth_segment.phasepoints
         )
+        if not success_forth:
+            # the forward part did not reach a state: too long, or the MD
+            # failed (e.g. LAMMPS out of memory)
+            too_long = (
+                forth_segment.length >= ens_set["tis_set"]["maxlength"] - 1
+            )
+            trial_path.status = "FTX" if too_long else "ERR"
+            return False, trial_path, trial_path.status
 
     if trial_path.length >= ens_set["tis_set"]["maxlength"]:
         trial_path.status = "FTX"  # exceeds "memory".

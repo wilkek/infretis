@@ -39,6 +39,20 @@ Chunk files are released when no live path references them anymore
 (``delete_old``), which keeps the number of files bounded by the number of
 chunks still referenced by live paths.
 
+Compaction: a chunk is only deleted once every path with frames in it is
+released, so one long-lived path keeps a whole chunk of released frames on
+disk. :py:meth:`PackedStore.compact` copies the live frames of a chunk that
+is less than half used (``below``) into the current chunk, writes a new
+``traj.txt`` block for every path that used it, commits that with one
+``M`` line per path, and then deletes the old chunk. A crash before the
+``M`` lines leaves the copied frames beyond the committed end of the
+current chunk, which the recovery truncates; the old chunk is untouched
+until the moves are committed. infretis compacts after the releases of a
+move and at every start; a chunk that a path out at a worker uses is left
+for later (the trial path refers to its frames), and at most ``max_copy``
+bytes are copied at a time. A chunk only starts after a whole path, so a
+path longer than ``chunk_size`` makes a chunk of its own.
+
 Trajectory formats whose frames cannot be byte-copied (binary formats such
 as ASE ``.traj`` or GROMACS ``.trr``) use the *opaque* mode: every segment
 file written by the engine is moved into the load directory as its own
@@ -55,6 +69,7 @@ import logging
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -78,7 +93,9 @@ ORDER_FILE = "order.txt"
 ENERGY_FILE = "energy.txt"
 TRAJ_FILE = "traj.txt"
 CHUNK_RE = re.compile(r"^traj_(\d{6})(\.[A-Za-z0-9]+)$")
-DEFAULT_CHUNK_SIZE = 1 << 30  # 1 GiB
+DEFAULT_CHUNK_SIZE = 1 << 28  # 256 MiB; a longer path still goes into one chunk
+COMPACT_BELOW = 0.5  # compact a chunk whose live frames are below this fraction
+COMPACT_MAX_COPY = 1 << 29  # 512 MiB copied at most per compaction (~1-2 s)
 
 INDEX_HEADER = (
     "# infretis packed path store, version 1\n"
@@ -92,6 +109,8 @@ INDEX_HEADER = (
     " state, its number is given out again)\n"
     "# U pn               (release of pn undone: it is active again after a"
     " restart)\n"
+    "# M pn traj_beg traj_end chunk chunk_end chunk_nframes uses  (compaction:"
+    " the frames of pn were copied, its traj.txt block is now traj_beg..traj_end)\n"
 )
 TEXT_FORMATS = (".lammpstrj", ".xyz")
 
@@ -294,6 +313,20 @@ def _truncate(filename: str, size: int, notes: List[str]) -> None:
             os.fsync(fh.fileno())
 
 
+def _parse_move(text: str) -> Tuple[int, Tuple[int, int], Tuple[int, int, int], List[int]]:
+    """Parse an ``M`` (compaction) line: pn, traj span, chunk state, uses."""
+    tok = text.split()
+    if len(tok) != 8 or tok[0] != "M":
+        raise ValueError(text)
+    uses = [] if tok[7] == "-" else [int(i) for i in tok[7].split(",")]
+    return (
+        int(tok[1]),
+        (int(tok[2]), int(tok[3])),
+        (int(tok[4]), int(tok[5]), int(tok[6])),
+        uses,
+    )
+
+
 class PackedStore:
     """Append-only, single-writer store of accepted paths."""
 
@@ -324,6 +357,8 @@ class PackedStore:
         # the store is often opened before the log file exists
         self.notes: List[str] = []
         self._index_size = -1
+        # set by a release: compact() has something to look at
+        self.compact_due = True
         self._open()
         for note in self.notes:
             logger.warning("Packed store recovery: %s", note)
@@ -431,6 +466,8 @@ class PackedStore:
                         text.split()[1]
                     elif text.startswith(("D ", "U ")):
                         int(text.split()[1])
+                    elif text.startswith("M "):
+                        _parse_move(text)
                     else:
                         raise ValueError(text)
                 except (ValueError, IndexError):
@@ -447,7 +484,7 @@ class PackedStore:
         self.released = set()
         self.chunk_refs = {}
         self.cur_chunk, self.cur_end, self.cur_nframes = 0, 0, 0
-        last: Optional[PathRecord] = None
+        cur: Optional[Tuple[int, int, int]] = None
         for _, _, text in entries:
             if not text or text.startswith("#"):
                 continue
@@ -456,7 +493,13 @@ class PackedStore:
                 self.records[rec.pn] = rec
                 for chunk in rec.uses:
                     self.chunk_refs.setdefault(chunk, set()).add(rec.pn)
-                last = rec
+                cur = (rec.chunk, rec.chunk_end, rec.chunk_nframes)
+            elif text.startswith("M "):
+                pn, span, cur, uses = _parse_move(text)
+                if pn in self.records:
+                    self._apply_move(pn, span, uses)
+                else:
+                    logger.warning("Move of unknown path ignored: %r", text)
             elif text.startswith("R "):
                 self._mark_released(int(text.split()[1]))
             elif text.startswith("A "):
@@ -473,10 +516,13 @@ class PackedStore:
                 self._drop(int(text.split()[1]))
             elif text.startswith("U "):
                 self._unrelease(int(text.split()[1]))
-        if last is not None:
-            self.cur_chunk = last.chunk
-            self.cur_end = last.chunk_end
-            self.cur_nframes = last.chunk_nframes
+        if cur is not None:
+            self.cur_chunk, self.cur_end, self.cur_nframes = cur
+            # a full chunk was closed after its last path: not in the index
+            if not self.opaque and self.cur_end >= self.chunk_size:
+                self.cur_chunk, self.cur_end, self.cur_nframes = (
+                    self.cur_chunk + 1, 0, 0
+                )
         # forget chunks nothing refers to anymore
         self.chunk_refs = {
             chunk: refs
@@ -508,6 +554,22 @@ class PackedStore:
                     return False
         return True
 
+    def _consistent_move(self, text: str) -> bool:
+        """Check that the files hold what a compaction line promises."""
+        pn, span, (chunk, chunk_end, nframes), _ = _parse_move(text)
+        if not os.path.isfile(self.traj_file) or os.path.getsize(self.traj_file) < span[1]:
+            return False
+        if chunk_end > 0:
+            cfile, idx = self.chunk_file(chunk), self.chunk_idx_file(chunk)
+            if not os.path.isfile(cfile) or not os.path.isfile(idx):
+                return False
+            if os.path.getsize(cfile) < chunk_end or len(_read_idx_lines(idx)) < nframes:
+                return False
+        rec = self.records.get(pn)
+        if rec is not None and self._holders(pn):
+            return all(os.path.isfile(self.chunk_file(c)) for c in rec.uses)
+        return True
+
     def _read_index(self) -> int:
         """Parse the commit log. Return the byte end of the last good line.
 
@@ -519,10 +581,19 @@ class PackedStore:
         entries = self._parse_index()
         self._apply(entries)
         while not self.readonly and self.records:
-            last_i = max(
-                i for i, (_, _, t) in enumerate(entries) if t.startswith("P ")
-            )
-            if self._consistent(PathRecord.from_line(entries[last_i][2])):
+            commits = [
+                i for i, (_, _, t) in enumerate(entries)
+                if t.startswith(("P ", "M "))
+            ]
+            if not commits:
+                break
+            last_i = commits[-1]
+            text = entries[last_i][2]
+            if text.startswith("P "):
+                ok = self._consistent(PathRecord.from_line(text))
+            else:
+                ok = self._consistent_move(text)
+            if ok:
                 break
             self.notes.append(
                 f"Rolled back incomplete commit: {entries[last_i][2]!r}"
@@ -535,16 +606,11 @@ class PackedStore:
         """Truncate everything written after the last complete commit."""
         notes = self.notes
         _truncate(self.index_file, good_end, notes)
-        last = None
-        if self.records:
-            last = max(self.records.values(), key=lambda r: r.order[1])
-        if last is None:
-            for name in (self.order_file, self.energy_file, self.traj_file):
-                _truncate(name, 0, notes)
-        else:
-            _truncate(self.order_file, last.order[1], notes)
-            _truncate(self.energy_file, last.energy[1], notes)
-            _truncate(self.traj_file, last.traj[1], notes)
+        recs = list(self.records.values())
+        # per file: a compaction appends traj.txt blocks after the last path
+        _truncate(self.order_file, max((r.order[1] for r in recs), default=0), notes)
+        _truncate(self.energy_file, max((r.energy[1] for r in recs), default=0), notes)
+        _truncate(self.traj_file, max((r.traj[1] for r in recs), default=0), notes)
         if self.ext is not None and not self.opaque:
             # the current chunk: back to the committed end
             _truncate(self.chunk_file(self.cur_chunk), self.cur_end, notes)
@@ -652,6 +718,25 @@ class PackedStore:
             self._unrelease(pn)
             done.append(f"took back path {pn}: active in the saved state, released by a move that was lost")
         return done
+
+    def _holders(self, rec_pn: int) -> List[int]:
+        """The live path numbers (the path and its aliases) of a record."""
+        out = [rec_pn] if rec_pn not in self.released else []
+        out += [a for a, o in self.aliases.items() if o == rec_pn and a not in self.released]
+        return out
+
+    def _apply_move(self, pn: int, span: Tuple[int, int], uses: List[int]) -> None:
+        """Point record ``pn`` at its new traj.txt block and chunks."""
+        rec = self.records[pn]
+        holders = self._holders(pn)
+        for chunk in rec.uses:
+            refs = self.chunk_refs.get(chunk)
+            if refs is not None:
+                refs.difference_update(holders)
+        rec.traj = span
+        rec.uses = list(uses)
+        for chunk in rec.uses:
+            self.chunk_refs.setdefault(chunk, set()).update(holders)
 
     def _add_alias(self, new: int, old: int) -> None:
         old = self.aliases.get(old, old)
@@ -955,6 +1040,7 @@ class PackedStore:
         self._index_append(f"R {pn}\n")
         self._mark_released(pn)
         self._gc()
+        self.compact_due = True
 
     def _gc(self) -> None:
         for chunk, refs in list(self.chunk_refs.items()):
@@ -966,6 +1052,176 @@ class PackedStore:
                     os.remove(entry.path)
             self.chunk_refs.pop(chunk)
             _IDX_CACHE.pop(self.chunk_idx_file(chunk), None)
+
+    def compact(
+        self,
+        protect: Iterable[int] = (),
+        below: float = COMPACT_BELOW,
+        max_copy: int = COMPACT_MAX_COPY,
+    ) -> Dict[str, Dict[int, Tuple[str, int]]]:
+        """Copy the live frames of sparsely used chunks; delete those chunks.
+
+        A chunk qualifies when its frames used by live paths take less than
+        ``below`` of its size. Chunks used by a path of ``protect`` (paths
+        out at a worker: their trial paths refer to the frames) and the
+        current chunk are left alone; at most ``max_copy`` bytes are copied.
+        Returns {old chunk file: {old frame index: (new file, new index)}}
+        so that the caller can update the Path objects it holds.
+        """
+        self.compact_due = False
+        if self.readonly or self.opaque or self.ext is None or below <= 0:
+            return {}
+        t_0 = time.time()
+        protect_recs = {self.aliases.get(int(p), int(p)) for p in protect}
+        recs = {self.aliases.get(pn, pn) for pn in self.live_paths()}
+        frames = {r: self.frames(r) for r in recs if r in self.records}
+        used: Dict[int, Set[int]] = {}
+        users: Dict[int, Set[int]] = {}
+        for r, frs in frames.items():
+            for fname, idx, _ in frs:
+                chunk = self.is_chunk_file(fname)
+                if chunk is not None:
+                    used.setdefault(chunk, set()).add(idx)
+                    users.setdefault(chunk, set()).add(r)
+        cands = []
+        for chunk, idxs in used.items():
+            if chunk == self.cur_chunk:
+                continue
+            cfile = self.chunk_file(chunk)
+            if not os.path.isfile(cfile):
+                continue
+            size = os.path.getsize(cfile)
+            table = chunk_offsets(self.chunk_idx_file(chunk))
+            if any(i >= len(table) for i in idxs):
+                logger.warning("Packed store: chunk %i lacks frames, not compacted", chunk)
+                continue
+            live = int(sum(int(table[i][1]) for i in idxs))
+            if size <= 0 or live >= below * size:
+                continue
+            if users[chunk] & protect_recs:
+                self.compact_due = True  # try again once the path is back
+                continue
+            cands.append((size - live, live, size, chunk))
+        cands.sort(reverse=True)
+        budget = int(max_copy)
+        chosen = []
+        for dead, live, size, chunk in cands:
+            if live > budget:
+                self.compact_due = True
+                continue
+            chosen.append((chunk, live, size))
+            budget -= live
+        if not chosen:
+            return {}
+        # 1) copy the live frames to the end of the current chunk
+        dst = self.chunk_file(self.cur_chunk)
+        dst_idx = self.chunk_idx_file(self.cur_chunk)
+        saved = (self.cur_end, self.cur_nframes)
+        remap: Dict[str, Dict[int, Tuple[str, int]]] = {}
+        try:
+            with open(dst, "ab") as out, open(dst_idx, "a", encoding="utf-8") as out_idx:
+                if out.tell() != self.cur_end:
+                    raise RuntimeError(
+                        f"Chunk {self.cur_chunk} has size {out.tell()}, expected {self.cur_end}"
+                    )
+                for chunk, _, _ in chosen:
+                    src = self.chunk_file(chunk)
+                    table = chunk_offsets(self.chunk_idx_file(chunk))
+                    moved: Dict[int, Tuple[str, int]] = {}
+                    with open(src, "rb") as fh:
+                        for i in sorted(used[chunk]):
+                            off, length = int(table[i][0]), int(table[i][1])
+                            fh.seek(off)
+                            data = fh.read(length)
+                            if len(data) != length:
+                                raise IOError(f"Frame {i} of {src} is incomplete")
+                            out.write(data)
+                            out_idx.write(f"{self.cur_end} {length}\n")
+                            moved[i] = (dst, self.cur_nframes)
+                            self.cur_end += length
+                            self.cur_nframes += 1
+                    remap[src] = moved
+                out.flush()
+                os.fsync(out.fileno())
+                out_idx.flush()
+                os.fsync(out_idx.fileno())
+            # 2) a new traj.txt block for every path that used the chunks
+            affected = sorted({r for chunk, _, _ in chosen for r in users[chunk]})
+            blocks, new_uses = [], []
+            for r in affected:
+                text, uses = self._moved_block(r, remap)
+                blocks.append(text.encode("utf-8"))
+                new_uses.append(uses)
+            beg, _ = _append(self.traj_file, b"".join(blocks))
+        except BaseException:
+            # nothing is committed: back to the committed end of the chunk
+            self.cur_end, self.cur_nframes = saved
+            _truncate(dst, saved[0], [])
+            if os.path.isfile(dst_idx):
+                keep = _read_idx_lines(dst_idx)[: saved[1]]
+                with open(dst_idx, "w", encoding="utf-8") as fh:
+                    for off, length in keep:
+                        fh.write(f"{off} {length}\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            raise
+        # 3) commit: one M line per path, in one append
+        lines, spans = [], []
+        for r, block, uses in zip(affected, blocks, new_uses):
+            span = (beg, beg + len(block))
+            beg = span[1]
+            spans.append(span)
+            lines.append(
+                f"M {r} {span[0]} {span[1]} {self.cur_chunk} {self.cur_end} "
+                f"{self.cur_nframes} {','.join(str(c) for c in uses) or '-'}\n"
+            )
+        self._index_append("".join(lines))
+        for r, span, uses in zip(affected, spans, new_uses):
+            self._apply_move(r, span, uses)
+        # 4) the old chunks have no references left
+        self._gc()
+        copied = sum(live for _, live, _ in chosen)
+        freed = sum(size for _, _, size in chosen)
+        logger.info(
+            "Packed store: compacted chunk%s %s: copied %.1f MB used by %i "
+            "path%s into chunk %i, deleted %.1f MB (%.1f s).",
+            "s" if len(chosen) > 1 else "",
+            ", ".join(str(c) for c, _, _ in chosen),
+            copied / 1e6,
+            len(affected),
+            "s" if len(affected) > 1 else "",
+            self.cur_chunk,
+            freed / 1e6,
+            time.time() - t_0,
+        )
+        if self.cur_end >= self.chunk_size:
+            self.cur_chunk += 1
+            self.cur_end = 0
+            self.cur_nframes = 0
+        return remap
+
+    def _moved_block(
+        self, pn: int, remap: Dict[str, Dict[int, Tuple[str, int]]]
+    ) -> Tuple[str, List[int]]:
+        """Return the traj.txt block of record ``pn`` with moved frames."""
+        out, uses = [], set()
+        for line in self.traj_block(pn).splitlines():
+            tok = line.split()
+            if not tok or line.lstrip().startswith("#"):
+                out.append(line)
+                continue
+            fname = os.path.join(self.load_dir, tok[1])
+            new = remap.get(fname, {}).get(int(tok[2]))
+            if new is not None:
+                fname = new[0]
+                line = PathExtFormatter.FMT.format(
+                    int(tok[0]), os.path.basename(new[0]), new[1], int(tok[3])
+                )
+            out.append(line)
+            chunk = self.is_chunk_file(fname)
+            if chunk is not None:
+                uses.add(chunk)
+        return "\n".join(out) + "\n", sorted(uses)
 
     # ------------------------------------------------------------------
     # reading
@@ -1131,14 +1387,40 @@ class PackedStore:
 _STORES: Dict[str, PackedStore] = {}
 
 
-def get_store(load_dir: str, chunk_size: int = DEFAULT_CHUNK_SIZE) -> PackedStore:
-    """Return the (single) writable store object of a load directory."""
+def get_store(load_dir: str, chunk_size: Optional[int] = None) -> PackedStore:
+    """Return the (single) writable store object of a load directory.
+
+    A ``chunk_size`` given here applies even when the object exists
+    already (infinit opens the store before infretis reads its settings).
+    """
     key = os.path.abspath(load_dir)
     if key not in _STORES:
-        _STORES[key] = PackedStore(key, chunk_size=chunk_size)
+        _STORES[key] = PackedStore(
+            key, chunk_size=DEFAULT_CHUNK_SIZE if chunk_size is None else chunk_size
+        )
     else:
         _STORES[key].refresh()
+        if chunk_size is not None:
+            _STORES[key].chunk_size = int(chunk_size)
     return _STORES[key]
+
+
+def apply_remap(paths: Iterable[Any], remap: Dict[str, Dict[int, Tuple[str, int]]]) -> int:
+    """Point the frames of Path objects at their compacted copies.
+
+    Returns the number of frames changed.
+    """
+    if not remap:
+        return 0
+    changed = 0
+    for path in paths:
+        for phasepoint in getattr(path, "phasepoints", None) or ():
+            fname, idx = phasepoint.config
+            moved = remap.get(os.path.abspath(fname))
+            if moved is not None and idx is not None and int(idx) in moved:
+                phasepoint.config = moved[int(idx)]
+                changed += 1
+    return changed
 
 
 def storage_mode(config: Dict[str, Any]) -> str:
