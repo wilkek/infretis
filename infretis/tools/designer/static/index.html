@@ -359,23 +359,13 @@
   body.fold-log footer#logbar #log { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-height:20px; }
   .zoombar button { padding:3px 9px; min-width:30px; box-shadow:none; }
   .zoombar span { min-width:46px; text-align:center; font-size:12.5px; color:var(--muted); font-variant-numeric:tabular-nums; }
-  /* Rates page: a figure to publish as it is: white paper, one ink for every arrow with a rate, no legend,
-     no run colours, no progress bars; states and rate boxes can be dragged into place */
-  body.p-rates svg#svg, body.p-rates svg#svg.staff { background:#fff !important; }
+  /* Rates page: the drawing page's look (boxes, run colours, staff paper with the toggle), without the legend;
+     states and rate boxes can be dragged into place */
   body.p-rates .legend, body.p-rates .legend-clip { display:none !important; }
-  body.p-rates .edge path:not(.hit) { stroke:#334155 !important; stroke-width:1.8; stroke-dasharray:none; }
-  body.p-rates .edge.norate path:not(.hit) { stroke:#94a3b8 !important; stroke-dasharray:5 4; }
-  body.p-rates .edge path.trunk { stroke-width:3; }
-  body.p-rates .edge circle.fork { fill:#334155; }
-  body.p-rates .edge rect.lbox { fill:#fff; fill-opacity:1; stroke:#94a3b8; stroke-width:.8; cursor:move; }
-  body.p-rates .edge text.rate { font-size:12px; fill:#0f172a; font-weight:600; }
-  body.p-rates .edge text.rate.pending, body.p-rates .edge text.rate.off { fill:#64748b; font-weight:400; }
+  body.p-rates .edge.norate path:not(.hit) { stroke-dasharray:5 4; }
+  body.p-rates .edge rect.lbox { cursor:move; }
+  body.p-rates .edge text.rate { font-size:11.5px; }
   body.p-rates .state { cursor:move; }
-  body.p-rates .state rect:not(.bar) { stroke:#334155; stroke-width:1.4; filter:none; }
-  body.p-rates .state rect.bar { display:none; }
-  body.p-rates .state text.name { font-size:16px; fill:#0f172a; }
-  body.p-rates .state text.sub { font-size:12.5px; fill:#334155; }
-  body.p-rates .state.multi rect:not(.bar) { stroke:var(--accent); fill:#fff; }
   .edge text.caption, svg text.caption { font-size:11.5px; fill:#475569; }
   .edge g.lbl { cursor:move; }
 </style>
@@ -824,7 +814,21 @@ function rateLabel(g, p, s, text, pending, cls) { if (text) textAt(g, labelPos(p
 // point on the border of a state box (140 x 64) in the direction (ux, uy) from its centre
 // state boxes are as wide as their text (name, structure line), 150-260 px
 function stateSub(s) { if (PAGE === "rates" && s.xyz) { const f = stateF(s.name); if (f) return f; } return s.xyz ? (s.natoms + (isOxdna() ? " nucleotides" : " atoms") + (s.native && s.native.name ? " (" + s.native.name + ")" : "") + mdTag(s)) : "no structure yet: click to upload"; }
-function boxW(s) { return Math.max(150, Math.min(260, Math.ceil(Math.max(String(s.name || "").length * 9.5 + 44, stateSub(s).length * 6.6 + 32)))); }
+// a state's name is also its folder name (md/<name>, runs <a>_to_<b>): once its MD or a run of one of its arrows has
+// started it stays, and a renaming only changes the name shown (s.label) in the drawing, the figure and the tables
+function shownName(s) { return s ? (s.label || s.name) : "?"; }
+function shownByName(n) { const s = sys.states.find(x => x.name === n); return s ? shownName(s) : n; }
+function nameFixed(s) { return stateLocked(s) || (!STATUS_KNOWN && sys.transitions.length > 0) || sys.transitions.some(t => arrowLocked(t) && (t.from === s.id || targetsOf(t).includes(s.id))); }
+function renameState(s, val) {
+  val = String(val || "").trim(); if (!val || val === shownName(s)) return false;
+  if (nameFixed(s)) { pushUndo("rename of " + shownName(s)); s.label = val === s.name ? undefined : val; if (!s.label) delete s.label; log(s.name + " is shown as " + shownName(s) + " (its folders keep the name " + s.name + ")", "ok"); }
+  else {
+    if (sys.states.some(x => x !== s && slug(x.name) === slug(val))) { log("another state already has the name " + val + " (names are folder names)", "bad"); return false; }
+    pushUndo("rename of " + s.name); s.name = val; delete s.label; log("state renamed to " + val, "ok");
+  }
+  draw(); return true;
+}
+function boxW(s) { return Math.max(150, Math.min(260, Math.ceil(Math.max(String(shownName(s)).length * 9.5 + 44, stateSub(s).length * 6.6 + 32)))); }
 function boxEdge(s, ux, uy) { const k = Math.min(boxW(s) / 2 / (Math.abs(ux) || 1e-9), 34 / (Math.abs(uy) || 1e-9)); return { x: s.x + ux * k, y: s.y + uy * k }; }
 // quadratic arc from a to b; insetA / insetB: start / end on the border of a state box
 function arrowPath(a, b, bend, insetA = true, insetB = true) {
@@ -928,7 +932,7 @@ function draw() {
     g.setAttribute("transform", `translate(${s.x - bw / 2},${s.y - 34})`);
     const r = document.createElementNS(svgNS, "rect"); r.setAttribute("width", bw); r.setAttribute("height", 68); r.setAttribute("rx", 14);
     const bar = document.createElementNS(svgNS, "rect"); bar.setAttribute("class", "bar"); bar.setAttribute("x", 14); bar.setAttribute("y", 0); bar.setAttribute("width", bw - 28); bar.setAttribute("height", 3); bar.setAttribute("rx", 1.5);
-    const t1 = document.createElementNS(svgNS, "text"); t1.setAttribute("x", bw / 2); t1.setAttribute("y", 30); t1.setAttribute("text-anchor", "middle"); t1.setAttribute("class", "name"); t1.textContent = s.name;
+    const t1 = document.createElementNS(svgNS, "text"); t1.setAttribute("x", bw / 2); t1.setAttribute("y", 30); t1.setAttribute("text-anchor", "middle"); t1.setAttribute("class", "name"); t1.textContent = shownName(s);
     const t2 = document.createElementNS(svgNS, "text"); t2.setAttribute("x", bw / 2); t2.setAttribute("y", 51); t2.setAttribute("text-anchor", "middle"); t2.setAttribute("class", "sub");
     richText(t2, stateSub(s));
     const mp = mdProg(mdOf(s));
@@ -1289,8 +1293,8 @@ function renderInspector() {
   const after = node => { if (head) head.after(node); else box.prepend(node); };
   if (selected.type === "state") {
     const s = stateById(selected.id); if (!s || !stateLocked(s)) return;
-    box.querySelectorAll("input, select, textarea").forEach(x => { x.disabled = true; });
-    after(el("div", { class: "lockbox" }, "🔒 Locked in: the MD of " + s.name + " has started, so its name, structure and deletion are fixed (the runs and the MD use them). New states and arrows can still be added. For a changed setup type a new project name: everything is copied into a new folder."));
+    box.querySelectorAll("input, select, textarea").forEach(x => { if (!x.dataset.keep) x.disabled = true; });
+    after(el("div", { class: "lockbox" }, "🔒 Locked in: the MD of " + s.name + " has started, so its folder name, structure and deletion are fixed (the runs and the MD use them); the name shown can still be changed above. New states and arrows can still be added. For a changed setup type a new project name: everything is copied into a new folder."));
     return;
   }
   const t = sys.transitions.find(x => x.id === selected.id); if (!t) return;
@@ -1364,7 +1368,7 @@ function renderEditor() {
   const box = $("#inspector"); box.innerHTML = "";
   if (multi.length > 1) {
     box.append(el("h3", {}, multi.length + " states selected"), el("div", { class: "next" }, "Drag one of them to move all. + Arrow, then click the start state: one forked arrow from it to these states (one run with several end states). Del deletes them."));
-    box.append(el("div", {}, multi.map(id => stateById(id)).filter(Boolean).map(x => x.name).join(", ")));
+    box.append(el("div", {}, multi.map(id => stateById(id)).filter(Boolean).map(shownName).join(", ")));
     return;
   }
   if (!selected) { box.append(el("h3", {}, "Selection"), el("div", { class: "hint" }, "Click a state or an arrow to edit it. The strip above shows what to do next."), el("div", { class: "hint", style: "margin-top:8px" }, "Every arrow is one RETIS run from its start state to its head; draw the opposite direction as a second arrow. An arrow with several heads (+ Arrow head) is one run that may end in any of them, e.g. an association that can bind either block; its rate is split by the end state the paths reach.")); return; }
@@ -1373,8 +1377,9 @@ function renderEditor() {
     box.append(el("h3", {}, "State"));
     if (!s.xyz) box.append(el("div", { class: "next" }, "Next: upload the structure of this state (the configuration the runs start from or end in), or drop the file here."));
     else if (!sys.transitions.some(t => t.from === s.id || targetsOf(t).includes(s.id))) box.append(el("div", { class: "next" }, "Next: connect this state with + Arrow (start state first, then end state)."));
-    const name = el("input", { type: "text", value: s.name }); name.onchange = () => { s.name = name.value; draw(); };
-    box.append(el("label", { class: "f" }, "Name", name));
+    const fixed = nameFixed(s);
+    const name = el("input", { type: "text", value: shownName(s), "data-keep": "1" }); name.onchange = () => { if (!renameState(s, name.value)) name.value = shownName(s); renderInspector(); };
+    box.append(el("label", { class: "f" }, "Name", name, el("span", {}, fixed ? "folder name " + s.name + " stays (its MD or runs have started): the new name is the one shown in the drawing, the Rates figure and the tables" : "also the name of its MD folder and of the run folders (a_to_b)")));
     const accept = sys.engine.class === "lammps" ? ".xyz,.lammpstrj,.data,.lmp,.txt" : ".xyz,.g96,.gro,.pdb,.cif";
     const file = el("input", { type: "file", accept });
     const info = el("span", {}, s.xyz ? `${s.natoms} atoms` + (s.box ? ", box " + s.box.map(fmt).join(" ") : ", no box") + (s.native && s.native.name ? ", file " + s.native.name : "") : "none");
@@ -2270,7 +2275,7 @@ function freeEnergyCard() {
   if (fe.note) { box.append(el("div", { class: "hint" }, fe.note)); return box; }
   const groupTable = g => {
     const tb = el("table", {}, el("tr", {}, el("th", {}, "state"), el("th", {}, "F (k_BT)"), el("th", {}, "population")));
-    [...g.states].sort((a, b) => g.F[a] - g.F[b]).forEach(n => tb.append(el("tr", {}, el("td", {}, n), el("td", { class: "num" }, fF(g.F[n], g.F_err && g.F_err[n])), el("td", { class: "num" }, fP(g.populations[n])))));
+    [...g.states].sort((a, b) => g.F[a] - g.F[b]).forEach(n => tb.append(el("tr", {}, el("td", {}, shownByName(n)), el("td", { class: "num" }, fF(g.F[n], g.F_err && g.F_err[n])), el("td", { class: "num" }, fP(g.populations[n])))));
     return tb;
   };
   if (fe.complete) {
@@ -2281,7 +2286,7 @@ function freeEnergyCard() {
       : "Detailed balance holds for every pair with rates in both directions (flux ratio 1)."));
   } else {
     box.append(el("div", { class: "hint" }, "Not every state is reachable from every other one through arrows with a rate yet, so there is no F for all states together. " + (fe.groups.length ? "Below: F within each group of states that reach each other (marked * in the drawing)." : "No two states have rates in both directions yet.")));
-    fe.groups.forEach(g => box.append(el("div", { class: "hint" }, el("b", {}, g.states.join(", ")), " (relative to each other only)"), groupTable(g)));
+    fe.groups.forEach(g => box.append(el("div", { class: "hint" }, el("b", {}, g.states.map(shownByName).join(", ")), " (relative to each other only)"), groupTable(g)));
     const into = new Set((fe.edges || []).map(e => e.target)), outof = new Set((fe.edges || []).map(e => e.source));
     (fe.isolated || []).forEach(n => box.append(el("div", { class: "hint" }, el("b", {}, n), ": " + (!into.has(n) && !outof.has(n) ? "no rate into or out of it yet" : !into.has(n) ? "rates out of it, but none into it yet" : "rates into it, but none out of it yet"))));
   }
