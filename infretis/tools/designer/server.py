@@ -579,6 +579,13 @@ def api_analyse_all(body: Dict[str, Any], default_workdir: str, progress=None) -
     return {"runs": out}
 
 
+def api_state_network(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Free energies of the states from the rates in body['status'] (the page's last Status)."""
+    from infretis.tools.designer import state_network
+
+    return json_safe(state_network.analyse_states(gen.normalize(body["system"]), body.get("status") or {}))
+
+
 def api_adjust_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """Change the infinit rounds still to come and maxlength of a stopped or failed run (RETIS sheet).
 
@@ -1139,6 +1146,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_retis_page(body, self.workdir, progress), "retis_page")})
                 else:
                     self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
+            elif self.path == "/api/state_network":
+                self._json(HTTPStatus.OK, api_state_network(body))
             elif self.path == "/api/analyse_all":
                 self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_analyse_all(body, self.workdir, progress), "analyse all")})
             elif self.path == "/api/adjust_run":

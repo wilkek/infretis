@@ -122,6 +122,7 @@
   .failbox.seen { border-color:#e5e7eb; background:#f8fafc; }
   #space-warn { margin:0; border-radius:0; border-left:0; border-right:0; display:flex; gap:10px; align-items:center; }
   #space-warn[hidden] { display:none; }
+  .fecard { margin-top:14px; border-top:1px solid var(--line); padding-top:6px; } .fecard table { margin:4px 0 8px; } .fecard ul { margin:2px 0 6px 18px; padding:0; }
   .infobox { border:1px solid #fde68a; background:#fffbeb; border-radius:8px; padding:8px 10px; margin:8px 0; }
   pre.log { max-height:260px; overflow:auto; background:#0f172a; color:#e2e8f0; padding:8px; border-radius:6px; font-size:11px; white-space:pre-wrap; }
   svg.plot { width:100%; height:auto; background:#fff; }
@@ -680,6 +681,7 @@ function showPage(p) {
   if (p !== "scheme" && mode !== "select") setMode("select");
   if (p === "md") renderMdPage(); else if (p === "retis") renderRetisPage(false);
   else { draw(); renderInspector(); }
+  if (p === "rates" && !STATE_FE && Object.keys(STATUS || {}).length) refreshStateFE().then(() => { if (PAGE === "rates") { draw(); renderInspector(); } });
   renderSteps();
 }
 function stepAction(i) {
@@ -726,7 +728,7 @@ function bez(p, s) { const u = 1 - s; return { x: u * u * p.x1 + 2 * u * s * p.m
 function rateLabel(g, p, s, text, pending, cls) { if (text) textAt(g, labelPos(p, s, 13), text, "rate" + (pending ? " pending" : "") + (cls ? " " + cls : "")); }
 // point on the border of a state box (140 x 64) in the direction (ux, uy) from its centre
 // state boxes are as wide as their text (name, structure line), 150-260 px
-function stateSub(s) { return s.xyz ? (s.natoms + (isOxdna() ? " nucleotides" : " atoms") + (s.native && s.native.name ? " (" + s.native.name + ")" : "") + mdTag(s)) : "no structure yet: click to upload"; }
+function stateSub(s) { if (PAGE === "rates" && s.xyz) { const f = stateF(s.name); if (f) return f; } return s.xyz ? (s.natoms + (isOxdna() ? " nucleotides" : " atoms") + (s.native && s.native.name ? " (" + s.native.name + ")" : "") + mdTag(s)) : "no structure yet: click to upload"; }
 function boxW(s) { return Math.max(150, Math.min(260, Math.ceil(Math.max(String(s.name || "").length * 9.5 + 44, stateSub(s).length * 6.6 + 32)))); }
 function boxEdge(s, ux, uy) { const k = Math.min(boxW(s) / 2 / (Math.abs(ux) || 1e-9), 34 / (Math.abs(uy) || 1e-9)); return { x: s.x + ux * k, y: s.y + uy * k }; }
 // quadratic arc from a to b; insetA / insetB: start / end on the border of a state box
@@ -1828,7 +1830,7 @@ function shownChanged() {
   return false;
 }
 async function refreshAll() {
-  await refreshMd(); await refreshStatus(); STATUS_AT = new Date();
+  await refreshMd(); await refreshStatus(); STATUS_AT = new Date(); await refreshStateFE();
   const lk = engineLocked(); if (lk !== LOCKED) { LOCKED = lk; renderEngineForm(); }
   updateRunButtons(); draw(); renderOutput(); renderInspector(); refreshOutsource();
   if (PAGE === "md") { if (shownChanged()) renderMdPage(); else renderMdTabs(); }
@@ -1882,6 +1884,57 @@ function renderRatesPanel(box) {
   sys.transitions.forEach(t => { const v = RATES[t.id], note = arrowNote(t, v); tb.append(el("tr", {}, el("td", {}, el("span", { class: "dot " + (v ? runDot(v, t) : (t.exclude ? "off" : "")) }), " " + runName(t)), el("td", { class: note && note[1] === "bad" ? "bad" : "" }, note ? note[0] : v ? (v.rate ? rateText(v) : runState(v)) : "not generated"))); });
   box.append(tb);
   if (Object.keys(STATUS || {}).length) box.append(el("div", { class: "row" }, analyseAllButton()));
+  box.append(freeEnergyCard());
+}
+// ---------- free energy of the states from the rates (state_network.py): -k_BT ln p of the stationary populations
+let STATE_FE = null;
+async function refreshStateFE() {
+  if (!sys.transitions.length || !Object.keys(STATUS || {}).length) { STATE_FE = null; return; }
+  try { STATE_FE = await api("/api/state_network", { system: sys, status: STATUS }); } catch (e) { STATE_FE = { error: e.message.split("\n")[0] }; }
+}
+const fF = (x, e) => x === null || x === undefined ? "–" : (+x).toFixed(2) + (e ? " ± " + (+e).toFixed(2) : "");
+const fP = p => p === null || p === undefined ? "–" : p >= 0.001 ? (100 * p).toFixed(p >= 0.1 ? 1 : 2) + " %" : p.toExponential(1);
+// F of a state for its box on the Rates page: within the whole network, or within its group (marked)
+function stateF(name) {
+  if (!STATE_FE || !STATE_FE.groups) return "";
+  const g = STATE_FE.groups.find(x => x.states.includes(name));
+  if (!g) return "F: needs more rates";
+  return "F = " + fF(g.F[name], g.F_err && g.F_err[name]) + " k_BT" + (STATE_FE.complete ? "" : " *");
+}
+function freeEnergyCard() {
+  const box = el("div", { class: "fecard" }, el("h3", {}, "Free energy of the states"));
+  const fe = STATE_FE;
+  if (!fe) { box.append(el("div", { class: "hint" }, Object.keys(STATUS || {}).length ? "computing…" : "appears once runs have rates")); return box; }
+  if (fe.error) { box.append(el("div", { class: "bad" }, fe.error)); return box; }
+  if (fe.note) { box.append(el("div", { class: "hint" }, fe.note)); return box; }
+  const groupTable = g => {
+    const tb = el("table", {}, el("tr", {}, el("th", {}, "state"), el("th", {}, "F (k_BT)"), el("th", {}, "population")));
+    [...g.states].sort((a, b) => g.F[a] - g.F[b]).forEach(n => tb.append(el("tr", {}, el("td", {}, n), el("td", { class: "num" }, fF(g.F[n], g.F_err && g.F_err[n])), el("td", { class: "num" }, fP(g.populations[n])))));
+    return tb;
+  };
+  if (fe.complete) {
+    box.append(el("div", { class: "hint" }, "Every state reaches every other one through arrows with a rate: F = −k_BT ln p from the stationary populations p of the rate network (lowest state 0)."), groupTable(fe.groups[0]));
+    const db = (fe.groups[0].detailed_balance || []).filter(d => Math.abs(Math.log(d.flux_ratio)) > 0.05);
+    box.append(el("div", { class: "hint" }, db.length
+      ? "Detailed balance: the flux p_a k_ab / p_b k_ba is not 1 for " + db.map(d => d.a + "⇄" + d.b + " (" + d.flux_ratio.toPrecision(2) + ")").join(", ") + ". In equilibrium it is 1 for every pair: the rates around a cycle do not fit together yet (statistics, or a rate that is off)."
+      : "Detailed balance holds for every pair with rates in both directions (flux ratio 1)."));
+  } else {
+    box.append(el("div", { class: "hint" }, "Not every state is reachable from every other one through arrows with a rate yet, so there is no F for all states together. " + (fe.groups.length ? "Below: F within each group of states that reach each other (marked * in the drawing)." : "No two states have rates in both directions yet.")));
+    fe.groups.forEach(g => box.append(el("div", { class: "hint" }, el("b", {}, g.states.join(", ")), " (relative to each other only)"), groupTable(g)));
+    const into = new Set((fe.edges || []).map(e => e.target)), outof = new Set((fe.edges || []).map(e => e.source));
+    (fe.isolated || []).forEach(n => box.append(el("div", { class: "hint" }, el("b", {}, n), ": " + (!into.has(n) && !outof.has(n) ? "no rate into or out of it yet" : !into.has(n) ? "rates out of it, but none into it yet" : "rates into it, but none out of it yet"))));
+  }
+  if ((fe.pairs || []).length && (fe.complete || fe.groups.some(g => g.states.length > 2))) {
+    const tb = el("table", {}, el("tr", {}, el("th", {}, "pair alone"), el("th", {}, "ΔF (k_BT)")));
+    fe.pairs.forEach(p => tb.append(el("tr", {}, el("td", {}, "F(" + p.b + ") − F(" + p.a + ")"), el("td", { class: "num" }, fF(p.dF, p.dF_err)))));
+    box.append(el("div", { class: "hint" }, "Each pair alone, ΔF = −k_BT ln(k_ab / k_ba); differs from the network when other paths between the two states matter:"), tb);
+  }
+  if ((fe.missing || []).length) {
+    box.append(el("div", { class: "hint" }, el("b", {}, "Arrows without a rate yet:")));
+    const ul = el("ul", { class: "hint" }); fe.missing.forEach(m => ul.append(el("li", {}, m.arrow + ": " + m.reason))); box.append(ul);
+  }
+  box.append(el("div", { class: "hint" }, "Rates in 1/" + fe.rate_unit + "; errors from resampling the rates within their errors. Arrows marked 'does not occur' count as rate 0."));
+  return box;
 }
 // Analyse all runs: inft wham on every run whose paths changed since its last analysis (at most 4 at a time)
 function analyseAllButton() {

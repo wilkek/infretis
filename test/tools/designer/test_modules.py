@@ -265,3 +265,60 @@ def test_space_warning(monkeypatch, tmp_path):
     assert "nearly full" in O.warning(str(tmp_path))
     monkeypatch.setattr(O, "space", lambda p: {"free": 100 << 30, "total": 200 << 30, "inodes_total": 100, "inodes_free": 50})
     assert O.warning(str(tmp_path)) == ""
+
+
+# ------------------------------------------------------------------ free energy of the states (Rates page)
+
+from infretis.tools.designer import state_network as SN  # noqa: E402
+
+
+def _sn_system(names, arrows):
+    states = [{"id": f"s{i}", "name": n} for i, n in enumerate(names)]
+    ids = {n: f"s{i}" for i, n in enumerate(names)}
+    trans = [{"id": f"t{i}", "from": ids[a], "targets": [ids[x] for x in b]} for i, (a, b) in enumerate(arrows)]
+    return {"states": states, "transitions": trans}
+
+
+def _sn_run(i, frm, to, rate=None, rel=0.1, **kw):
+    v = {"transition": f"t{i}", "from": frm, "to": to, "exists": True, "started": True}
+    if rate is not None:
+        v["rate"] = {"per_phase_point": rate, "per_time": rate * 100, "time_unit": "ps", "rel_err": rel}
+    v.update(kw)
+    return v
+
+
+def test_state_free_energies_from_boltzmann_rates():
+    E = {"A": 0.0, "B": 2.0, "C": 1.0}
+    arrows = [(a, [b]) for a in E for b in E if a != b]
+    status = {f"{a}_to_{b[0]}": _sn_run(i, a, b, np.exp(-(max(E[a], E[b[0]]) + 3 - E[a])))
+              for i, (a, b) in enumerate(arrows)}
+    r = SN.analyse_states(_sn_system(list(E), arrows), status)
+    assert r["complete"] and r["missing"] == [] and r["rate_unit"] == "ps"
+    g = r["groups"][0]
+    for s, e in E.items():
+        assert g["F"][s] == pytest.approx(e, abs=1e-9)
+        assert 0 < g["F_err"]["B"] < 1
+    assert all(abs(d["flux_ratio"] - 1) < 1e-9 for d in g["detailed_balance"])
+    assert {(p["a"], p["b"]): p["dF"] for p in r["pairs"]}[("A", "B")] == pytest.approx(2.0)
+
+
+def test_state_free_energies_branching_and_incomplete():
+    arrows = [("A", ["B", "C"]), ("B", ["A"]), ("C", ["A"]), ("A", ["D"])]
+    status = {
+        "A_any": _sn_run(0, "A", ["B", "C"], 3.0, end_states={"weighted_fractions": {"B": 1 / 3, "C": 2 / 3}}),
+        "B_to_A": _sn_run(1, "B", ["A"], 1.0),
+        "C_to_A": _sn_run(2, "C", ["A"], 0.0),            # no path at lambda_B yet
+        "A_to_D": _sn_run(3, "A", ["D"], None, excluded=False, started=False),
+    }
+    r = SN.analyse_states(_sn_system(["A", "B", "C", "D"], arrows), status)
+    assert not r["complete"]
+    edges = {(e["source"], e["target"]): e["rate"] for e in r["edges"]}
+    assert edges == {("A", "B"): pytest.approx(100.0), ("A", "C"): pytest.approx(200.0), ("B", "A"): pytest.approx(100.0)}   # per time
+    assert [g["states"] for g in r["groups"]] == [["A", "B"]]
+    assert r["groups"][0]["F"] == {"A": pytest.approx(0.0), "B": pytest.approx(0.0)}
+    assert sorted(r["isolated"]) == ["C", "D"]
+    reasons = {m["arrow"]: m["reason"] for m in r["missing"]}
+    assert reasons == {"C → A": "no path has reached λ_B yet", "A → D": "not started"}
+    # an arrow that does not occur is not missing
+    status["A_to_D"]["excluded"] = True
+    assert "A → D" not in {m["arrow"] for m in SN.analyse_states(_sn_system(["A", "B", "C", "D"], arrows), status)["missing"]}
