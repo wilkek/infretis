@@ -753,18 +753,27 @@ function wrapWords(text, maxc) {
   String(text).split(/\s+/).forEach(w => { if (cur && (cur + " " + w).length > maxc) { out.push(cur); cur = w; } else cur = cur ? cur + " " + w : w; });
   if (cur) out.push(cur); return out;
 }
-function sideText(g, path, s, items, off = 7) {
+// boxes already placed in this drawing (draw() empties the list): later boxes keep clear of them if they can
+let LABEL_BOXES = [];
+function boxesHit(r, list, pad) { return list.some(q => r.x < q.x + q.w + pad && q.x < r.x + r.w + pad && r.y < q.y + q.h + pad && q.y < r.y + r.h + pad); }
+function sideText(g, path, s, items, off = -4) {
   items = items.filter(l => l && l.text); if (!items.length) return;
   const lines = items.flatMap(l => wrapWords(l.text, 26).map(text => ({ text, cls: l.cls })));
   const lh = 14, pad = 5, cw = l => /\brate\b/.test(l.cls || "") && !/pending|off/.test(l.cls || "") ? 7.1 : 6.5;   // bold rate lines are wider
   const w = Math.max(...lines.map(l => l.text.length * cw(l))) + 2 * pad, h = lines.length * lh + 2 * pad - 2;
-  const p = bez(path, s); let nx = -path.uy, ny = path.ux;
+  let nx = -path.uy, ny = path.ux;
   if (path.bend < 0 || (path.bend === 0 && ny > 0)) { nx = -nx; ny = -ny; }
-  const dist = off + Math.abs(nx) * w / 2 + Math.abs(ny) * h / 2, cx = p.x + nx * dist, cy = p.y + ny * dist;
-  const r = document.createElementNS(svgNS, "rect"); r.setAttribute("class", "lbox");
-  r.setAttribute("x", cx - w / 2); r.setAttribute("y", cy - h / 2); r.setAttribute("width", w); r.setAttribute("height", h); r.setAttribute("rx", 5);
-  g.append(r);
-  lines.forEach((l, k) => textAt(g, { x: cx, y: cy - h / 2 + pad + lh * (k + 0.5) - 1 }, l.text, l.cls));
+  // off < 0: the box reaches a few px over its arrow (it belongs to it), but never onto a state box
+  const at = u => { const p = bez(path, u), dist = off + Math.abs(nx) * w / 2 + Math.abs(ny) * h / 2; const cx = p.x + nx * dist, cy = p.y + ny * dist; return { x: cx - w / 2, y: cy - h / 2, w, h, cx, cy }; };
+  const states = sys.states.map(st => { const bw = boxW(st); return { x: st.x - bw / 2, y: st.y - 34, w: bw, h: 68 }; });
+  const tries = [s, 0.5, 0.45, 0.55, 0.4, 0.6, 0.35, 0.65, 0.3, 0.7, 0.25, 0.75].filter((u, i, arr) => arr.indexOf(u) === i);
+  const free = tries.map(at).filter(r => !boxesHit(r, states, 4));
+  const r = free.find(x => !boxesHit(x, LABEL_BOXES, 3)) || free[0] || at(s);
+  LABEL_BOXES.push(r);
+  const rect = document.createElementNS(svgNS, "rect"); rect.setAttribute("class", "lbox");
+  rect.setAttribute("x", r.x); rect.setAttribute("y", r.y); rect.setAttribute("width", w); rect.setAttribute("height", h); rect.setAttribute("rx", 5);
+  g.prepend(rect);   // under the arrow's line: where they overlap, the arrow stays visible across the box edge
+  lines.forEach((l, k) => textAt(g, { x: r.cx, y: r.y + pad + lh * (k + 0.5) - 1 }, l.text, l.cls));
 }
 function rateLabel(g, p, s, text, pending, cls) { if (text) textAt(g, labelPos(p, s, 13), text, "rate" + (pending ? " pending" : "") + (cls ? " " + cls : "")); }
 // point on the border of a state box (140 x 64) in the direction (ux, uy) from its centre
@@ -801,7 +810,7 @@ function textAt(g, pos, text, cls) {
   if (cls) tx.setAttribute("class", cls); tx.textContent = text; g.append(tx); return tx;
 }
 function draw() {
-  const nodes = $("#nodes"), edges = $("#edges"), ph = $("#placeholder"); nodes.innerHTML = ""; edges.innerHTML = ""; ph.innerHTML = "";
+  const nodes = $("#nodes"), edges = $("#edges"), ph = $("#placeholder"); nodes.innerHTML = ""; edges.innerHTML = ""; ph.innerHTML = ""; LABEL_BOXES = [];
   if (!sys.states.length) {
     const w = ($("#svg").clientWidth || 800) / ZOOM, h = ($("#svg").clientHeight || 500) / ZOOM;
     [["Draw the rate scheme here", 0], ["1. drop the structure file of every (meta)stable state here (or + State and upload it)", 26], ["2. + Arrow from the start state to the end state: one arrow = one RETIS run", 48], ["3. detect the order parameter of every arrow, then Generate runs", 70]].forEach(([txt, dy], i) => {
