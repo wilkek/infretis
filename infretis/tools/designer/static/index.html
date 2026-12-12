@@ -302,6 +302,16 @@
   nav#steps .step.current:not(.page) { color:var(--ink); }
   nav#steps .step.page { box-shadow:inset 0 -2px 0 var(--accent); }
   nav#steps .todo-text { align-self:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:400; }
+  /* one framed group per page; the steps inside are steps on that page, not pages of their own */
+  nav#steps .pgroup { display:flex; align-items:center; flex:none; margin:6px 8px 6px 0; padding:0 4px 0 0; border:1px solid var(--line); border-radius:10px; background:#fff; }
+  nav#steps .pgroup.on { border-color:#c7d2fe; background:var(--accent-soft); box-shadow:inset 0 -2px 0 var(--accent); }
+  nav#steps .plabel { align-self:stretch; display:flex; align-items:center; padding:0 10px; margin-right:2px; border-right:1px solid var(--line); font-size:10.5px; font-weight:700; letter-spacing:.07em; text-transform:uppercase; color:var(--muted); cursor:pointer; white-space:nowrap; border-radius:10px 0 0 10px; }
+  nav#steps .pgroup.on .plabel { color:var(--accent); border-right-color:#c7d2fe; }
+  nav#steps .plabel:hover { color:var(--accent); }
+  nav#steps .chev { color:#94a3b8; font-size:14px; padding:0 1px; }
+  nav#steps .pgroup .step, nav#steps .pgroup .step.current { align-self:center; padding:4px 8px 4px 6px; border-bottom:none; border-radius:7px; box-shadow:none; background:none; }
+  nav#steps .pgroup .step:hover { background:rgba(255,255,255,.7); }
+  nav#steps .pgroup .step.current { font-weight:600; color:var(--ink); }
   /* regenerate menu: placed by script inside the window (position:fixed) */
   #regen-menu { position:fixed; z-index:70; min-width:min(420px, calc(100vw - 16px)); max-width:calc(100vw - 16px); overflow:auto; }
   #regen-menu button { white-space:normal; }
@@ -612,7 +622,15 @@ function progress() {
 function renderSteps() {
   const nav = $("#steps"), scroll = nav.scrollLeft; nav.innerHTML = "";
   const steps = progress(); const cur = steps.findIndex(x => !x.done);
-  steps.forEach((x, i) => nav.append(el("div", { class: "step" + (x.done ? " done" : "") + (i === cur ? " current" : "") + (STEP_PAGE[i] === PAGE ? " page" : ""), title: PAGE_HELP[STEP_PAGE[i]] + "\n" + (x.done ? "done" : "to do: " + x.todo) + ((x.warn || []).length ? "\nnot clearly committed before λ_B: " + x.warn.join(", ") : ""), onclick: () => stepAction(i) }, el("span", { class: "n" }, x.done ? "✓" : String(i + 1)), x.name + ((x.warn || []).length ? " ⚠" : ""))));
+  // the steps grouped by page: Engine ... Generate are steps on one page (the drawing), MD, RETIS and Rates pages of their own
+  const groups = [];
+  steps.forEach((x, i) => { const p = STEP_PAGE[i]; let g = groups[groups.length - 1]; if (!g || g.page !== p) groups.push(g = { page: p, idx: [] }); g.idx.push(i); });
+  groups.forEach(g => {
+    const box = el("div", { class: "pgroup" + (g.page === PAGE ? " on" : ""), title: PAGE_HELP[g.page] + (g.idx.length > 1 ? "\nsteps " + (g.idx[0] + 1) + "–" + (g.idx[g.idx.length - 1] + 1) + " are all done on this page" : "") },
+      el("span", { class: "plabel", onclick: () => { if (PAGE !== g.page) showPage(g.page); } }, PAGE_NAME[g.page]));
+    g.idx.forEach((i, k) => { const x = steps[i]; if (k) box.append(el("span", { class: "chev" }, "›")); box.append(el("div", { class: "step" + (x.done ? " done" : "") + (i === cur ? " current" : ""), title: PAGE_HELP[STEP_PAGE[i]] + "\n" + (x.done ? "done" : "to do: " + x.todo) + ((x.warn || []).length ? "\nnot clearly committed before λ_B: " + x.warn.join(", ") : ""), onclick: () => stepAction(i) }, el("span", { class: "n" }, x.done ? "✓" : String(i + 1)), x.name + ((x.warn || []).length ? " ⚠" : ""))); });
+    nav.append(box);
+  });
   const todo = cur < 0 ? "all done: the rates are in the scheme and in Status" : "next: " + steps[cur].todo;
   nav.append(el("div", { class: "todo-text", title: todo }, todo));
   nav.scrollLeft = scroll;   // rebuilding the bar must not scroll it back to the start
@@ -620,6 +638,7 @@ function renderSteps() {
 // the step bar works like the sheets of a workbook: Engine ... Generate share the drawing, MD, RETIS and Rates are pages of their own
 let PAGE = "scheme";
 const STEP_PAGE = ["scheme", "scheme", "scheme", "scheme", "scheme", "md", "retis", "retis", "retis", "rates"];
+const PAGE_NAME = { scheme: "Scheme", md: "MD", retis: "RETIS", rates: "Rates" };
 const PAGE_HELP = { scheme: "the drawing: engine, states, arrows, order parameters", md: "MD page: one sheet per state (temperature, λ, skipped start, failures)", retis: "RETIS page: one sheet per run (flux, crossing probability, rate, block errors, free energy)", rates: "the scheme with the rates (read-only); click an arrow or a state to open its page" };
 function showPage(p) {
   PAGE = p; document.body.classList.remove("p-scheme", "p-md", "p-retis", "p-rates"); document.body.classList.add("p-" + p);

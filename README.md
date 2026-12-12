@@ -118,13 +118,13 @@ with a structure), arrows are the transitions whose rates are wanted.
 For every arrow the page detects an order parameter that separates the
 structures, and it writes one `inft infinit` run directory per run.
 
-Install (the designer and the packed storage live on the `packed_store` branches; the runs also need
+Install (the designer and the packed storage live on the `packed_store_gui` branches; the runs also need
 the matching inftools for `inft infinit`):
 
 ```
 python -m venv ~/venvs/infretissimo && source ~/venvs/infretissimo/bin/activate
-pip install "git+https://github.com/wilkek/infretis.git@packed_store" \
-            "git+https://github.com/wilkek/inftools.git@packed_store"
+pip install "git+https://github.com/wilkek/infretis.git@packed_store_gui" \
+            "git+https://github.com/wilkek/inftools.git@packed_store_gui"
 ```
 
 The MD engine itself (LAMMPS, GROMACS, ...) is the cluster's own; name it in the engine fields or with
