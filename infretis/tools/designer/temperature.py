@@ -10,6 +10,13 @@ itself is the first member of its series (its own temperature).
 states) and fits ln k = ln k₀ − E_a / (k_B T) per arrow with ``arrhenius.fit`` (weights from the rate errors).
 At any typed-in temperature it predicts every rate (with a 1σ band) and the free energies of the states from them.
 
+Direction components (``components``): an arrow can carry hop vectors Δr per end state (``hops`` in the
+drawing: one vector per equivalent channel, equal shares). The component of its rate along a unit axis n is
+k_n = k · ⟨(Δr̂·n)²⟩ (mean over the channels), in a plane with unit normal m it is k − k_m, so that
+k = k_x + k_y + k_z and k_xy = k_x + k_y. The geometric factor does not depend on T: per arrow a component has
+the E_a of the arrow and only k₀ changes. The sum over all arrows out of a state (its escape rate along n)
+mixes channels with different barriers, so its E_a does depend on the direction; ``series`` gives both.
+
 Units: temperatures as in the engine (K, or reduced units for oxDNA / turtlemd with k_B = 1). E_a is given as
 E_a / k_B in the temperature unit, as E_a / (k_B T_base) and, for kelvin, in eV.
 """
@@ -133,9 +140,122 @@ def _fit_entry(points: List[Dict[str, Any]], kel: bool, T_base: float) -> Option
     return f
 
 
-def series(base: str, at: Optional[float] = None, status_fn=None) -> Dict[str, Any]:
+AXES = {"x": ("axis", (1, 0, 0)), "y": ("axis", (0, 1, 0)), "z": ("axis", (0, 0, 1)),
+        "xy": ("plane", (0, 0, 1)), "xz": ("plane", (0, 1, 0)), "yz": ("plane", (1, 0, 0))}
+
+
+def _vec(text: str) -> List[float]:
+    v = [float(x) for x in text.replace(",", " ").split()]
+    if len(v) != 3:
+        raise ValueError(f"a vector needs three numbers: {text!r}")
+    return v
+
+
+def parse_hops(value: Any) -> List[List[float]]:
+    """Hop vectors of one arrow head: "x y z; x y z" (or a list of triples); zero vectors are refused."""
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        vecs = [_vec(part) for part in value.split(";") if part.strip()]
+    else:
+        vecs = [[float(c) for c in v] for v in value]
+    for v in vecs:
+        if len(v) != 3 or sum(c * c for c in v) == 0:
+            raise ValueError(f"hop vector {v}: three numbers, not all zero")
+    return vecs
+
+
+def parse_component(spec: str) -> Dict[str, Any]:
+    """'x', 'y', 'z', 'xy', 'xz', 'yz', 'axis a b c' or 'plane a b c' (plane given by its normal)."""
+    s = str(spec).strip()
+    if s in AXES:
+        kind, n = AXES[s]
+        return {"name": s, "kind": kind, "n": list(n)}
+    for kind in ("axis", "plane"):
+        if s.startswith(kind):
+            n = _vec(s[len(kind):].strip(" :=[]()"))
+            if sum(c * c for c in n) == 0:
+                raise ValueError(f"{s}: the vector must not be zero")
+            label = " ".join(f"{c:g}" for c in n)
+            return {"name": f"[{label}]" if kind == "axis" else f"⊥[{label}]", "kind": kind, "n": n}
+    raise ValueError(f"unknown component {spec!r}: x, y, z, xy, xz, yz, 'axis a b c' or 'plane a b c'")
+
+
+def weight(vectors: List[List[float]], comp: Dict[str, Any]) -> float:
+    """Share of the rate along an axis (mean cos² over the channels) or in a plane (1 − that of its normal)."""
+    n = comp["n"]
+    nn = sum(c * c for c in n) ** 0.5
+    cos2 = []
+    for v in vectors:
+        vv = sum(c * c for c in v) ** 0.5
+        cos2.append((sum(a * b for a, b in zip(v, n)) / (vv * nn)) ** 2)
+    w = sum(cos2) / len(cos2)
+    return w if comp["kind"] == "axis" else 1.0 - w
+
+
+def hops_by_arrow(system: Dict[str, Any]) -> Dict[tuple, List[List[float]]]:
+    """(source name, target name) -> hop vectors, from the ``hops`` of the arrows of a drawing."""
+    names = {s["id"]: s.get("name") or s["id"] for s in system.get("states", [])}
+    out = {}
+    for t in system.get("transitions", []):
+        for target, val in (t.get("hops") or {}).items():
+            vecs = parse_hops(val)
+            if vecs and t["from"] in names and target in names:
+                out[(names[t["from"]], names[target])] = vecs
+    return out
+
+
+def _scaled(points: List[Dict[str, Any]], w: float) -> List[Dict[str, Any]]:
+    return [{**p, "k": p["k"] * w, "sigma": p["sigma"] * w if p.get("sigma") is not None else None} for p in points]
+
+
+def add_components(out: Dict[str, Any], hops: Dict[tuple, List[List[float]]], comps: List[Dict[str, Any]],
+                   kel: bool, T_base: float) -> None:
+    """Direction components per arrow and per start state (escape rate) into a ``series`` result."""
+    out["components"] = [c["name"] for c in comps]
+    by_source: Dict[str, List[Dict[str, Any]]] = {}
+    for a in out["arrows"]:
+        vecs = hops.get((a["source"], a["target"]))
+        a["hops"] = vecs
+        if not vecs:
+            continue
+        a["components"] = []
+        for c in comps:
+            w = weight(vecs, c)
+            pts = _scaled(a["points"], w)
+            a["components"].append({"name": c["name"], "weight": w, "points": pts,
+                                    "fit": None if out.get("problem") or w <= 1e-12 else _fit_entry(pts, kel, T_base)})
+        by_source.setdefault(a["source"], []).append(a)
+    out["escape"] = []
+    for src, arrs in sorted(by_source.items()):
+        Ts = sorted(set.intersection(*[{p["T"] for p in a["points"]} for a in arrs]))
+        lines = []
+        for name, idx in [("all", None)] + [(c["name"], i) for i, c in enumerate(comps)]:
+            pts = []
+            for T in Ts:
+                k, var, ok = 0.0, 0.0, True
+                for a in arrs:
+                    p = next(q for q in a["points"] if q["T"] == T)
+                    w = 1.0 if idx is None else a["components"][idx]["weight"]
+                    k += p["k"] * w
+                    if p.get("sigma") is None:
+                        ok = False
+                    else:
+                        var += (p["sigma"] * w) ** 2
+                pts.append({"T": T, "k": k, "sigma": var ** 0.5 if ok else None})
+            lines.append({"name": name, "points": pts,
+                          "fit": None if out.get("problem") or not any(p["k"] > 0 for p in pts) else _fit_entry(pts, kel, T_base)})
+        no_hops = [f"{a['source']} → {a['target']}" for a in out["arrows"] if a["source"] == src and not a.get("hops")]
+        out["escape"].append({"source": src, "arrows": [a["target"] for a in arrs], "lines": lines,
+                              "without_hops": no_hops})
+
+
+def series(base: str, at: Optional[float] = None, status_fn=None,
+           components: Optional[List[str]] = None) -> Dict[str, Any]:
     """Rates of every arrow at every temperature, their Arrhenius fits, free energies of the states per
-    temperature, and (``at``) the rates and free energies predicted at another temperature."""
+    temperature, and (``at``) the rates and free energies predicted at another temperature. ``components``
+    (e.g. ["x", "y", "z", "xy", "axis 1 1 0"]): direction components of the arrows with hop vectors and of the
+    escape rates of their start states."""
     status_fn = status_fn or gen.status
     ms = members(base)
     base_sys = gen.normalize(_load(base))
@@ -161,6 +281,8 @@ def series(base: str, at: Optional[float] = None, status_fn=None) -> Dict[str, A
         a["points"].sort(key=lambda p: p["T"])
         a["fit"] = None if out.get("problem") else _fit_entry(a["points"], kel, T_base)
     out["arrows"] = sorted(arrows.values(), key=lambda a: (a["source"], a["target"]))
+    if components:
+        add_components(out, hops_by_arrow(base_sys), [parse_component(c) for c in components], kel, T_base)
     if at is not None:
         at = float(at)
         pred, pred_edges = [], []

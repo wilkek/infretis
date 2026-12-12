@@ -695,7 +695,35 @@ def api_temperature_series(body: Dict[str, Any], default_workdir: str) -> Dict[s
 
     wd = _workdir(gen.normalize(body["system"]), default_workdir)
     at = body.get("at")
-    return json_safe(TS.series(TS.base_of(wd), float(at) if at not in (None, "") else None))
+    return json_safe(TS.series(TS.base_of(wd), float(at) if at not in (None, "") else None,
+                               components=body.get("components") or None))
+
+
+def api_arrhenius_plot(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """The Arrhenius figure of the series as files (PDF, PNG, CSV) in <project>/plots/; GET /plot serves them."""
+    from infretis.tools.designer import arrhenius_plot as AP
+    from infretis.tools.designer import temperature as TS
+
+    wd = _workdir(gen.normalize(body["system"]), default_workdir)
+    base = TS.base_of(wd)
+    at = body.get("at")
+    at = float(at) if at not in (None, "") else None
+    ts = TS.series(base, at, components=body.get("components") or None)
+    return {**AP.save(ts, base, at), "workdir": base}
+
+
+PLOT_TYPES = {".pdf": "application/pdf", ".png": "image/png", ".svg": "image/svg+xml", ".csv": "text/csv"}
+
+
+def plot_file(workdir: str, name: str) -> Optional[str]:
+    """A file of <project>/plots/ (plain name, known type), else None."""
+    from infretis.tools.designer import temperature as TS
+
+    name = os.path.basename(name or "")
+    if not name or os.path.splitext(name)[1] not in PLOT_TYPES:
+        return None
+    path = os.path.join(TS.base_of(os.path.abspath(os.path.expanduser(workdir))), "plots", name)
+    return path if os.path.isfile(path) else None
 
 
 def api_adjust_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
@@ -1196,6 +1224,21 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(data)))
                 self.end_headers()
                 self.wfile.write(data)
+            elif path == "/plot":
+                found = plot_file(query.get("workdir") or self.workdir, query.get("name", ""))
+                if not found:
+                    self._json(404, {"error": "no such plot"})
+                    return
+                with open(found, "rb") as fh:
+                    data = fh.read()
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Type", PLOT_TYPES[os.path.splitext(found)[1]])
+                self.send_header("Cache-Control", "no-store")
+                if query.get("download"):
+                    self.send_header("Content-Disposition", f'attachment; filename="{os.path.basename(found)}"')
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
             elif path == "/api/engines":
                 self._json(200, {"engines": ENGINES, "defaults": gen.DEFAULTS, "settings_help": gen.SETTINGS_HELP,
                                  "workdir": os.path.abspath(self.workdir), "partitions": api_partitions()})
@@ -1264,6 +1307,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, api_add_temperatures(body, self.workdir))
             elif self.path == "/api/temperature_series":
                 self._json(HTTPStatus.OK, api_temperature_series(body, self.workdir))
+            elif self.path == "/api/arrhenius_plot":
+                self._json(HTTPStatus.OK, api_arrhenius_plot(body, self.workdir))
             elif self.path == "/api/home":
                 self._json(HTTPStatus.OK, api_home(self.workdir))
             elif self.path == "/api/start":

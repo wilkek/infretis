@@ -1137,6 +1137,7 @@ function renderInspector() {
     nodes.push(el("div", { class: "lockbox" }, "🔒 Locked in: the run " + runName(t) + " has started (or has a job), so its order parameter, arrow heads and interfaces are fixed. Its progress is on the RETIS page."));
   }
   nodes.push(excludeRow(t));
+  nodes.push(hopsRow(t));
   const v = RATES[t.id];
   if (v && v.exists) nodes.push(el("div", { class: "row" }, el("button", { "data-keep": "1", onclick: () => { RETIS_TAB = runName(t); showPage("retis"); } }, "open its RETIS page"), el("span", { class: "hint" }, runState(v))));
   nodes.reverse().forEach(after);
@@ -1172,6 +1173,26 @@ function excludeRow(t) {
   const apply = async () => { if (cb.checked) t.exclude = why.value.trim() || "set by hand"; else delete t.exclude; draw(); updateRunButtons(); await saveQuiet(); if (PAGE === "retis") renderRetisPage(false); };
   cb.onchange = apply; why.onchange = () => { if (cb.checked) apply(); };
   box.append(el("label", { title: "The transition does not occur (or not in RETIS): Generate writes no run for it and Run RETIS skips it. The arrow stays in the drawing, grey and dashed." }, cb, " does not occur"), why);
+  return box;
+}
+// hop vectors of an arrow per arrow head (Δr of the migrating defect, e.g. Å): for the x / y / z / plane / axis
+// components of k(T) in the temperature series (temperature.py); several equivalent channels separated by ";"
+function hopsRow(t) {
+  const box = el("div", {}, el("div", { class: "hint" }, el("b", {}, "Hop vectors Δr"), " per arrow head (optional; for the x/y/z, plane and axis components of k(T) on the Rates page): three numbers, equivalent channels separated by ;"));
+  targetsOf(t).forEach(id => {
+    const s = stateById(id); if (!s) return;
+    const cur = (t.hops || {})[id] || "";
+    const msg = el("span", { class: "hint" });
+    const inp = el("input", { type: "text", size: 30, "data-keep": "1", value: Array.isArray(cur) ? cur.map(v => v.join(" ")).join("; ") : cur, placeholder: "e.g. 4.2 0 0; -4.2 0 0" });
+    inp.onchange = async () => {
+      const txt = inp.value.trim();
+      const bad = txt && txt.split(";").filter(x => x.trim()).some(x => { const v = x.trim().split(/[\s,]+/).map(Number); return v.length !== 3 || v.some(c => !isFinite(c)) || v.every(c => c === 0); });
+      if (bad) { msg.textContent = "three numbers per vector, not all zero"; msg.className = "bad"; return; }
+      t.hops = t.hops || {}; if (txt) t.hops[id] = txt; else delete t.hops[id]; if (!Object.keys(t.hops).length) delete t.hops;
+      msg.textContent = "saved"; msg.className = "hint"; await saveQuiet(); TSERIES = null;
+    };
+    box.append(el("div", { class: "row" }, el("span", {}, "→ " + s.name + " "), inp, msg));
+  });
   return box;
 }
 async function saveQuiet() { if (!($("#sysname").value.trim() || ($("#workdir").value && $("#workdir").value !== BASE))) return; sync(); try { await api("/api/system", { system: sys }); } catch (e) { log(e.message, "bad"); } }
@@ -1929,16 +1950,49 @@ async function tempsDialog() {
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
 $("#btn-temps").onclick = () => tempsDialog();
+let TS_COMP = new Set(), TS_CUSTOM = "", TS_PLOT = null;
+function tsComponents() { return [...TS_COMP].concat(TS_CUSTOM.split(";").map(s => s.trim()).filter(Boolean)); }
+const TS_COLORS = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#dc2626", "#0891b2", "#ca8a04", "#db2777"];
+// points with error bars + dashed fit line per [label, points, fit] (x = 1/T, log k)
+function tsLines(list) {
+  const out = [];
+  list.forEach(([label, points, f], i) => {
+    const color = TS_COLORS[i % TS_COLORS.length], ps = points.filter(p => p.k > 0);
+    const pts = ps.map(p => [1 / p.T, p.k]), bars = ps.filter(p => p.sigma).map(p => [1 / p.T, Math.max(p.k - p.sigma, p.k * 0.05), p.k + p.sigma]);
+    out.push({ pts, color, dots: true, noline: true, r: 3, bars, label });
+    if (f && pts.length) { const xs = pts.map(p => p[0]); const lo = Math.min(...xs), hi = Math.max(...xs), span = (hi - lo) || hi * 0.1; const line = []; for (let j = 0; j <= 20; j++) { const x = lo - 0.1 * span + 1.2 * span * j / 20; line.push([x, Math.exp(f.lnk0 - f.Ea_over_kB * x)]); } out.push({ pts: line, color, dash: "4 3" }); }
+  });
+  return out;
+}
 function tempSeriesCard() {
   const box = el("div", { class: "fecard" }, el("h3", {}, "Temperature series"));
   const atIn = el("input", { type: "text", size: 8, value: TS_AT, placeholder: "T" });
   const go = el("button", { class: "primary", onclick: async () => {
     TS_AT = atIn.value.trim(); busy(true, "rates of all temperatures");
-    try { sync(); TSERIES = await api("/api/temperature_series", { system: sys, at: TS_AT || null }); } catch (e) { log(e.message.split("\n")[0], "bad"); }
+    try { sync(); TS_CUSTOM = custom.value.trim(); TSERIES = await api("/api/temperature_series", { system: sys, at: TS_AT || null, components: tsComponents() }); } catch (e) { log(e.message.split("\n")[0], "bad"); }
     busy(false); renderInspector();
   } }, TSERIES ? "Update" : "Fit over temperatures");
-  box.append(el("div", { class: "row" }, go, el("span", { class: "hint" }, "predict at T ="), atIn),
+  // direction components of k(T): axes, planes, a custom axis / plane (needs hop vectors on the arrows)
+  const compBox = el("div", { class: "row" }, el("span", { class: "hint" }, "components:"));
+  ["x", "y", "z", "xy", "xz", "yz"].forEach(c => { const cb = el("input", { type: "checkbox" }); cb.checked = TS_COMP.has(c); cb.onchange = () => { if (cb.checked) TS_COMP.add(c); else TS_COMP.delete(c); }; compBox.append(el("label", {}, cb, " " + c)); });
+  const custom = el("input", { type: "text", size: 22, value: TS_CUSTOM, placeholder: "axis 1 1 0; plane 1 1 0", title: "custom directions, separated by ;  —  'axis a b c': along that axis; 'plane a b c': in the plane with that normal" });
+  custom.onchange = () => { TS_CUSTOM = custom.value.trim(); };
+  compBox.append(custom);
+  const plotMsg = el("div", { class: "hint" });
+  const plotBtn = el("button", { title: "the figure as PDF and PNG, the numbers as CSV, in <project>/plots/", onclick: async () => {
+    TS_AT = atIn.value.trim(); TS_CUSTOM = custom.value.trim(); busy(true, "plotting");
+    try { sync(); const r = await api("/api/arrhenius_plot", { system: sys, at: TS_AT || null, components: tsComponents() }); TS_PLOT = r; renderInspector(); log("saved " + r.files.join(", ") + " in " + r.folder, "ok"); }
+    catch (e) { plotMsg.textContent = e.message.split("\n")[0]; plotMsg.className = "bad"; }
+    busy(false);
+  } }, "Save plot");
+  box.append(el("div", { class: "row" }, go, el("span", { class: "hint" }, "predict at T ="), atIn, plotBtn), compBox, plotMsg,
     el("div", { class: "hint" }, TEMPS.members.length + " temperatures: " + TEMPS.members.map(m => m.T).join(", ") + " (" + TEMPS.T_unit + ")"));
+  if (TS_PLOT) {
+    const u = n => "/plot?workdir=" + encodeURIComponent(TS_PLOT.workdir) + "&name=" + encodeURIComponent(n);
+    box.append(el("div", { class: "row" }, el("span", { class: "hint" }, "saved in " + TS_PLOT.folder + ": "),
+      ...TS_PLOT.files.map(f => el("a", { href: u(f) + "&download=1", download: f, style: "margin-right:8px" }, f.split(".").pop().toUpperCase()))),
+      el("a", { href: u(TS_PLOT.png), target: "_blank" }, el("img", { src: u(TS_PLOT.png), style: "max-width:100%; border:1px solid #e5e7eb" })));
+  }
   const ts = TSERIES; if (!ts) return box;
   if (ts.problem) box.append(el("div", { class: "bad" }, ts.problem));
   const unitE = ts.kelvin ? "eV" : "energy units (k_B = 1)";
@@ -1946,12 +2000,18 @@ function tempSeriesCard() {
   // per arrow: k(T) points with error bars, the fit line, E_a
   (ts.arrows || []).forEach(a => {
     const f = a.fit, pts = a.points.map(p => [1 / p.T, p.k]), bars = a.points.filter(p => p.sigma).map(p => [1 / p.T, Math.max(p.k - p.sigma, p.k * 0.05), p.k + p.sigma]);
-    const series = [{ pts, color: "#2563eb", dots: true, noline: true, r: 3, bars }];
-    if (f) { const xs = pts.map(p => p[0]); const lo = Math.min(...xs), hi = Math.max(...xs), span = (hi - lo) || hi * 0.1; const line = []; for (let i = 0; i <= 20; i++) { const x = lo - 0.1 * span + 1.2 * span * i / 20; line.push([x, Math.exp(f.lnk0 - f.Ea_over_kB * x)]); } series.push({ pts: line, color: "#ea580c", dash: "4 3" }); }
-    box.append(linePlot({ W: 420, H: 190, title: a.source + " → " + a.target, subtitle: f ? "E_a = " + (ts.kelvin ? sigTxt(f.Ea_eV, f.Ea_eV_err) + " eV" : sigTxt(f.Ea_over_kB, f.Ea_over_kB_err) + " " + unitE) : a.points.length + " temperature(s): a fit needs two", series, logy: true, xlabel: "1 / T", ylabel: "k" }));
+    const series = tsLines([["k", a.points, f]].concat((a.components || []).map(c => ["k_" + c.name, c.points, c.fit])));
+    box.append(linePlot({ W: 420, H: a.components ? 230 : 190, legend: !!a.components, title: a.source + " → " + a.target + (ts.components && !a.hops ? " (no hop vector)" : ""), subtitle: f ? "E_a = " + (ts.kelvin ? sigTxt(f.Ea_eV, f.Ea_eV_err) + " eV" : sigTxt(f.Ea_over_kB, f.Ea_over_kB_err) + " " + unitE) : a.points.length + " temperature(s): a fit needs two", series, logy: true, xlabel: "1 / T", ylabel: "k" }));
     if (f) box.append(el("div", { class: "hint" }, "E_a/k_B = " + sigTxt(f.Ea_over_kB, f.Ea_over_kB_err) + (ts.kelvin ? " K" : "") + " = " + sigTxt(f.Ea_kTbase, f.Ea_kTbase_err) + " k_BT at T = " + ts.T_base + " · k₀ = " + sigTxt(f.k0) + " /" + (ts.rate_unit || "") + " · R² = " + (f.r2 != null ? f.r2.toFixed(3) : "–") + " · " + f.n + " temperatures" + (f.weighted ? ", weighted by the rate errors" : "")));
   });
   if (!(ts.arrows || []).length) box.append(el("div", { class: "hint" }, "No arrow has a rate at any temperature yet."));
+  (ts.escape || []).forEach(e => {
+    box.append(linePlot({ W: 420, H: 230, legend: true, title: "escape rate of " + e.source, subtitle: "to " + e.arrows.join(", "), xlabel: "1 / T", ylabel: "k",
+      logy: true, series: tsLines(e.lines.map(l => [l.name === "all" ? "all" : "k_" + l.name, l.points, l.fit])) }));
+    box.append(el("div", { class: "hint" }, e.lines.map(l => (l.name === "all" ? "all" : "k_" + l.name) + ": " + (l.fit ? (ts.kelvin ? "E_a = " + sigTxt(l.fit.Ea_eV, l.fit.Ea_eV_err) + " eV" : "E_a/k_B = " + sigTxt(l.fit.Ea_over_kB, l.fit.Ea_over_kB_err)) : "no fit")).join(" · ") +
+      (e.without_hops.length ? " — left out (no hop vector): " + e.without_hops.join(", ") : "")));
+  });
+  if (ts.components && !(ts.escape || []).length) box.append(el("div", { class: "hint" }, "Components need hop vectors: select an arrow on the drawing page and fill in Δr per arrow head."));
   // free energies of the states per temperature
   const Tk = Object.keys(ts.fe || {}), names = sys.states.map(s => s.name);
   const ftab = el("table", {}, el("tr", {}, el("th", {}, "F (k_BT)"), ...Tk.map(T => el("th", {}, "T = " + T))));

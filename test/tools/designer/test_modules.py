@@ -418,6 +418,71 @@ def test_temperature_kelvin_units(tmp_path):
     assert f["Ea_eV"] == pytest.approx(0.3, rel=1e-6)
 
 
+def test_temperature_components_and_plot(tmp_path):
+    import json as _json
+
+    from infretis.tools.designer import arrhenius_plot as AP
+    from infretis.tools.designer import temperature as TS
+
+    base = tmp_path / "proj"
+    base.mkdir()
+    sysd = {"name": "proj", "workdir": str(base), "engine": {"class": "ase", "settings": {"temperature": 300}},
+            "settings": {}, "states": [{"id": "a", "name": "A"}, {"id": "b", "name": "B"}, {"id": "c", "name": "C"}],
+            "transitions": [{"id": "t1", "from": "a", "targets": ["b"], "hops": {"b": "3 0 0; -3 0 0"}},
+                            {"id": "t2", "from": "b", "targets": ["a"]},
+                            {"id": "t3", "from": "a", "targets": ["c"], "hops": {"c": "0 0 3"}},
+                            {"id": "t4", "from": "c", "targets": ["a"]}]}
+    (base / "system.json").write_text(_json.dumps(sysd))
+    base = str(base)
+    TS.add_members(base, [350, 400])
+    kb = 8.617333262145e-5
+    E = {"t1": 0.2, "t2": 0.25, "t3": 0.4, "t4": 0.3}
+    ends = {"t1": ("A", "B"), "t2": ("B", "A"), "t3": ("A", "C"), "t4": ("C", "A")}
+
+    def status_fn(system, workdir):
+        T = TS.engine_T(system)
+        out = {}
+        for tid, (frm, to) in ends.items():
+            k = 1e12 * np.exp(-E[tid] / (kb * T))
+            out[f"{frm}_to_{to}"] = {"transition": tid, "from": frm, "to": [to], "exists": True, "started": True,
+                                     "rate": {"per_phase_point": k, "per_time": k, "time_unit": "s", "rel_err": 0.05}}
+        return out
+
+    with pytest.raises(ValueError):
+        TS.parse_component("w")
+    with pytest.raises(ValueError):
+        TS.parse_hops("1 2")
+    comps = ["x", "y", "z", "xy", "axis 1 1 0", "plane 0 0 1"]
+    r = TS.series(base, at=500, status_fn=status_fn, components=comps)
+    assert r["components"] == ["x", "y", "z", "xy", "[1 1 0]", "⊥[0 0 1]"]
+    arr = {(a["source"], a["target"]): a for a in r["arrows"]}
+    ab = {c["name"]: c for c in arr[("A", "B")]["components"]}
+    assert ab["x"]["weight"] == pytest.approx(1) and ab["y"]["weight"] == pytest.approx(0)
+    assert ab["y"]["fit"] is None
+    assert ab["[1 1 0]"]["weight"] == pytest.approx(0.5)
+    assert ab["[1 1 0]"]["fit"]["Ea_eV"] == pytest.approx(0.2, rel=1e-6)      # per arrow: the arrow's E_a
+    assert ab["xy"]["weight"] == pytest.approx(1) and ab["⊥[0 0 1]"]["weight"] == pytest.approx(1)
+    assert "components" not in arr[("B", "A")]                                   # no hop vector
+    esc = {e["source"]: e for e in r["escape"]}
+    lines = {ln["name"]: ln for ln in esc["A"]["lines"]}
+    assert lines["x"]["fit"]["Ea_eV"] == pytest.approx(0.2, rel=1e-6)          # only A->B is along x
+    assert lines["z"]["fit"]["Ea_eV"] == pytest.approx(0.4, rel=1e-6)          # only A->C is along z
+    for i, p in enumerate(lines["all"]["points"]):
+        assert p["k"] == pytest.approx(sum(lines[c]["points"][i]["k"] for c in "xyz"))
+    assert lines["⊥[0 0 1]"]["points"][0]["k"] == pytest.approx(lines["x"]["points"][0]["k"])
+    assert esc["A"]["without_hops"] == []
+    # the figure and the numbers as files
+    saved = AP.save(r, base, at=500)
+    for f in saved["files"]:
+        assert os.path.getsize(os.path.join(saved["folder"], f)) > 0
+    assert [f.split(".")[-1] for f in saved["files"]] == ["pdf", "png", "csv"]
+    rows = open(os.path.join(saved["folder"], saved["files"][2])).read()
+    assert "escape A" in rows and "k_x (weight 1)" in rows
+    # without components: no component keys, the plot still works
+    r0 = TS.series(base, status_fn=status_fn)
+    assert "escape" not in r0 and AP.save(r0, base)["files"]
+
+
 # ------------------------------------------------------------------ codepin (frozen code of the jobs)
 
 def _repo(path, name, text):
