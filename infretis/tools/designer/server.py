@@ -541,6 +541,44 @@ def api_retis_page(body: Dict[str, Any], default_workdir: str, progress=None) ->
     return out
 
 
+def api_analyse_all(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    """Analyse every run (inft wham, as the per-run Analyse button): runs whose analysis is up to date are
+    skipped, at most 4 run at the same time. body['names'] limits it to these runs."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from infretis.tools.designer import pages
+
+    system = gen.normalize(body["system"])
+    tdirs = os.path.join(_workdir(system, default_workdir), "transitions")
+    names = body.get("names") or sorted(
+        d for d in os.listdir(tdirs) if os.path.isfile(os.path.join(tdirs, d, "infretis.toml"))) if os.path.isdir(tdirs) else []
+    say = progress or (lambda s: None)
+    out: Dict[str, Any] = {}
+
+    def one(name: str) -> Dict[str, Any]:
+        tdir = os.path.join(tdirs, name)
+        before = pages.retis_page(system, tdir)
+        if before and before.get("status") == "ok" and not before.get("stale"):
+            return {"status": "ok", "up_to_date": True, "summary": before.get("summary"), "rel_err": before.get("rel_err"),
+                    "n_paths": before.get("n_paths")}
+        res = pages.retis_page(system, tdir, compute=True)
+        out1 = {k: res.get(k) for k in ("status", "summary", "rel_err", "n_paths", "reactive")}
+        out1["error"] = res.get("analysis_error")
+        return out1
+
+    say(f"analysing {len(names)} runs")
+    with ThreadPoolExecutor(max_workers=max(1, min(4, len(names)))) as pool:
+        futs = {pool.submit(one, n): n for n in names}
+        for k, fut in enumerate(as_completed(futs), 1):
+            n = futs[fut]
+            try:
+                out[n] = fut.result()
+            except Exception as err:  # pylint: disable=broad-except
+                out[n] = {"status": "failed", "error": str(err)[-500:]}
+            say(f"{k} of {len(names)} analysed (last: {n}, {out[n].get('status')})")
+    return {"runs": out}
+
+
 def api_adjust_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """Change the infinit rounds still to come and maxlength of a stopped or failed run (RETIS sheet).
 
@@ -1101,6 +1139,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_retis_page(body, self.workdir, progress), "retis_page")})
                 else:
                     self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
+            elif self.path == "/api/analyse_all":
+                self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_analyse_all(body, self.workdir, progress), "analyse all")})
             elif self.path == "/api/adjust_run":
                 self._json(HTTPStatus.OK, api_adjust_run(body, self.workdir))
             elif self.path == "/api/outsource_status":

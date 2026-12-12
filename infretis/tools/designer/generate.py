@@ -1339,6 +1339,8 @@ def rate_info(system: Dict[str, Any], tdir: str) -> Optional[Dict[str, Any]]:
     vals = {f["key"]: f.get("default") for f in ENGINES[eng["class"]]["fields"]}
     vals.update(eng.get("settings") or {})
     out = {"per_phase_point": r["rate_per_phase_point"], "source": r["source"]}
+    if r.get("rel_err") is not None:
+        out["rel_err"] = r["rel_err"]
     try:
         dt = float(vals.get("timestep")) * float(vals.get("subcycles"))
         out["per_time"] = r["rate_per_phase_point"] / dt

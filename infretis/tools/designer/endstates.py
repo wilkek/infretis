@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
 import re
 import sys
@@ -78,7 +79,20 @@ def last_frames(tdir: str, pns: List[int]) -> Dict[int, np.ndarray]:
 
 
 def wham_rate(tdir: str) -> Optional[Dict[str, float]]:
-    """Rate (per phase point) from an existing WHAM result."""
+    """Rate (per phase point) of a run: the newest of the designer's analysis (``inspect.json``, Analyse
+    on the RETIS / Rates page) and a WHAM result run by hand (``wham/runav_rate.txt``, also in combo*/)."""
+    found = []
+    cache = os.path.join(tdir, "inspect.json")
+    if os.path.isfile(cache):
+        try:
+            with open(cache, encoding="utf-8") as fh:
+                res = json.load(fh)
+            rate = (res.get("summary") or {}).get("rate") if res.get("status") == "ok" else None
+            if rate is not None:
+                found.append((os.path.getmtime(cache), {"rate_per_phase_point": float(rate), "source": cache,
+                                                         "rel_err": (res.get("rel_err") or {}).get("rate")}))
+        except (OSError, ValueError, TypeError):
+            pass
     cands = [os.path.join(tdir, "wham", "runav_rate.txt")]
     for d in sorted(glob.glob(os.path.join(tdir, "combo*")), reverse=True):
         cands.append(os.path.join(d, "wham", "runav_rate.txt"))
@@ -89,8 +103,9 @@ def wham_rate(tdir: str) -> Optional[Dict[str, float]]:
             except Exception:  # pylint: disable=broad-except
                 continue
             if ra.size:
-                return {"rate_per_phase_point": float(ra[-1, 2]), "source": f}
-    return None
+                found.append((os.path.getmtime(f), {"rate_per_phase_point": float(ra[-1, 2]), "source": f}))
+                break
+    return max(found, key=lambda x: x[0])[1] if found else None
 
 
 def analyse(tdir: str, nskip: int = 0) -> Optional[Dict[str, Any]]:

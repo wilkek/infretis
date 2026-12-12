@@ -650,7 +650,7 @@ function progress() {
       warn: live.filter(r => r.lambda_b_check && r.lambda_b_check.final && r.lambda_b_check.verdict !== "committed").map(r => r.name),
       todo: "the short infinit rounds run; before production each run checks on its P_cross that the paths are committed before λ_B (RETIS page, Status)" },
     { name: "Production", done: live.length > 0 && live.every(r => r.finished || runConverged(r)), todo: "the production rounds run; each stops by itself once the block error of its rate does not move anymore" },
-    { name: "Rates", done: runs.length > 0 && runs.every(r => r.rate), todo: "run `inft wham` in each run directory, then Status shows the rates" },
+    { name: "Rates", done: runs.length > 0 && runs.every(r => r.rate), todo: "press Analyse all runs (RETIS or Rates page), then the rates appear at the arrows" },
   ];
 }
 function renderSteps() {
@@ -1759,7 +1759,7 @@ function renderOutput() {
     } else line(v.from, v.to[0], r ? { pp: r.per_phase_point, pt: r.per_time, unit: r.time_unit } : null, "");
   });
   body.append(rt);
-  body.append(el("div", { class: "hint", style: "margin-top:8px" }, "Rates come from wham/runav_rate.txt of each run (run `inft wham` there; the designer does not start it). A branching run gives one rate to any end state; it is split by the weighted share of the end states among its reactive paths (second column of order.txt). Rates per time use the engine's time step × subcycles."));
+  body.append(el("div", { class: "hint", style: "margin-top:8px" }, "Rates come from the analysis of each run (Analyse all runs, or Analyse this run on its RETIS page), or from a wham/runav_rate.txt run by hand, whichever is newer. A branching run gives one rate to any end state; it is split by the weighted share of the end states among its reactive paths (second column of order.txt). Rates per time use the engine's time step × subcycles."));
 }
 $("#output-close").onclick = () => $("#output").classList.remove("open");
 $("#output").onclick = ev => { if (ev.target.id === "output") $("#output").classList.remove("open"); };
@@ -1881,6 +1881,25 @@ function renderRatesPanel(box) {
   const tb = el("table", {}, el("tr", {}, el("th", {}, "run"), el("th", {}, "rate / state")));
   sys.transitions.forEach(t => { const v = RATES[t.id], note = arrowNote(t, v); tb.append(el("tr", {}, el("td", {}, el("span", { class: "dot " + (v ? runDot(v, t) : (t.exclude ? "off" : "")) }), " " + runName(t)), el("td", { class: note && note[1] === "bad" ? "bad" : "" }, note ? note[0] : v ? (v.rate ? rateText(v) : runState(v)) : "not generated"))); });
   box.append(tb);
+  if (Object.keys(STATUS || {}).length) box.append(el("div", { class: "row" }, analyseAllButton()));
+}
+// Analyse all runs: inft wham on every run whose paths changed since its last analysis (at most 4 at a time)
+function analyseAllButton() {
+  return el("button", { class: "primary", title: "analyse every run (rate, flux, P_cross, free energy; inft wham); runs already analysed with their current paths are skipped", onclick: analyseAll }, "Analyse all runs");
+}
+async function analyseAll() {
+  sync(); busy(true, "analysing all runs");
+  try {
+    const r = await runJob("/api/analyse_all", { system: sys }, "analysing all runs"), lines = [];
+    Object.entries(r.runs || {}).forEach(([n, x]) => {
+      const sm = x.summary || {}, e = (x.rel_err || {}).rate;
+      lines.push(n + ": " + (x.status !== "ok" ? x.status + (x.error ? " (" + String(x.error).split("\n").filter(Boolean).slice(-1)[0] + ")" : "")
+        : (sm.rate ? "rate " + sm.rate.toExponential(3) + (e != null ? " ± " + (100 * e).toFixed(0) + " %" : "") : "rate 0 so far") + " · " + x.n_paths + " paths" + (x.up_to_date ? " (already up to date)" : "")));
+    });
+    log("Analysis of all runs:\n" + (lines.join("\n") || "no runs"), Object.values(r.runs || {}).some(x => x.status === "failed" || x.status === "wham failed") ? "warn" : "ok");
+  } catch (e) { log(e.message, "bad"); }
+  busy(false); await refreshAll();
+  if (PAGE === "retis") renderRetisPage(false);
 }
 
 // ---------- plots of the MD and RETIS pages
@@ -2061,6 +2080,7 @@ function hintMark(v) { const h = (v && v.hints) || []; return h.length ? el("spa
 function retisList() { return Object.entries(STATUS || {}).map(([n, v]) => ({ ...v, name: n })); }
 function renderRetisTabs() {
   const tabs = $("#retis-tabs"); tabs.innerHTML = "";
+  if (retisList().length) tabs.append(el("span", { style: "order:99;margin-left:auto" }, analyseAllButton()));
   retisList().forEach(v => { const t = sys.transitions.find(x => x.id === v.transition); tabs.append(el("div", { class: "tab" + (v.name === RETIS_TAB ? " on" : ""), title: runState(v), onclick: () => { RETIS_TAB = v.name; renderRetisPage(false); } }, el("span", { class: "dot " + runDot(v, t) }), v.name, hintMark(v))); });
 }
 async function renderRetisPage(compute) {
@@ -2071,9 +2091,9 @@ async function renderRetisPage(compute) {
   if (!RETIS_TAB || !list.some(v => v.name === RETIS_TAB)) RETIS_TAB = list[0].name;
   renderRetisTabs();
   const v = list.find(x => x.name === RETIS_TAB), t = sys.transitions.find(x => x.id === v.transition);
-  body.innerHTML = ""; body.append(el("div", { class: "hint" }, compute ? "running inft wham on " + v.name + " ..." : "loading ..."));
+  body.innerHTML = ""; body.append(el("div", { class: "hint" }, compute ? "analysing " + v.name + " (inft wham) ..." : "loading ..."));
   let pg;
-  try { sync(); pg = compute ? await runJob("/api/retis_page", { system: sys, run: v.name, compute: true }, "inft wham on " + v.name) : await api("/api/retis_page", { system: sys, run: v.name }); }
+  try { sync(); pg = compute ? await runJob("/api/retis_page", { system: sys, run: v.name, compute: true }, "analysing " + v.name) : await api("/api/retis_page", { system: sys, run: v.name }); }
   catch (e) { body.innerHTML = ""; body.append(el("div", { class: "bad" }, e.message)); busy(false); return; }
   if (compute) busy(false);
   drawRetisBody(v, t, pg);
@@ -2111,7 +2131,7 @@ function drawRetisBody(v, t, pg) {
   tr("path storage", (su.storage === "packed" ? "packed: a few files per run (few inodes)" : "one folder per path") + (su.storage_note ? " — " + su.storage_note : ""));
   tr("safeguard", (su.safeguard || []).length ? el("div", {}, ...(su.safeguard || []).map(x => el("div", {}, "rejects paths reaching " + x))) : "none");
   if ((su.safeguard_notes || []).length) tr("not guarded", el("div", { class: "hint" }, ...(su.safeguard_notes || []).map(x => el("div", {}, x))));
-  const upd = el("button", { class: "primary", onclick: () => { busy(true, "inft wham on " + v.name); renderRetisPage(true); } }, "Update (inft wham)");
+  const upd = el("button", { class: "primary", title: "rate, flux, P_cross and free energy of this run from its paths so far (inft wham)", onclick: () => { busy(true, "analysing " + v.name); renderRetisPage(true); } }, "Analyse this run");
   const head = el("div", { class: "row" }, upd, el("span", { class: "hint" }, pg.status === "ok" ? "analysed: " + pg.source + ", " + pg.n_paths + " paths, " + pg.reactive + " reach λ_B" + (pg.stale ? " — new paths since: press Update" : "") : pg.status + ((pg.analysis_error || pg.error) ? ": " + (pg.analysis_error || pg.error) : "")));
   body.append(el("div", { class: "cards" }, card("Setup", setup), card("Analysis", head, summaryTable(pg))));
   const lb = lbBox(v); if (lb) body.append(lb);
