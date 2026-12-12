@@ -172,7 +172,10 @@ def setup_internal(config: dict) -> Tuple[dict, REPEX_state]:
     state.load_paths(paths)
     release_unused_paths(config)
     if state.storage == "packed":
-        state.compact_store(protect=())
+        # no path is out at a worker yet: compact all there is (bounded)
+        for _ in range(1000):
+            if not state.compact_store(protect=()):
+                break
 
     # create first md_items dict
     md_items = {

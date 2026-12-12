@@ -489,6 +489,7 @@ class REPEX_state:
 
         Chunks used by locked paths (out at a worker) are left for later.
         A failed compaction changes nothing and does not stop the run.
+        Returns True if frames were moved.
         """
         from infretis.classes.packedstore import (  # pylint: disable=import-outside-toplevel
             COMPACT_BELOW,
@@ -509,8 +510,9 @@ class REPEX_state:
             logger.warning(
                 "Packed store compaction failed, nothing changed (%s)", err
             )
-            return
+            return False
         apply_remap(self._trajs, remap)
+        return bool(remap)
 
     def locked_paths(self):
         """Return list of locked paths."""
