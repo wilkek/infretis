@@ -9,6 +9,10 @@ frames (minus_path_from). This module does the same on a run that is not running
 * ``repair(tdir)`` replace them in restart.toml (backup restart.toml.before_repair_<time>), noted in
   adjustments.log; refused while a job of the run is queued or running.
 
+Both also cover the data: a row of infretis_data*.txt whose path is not valid in an ensemble it has weight in
+(check_data: first / last order from the packed store's order.txt, interfaces from the file's #intf header)
+loses that weight; a row left without weight is removed (backup <file>.before_repair_<time>).
+
 Command line: ``python -m infretis.tools.designer.repair RUN_DIR [--fix]``.
 """
 
@@ -62,6 +66,164 @@ def _load(tdir: str):
     return config, paths
 
 
+def _order_spans(load: str) -> Dict[int, Any]:
+    """Path number -> its span in load/order.txt, for every path the packed store ever kept (released ones too:
+    order.txt is append-only); aliases (A lines) resolved to their source."""
+    spans: Dict[int, Any] = {}
+    alias: Dict[int, int] = {}
+    with open(os.path.join(load, "index.txt"), encoding="utf-8") as fh:
+        for line in fh:
+            tok = line.split()
+            if len(tok) == 15 and tok[0] == "P":
+                spans[int(tok[1])] = (int(tok[5]), int(tok[6]))
+            elif len(tok) == 3 and tok[0] == "A":
+                alias[int(tok[1])] = int(tok[2])
+    for new, old in alias.items():
+        for _ in range(len(alias)):          # alias of an alias
+            if old in spans or old not in alias:
+                break
+            old = alias[old]
+        if new not in spans and old in spans:
+            spans[new] = spans[old]
+    return spans
+
+
+def _first_last(fh, span) -> Any:
+    """First and last order parameter of a path's order.txt block (without reading the whole block)."""
+    start, end = span
+    fh.seek(start)
+    head = fh.read(min(4096, end - start)).decode("utf-8", "replace").splitlines()
+    tail_from = max(start, end - 4096)
+    fh.seek(tail_from)
+    tail = fh.read(end - tail_from).decode("utf-8", "replace").splitlines()
+    rows = [ln for ln in head if ln.strip() and not ln.lstrip().startswith("#")]
+    last = [ln for ln in tail if ln.strip() and not ln.lstrip().startswith("#")]
+    if not rows or not last:
+        return None
+    try:
+        return float(rows[0].split()[1]), float(last[-1].split()[1])
+    except (IndexError, ValueError):
+        return None
+
+
+def _row_problem(j: int, first: float, last: float, omax: float, intf: List[float], lm1: Any) -> str:
+    """Why a path (first / last / max order) cannot have weight in ensemble j (0 = [0-]) of a round with
+    interfaces intf, or ''. Values in the files are rounded: borderline cases count as valid."""
+    eps = 1e-5
+    if j == 0:
+        left, right = (float("-inf") if lm1 is False else lm1), intf[0]
+        start_cond = ("L", "R") if lm1 is not False else ("R",)
+    else:
+        left, right = intf[0], intf[-1]
+        start_cond = ("L",)
+
+    def side(x: float) -> str:
+        return "L" if x <= left + eps else ("R" if x >= right - eps else "")
+
+    if not side(first):
+        return f"starts at {first:g}, between the states ({left:g}, {right:g})"
+    if not side(last):
+        return f"ends at {last:g}, between the states ({left:g}, {right:g})"
+    if side(first) not in start_cond:
+        return f"starts in {side(first)}, the ensemble starts in {'/'.join(start_cond)}"
+    if j >= 1 and omax < intf[j - 1] - eps:
+        return f"does not cross its interface {intf[j - 1]:g} (max {omax:g})"
+    return ""
+
+
+def data_files(tdir: str) -> List[str]:
+    names = [f for f in os.listdir(tdir) if f.startswith("infretis_data") and f.endswith(".txt")]
+    return sorted(names, key=lambda f: int(f[len("infretis_data_"):-4]) if f[len("infretis_data_"):-4].isdigit() else -1)
+
+
+def check_data(tdir: str) -> List[Dict[str, Any]]:
+    """Rows of infretis_data*.txt whose path is not valid in an ensemble it has weight in (e.g. an invalid path
+    that sat in an ensemble before infretis checked accepted paths): [{file, line, path, ensembles, problem}].
+
+    Needs the packed store (load/index.txt + order.txt keep the order data of every path ever stored); the
+    interfaces of each file are those of its header (#intf), i.e. of its infinit round."""
+    load = os.path.join(tdir, "load")
+    if not (os.path.isfile(os.path.join(load, "index.txt")) and os.path.isfile(os.path.join(load, "order.txt"))):
+        return []
+    lm1: Any = False
+    for name in ("restart.toml", "infretis.toml"):
+        try:
+            with open(os.path.join(tdir, name), "rb") as fh:
+                lm1 = ((tomli.load(fh).get("simulation") or {}).get("tis_set") or {}).get("lambda_minus_one", False)
+            break
+        except (OSError, tomli.TOMLDecodeError):
+            continue
+    spans = _order_spans(load)
+    out: List[Dict[str, Any]] = []
+    with open(os.path.join(load, "order.txt"), "rb") as order:
+        for name in data_files(tdir):
+            intf: List[float] = []
+            with open(os.path.join(tdir, name), encoding="utf-8") as fh:
+                for k, line in enumerate(fh):
+                    if line.startswith("#intf:"):
+                        intf = [float(x) for x in line.split(":", 1)[1].split(",") if x.strip()]
+                        continue
+                    if line.startswith("#") or not intf:
+                        continue
+                    tok = line.rstrip("\n").split("\t")
+                    n = len(intf)
+                    if len(tok) < 4 + 2 * n:
+                        continue
+                    try:
+                        pn, omax = int(tok[1]), float(tok[3])
+                    except ValueError:
+                        continue
+                    weighted = [j for j in range(n) if tok[4 + j].strip() not in ("----", "")]
+                    if not weighted or pn not in spans:
+                        continue
+                    ends = _first_last(order, spans[pn])
+                    if ends is None:
+                        continue
+                    bad = [(j, why) for j in weighted if (why := _row_problem(j, ends[0], ends[1], omax, intf, lm1))]
+                    if bad:
+                        out.append({"file": name, "line": k, "path": pn, "ensembles": [f"{j:03d}" for j, _ in bad],
+                                    "weight": sum(float(tok[4 + j]) for j, _ in bad), "problem": bad[0][1]})
+    return out
+
+
+def fix_data(tdir: str, stamp: str) -> List[str]:
+    """Drop the weights of the rows check_data finds (a row left without weight is removed); every changed file
+    is backed up as <file>.before_repair_<stamp>. Returns notes for adjustments.log."""
+    found = check_data(tdir)
+    notes: List[str] = []
+    for name in sorted({f["file"] for f in found}):
+        rows = {f["line"]: f for f in found if f["file"] == name}
+        path = os.path.join(tdir, name)
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.readlines()
+        intf: List[float] = []
+        out = []
+        for k, line in enumerate(lines):
+            if line.startswith("#intf:"):
+                intf = [float(x) for x in line.split(":", 1)[1].split(",") if x.strip()]
+            f = rows.get(k)
+            if f is None:
+                out.append(line)
+                continue
+            tok = line.rstrip("\n").split("\t")
+            n = len(intf)
+            for e in f["ensembles"]:
+                tok[4 + int(e)] = tok[4 + n + int(e)] = "----"
+            if all(t.strip() in ("----", "") for t in tok[4:4 + n]):
+                what = "row removed"
+            else:
+                out.append("\t".join(tok) + "\n")
+                what = f"weight in {', '.join(f['ensembles'])} dropped"
+            notes.append(f"{name}: path {f['path']} {f['problem']} (weight {f['weight']:g} in "
+                         f"{', '.join(f['ensembles'])}): {what}")
+        shutil.copy2(path, f"{path}.before_repair_{stamp}")
+        tmp = path + ".repair_tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.writelines(out)
+        os.replace(tmp, path)
+    return notes
+
+
 def check(tdir: str) -> Dict[str, Any]:
     """The broken active paths of a run: [{ensemble, path, problem}] (empty: all fine)."""
     from infretis.core.tis import path_end_problem
@@ -85,6 +247,13 @@ def check(tdir: str) -> Dict[str, Any]:
                                     "which are not active: a restart cannot pick it"})
     msg = (f"{len(problems)} broken active path(s)" if problems else
            f"all {len(paths)} active paths start and end in a state")
+    data = check_data(tdir)
+    for f in data:
+        problems.append({"ensemble": f"{'/'.join(f['ensembles'])} data", "path": f["path"], "data": True,
+                         "problem": f"{f['file']}: {f['problem']}, yet it has weight {f['weight']:g} there "
+                                    "(the repair drops it from the data)"})
+    if data:
+        msg += f"; {len(data)} row(s) of infretis_data from invalid paths"
     return {"problems": problems, "message": msg, "cstep": config.get("current", {}).get("cstep")}
 
 
@@ -102,36 +271,42 @@ def repair(tdir: str) -> Dict[str, Any]:
     before = check(tdir)
     if not before["problems"]:
         return {"repaired": [], "message": before["message"]}
-    config, paths = _load(tdir)
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    backup = os.path.join(tdir, f"restart.toml.before_repair_{stamp}")
-    shutil.copy2(os.path.join(tdir, "restart.toml"), backup)
     notes: List[str] = []
+    backup = ""
+    if any(not p.get("data") for p in before["problems"]):
+        config, paths = _load(tdir)
+        backup = os.path.join(tdir, f"restart.toml.before_repair_{stamp}")
+        shutil.copy2(os.path.join(tdir, "restart.toml"), backup)
 
-    class _Keep(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            notes.append(record.getMessage())
+        class _Keep(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                notes.append(record.getMessage() + f"; backup {os.path.basename(backup)}")
 
-    log = logging.getLogger("main")
-    handler = _Keep(logging.WARNING)
-    log.addHandler(handler)
-    try:
-        with _in_dir(tdir):
-            repair_active_paths(config, paths, ensembles(config))
-    finally:
-        log.removeHandler(handler)
-    tmp = os.path.join(tdir, "restart.toml.repair_tmp")
-    with open(tmp, "wb") as fh:
-        tomli_w.dump(config, fh)
-    os.replace(tmp, os.path.join(tdir, "restart.toml"))
+        log = logging.getLogger("main")
+        handler = _Keep(logging.WARNING)
+        log.addHandler(handler)
+        try:
+            with _in_dir(tdir):
+                repair_active_paths(config, paths, ensembles(config))
+        finally:
+            log.removeHandler(handler)
+        tmp = os.path.join(tdir, "restart.toml.repair_tmp")
+        with open(tmp, "wb") as fh:
+            tomli_w.dump(config, fh)
+        os.replace(tmp, os.path.join(tdir, "restart.toml"))
+    # rows of infretis_data written by invalid paths (their weight would bias the rates)
+    notes += [n + f"; backup <file>.before_repair_{stamp}" for n in fix_data(tdir, stamp)]
     with open(os.path.join(tdir, "adjustments.log"), "a", encoding="utf-8") as fh:
         for note in notes:
-            fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + f"  repair (Check paths): {note}; backup "
-                     f"{os.path.basename(backup)}\n")
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + f"  repair (Check paths): {note}\n")
     after = check(tdir)
-    return {"repaired": before["problems"], "notes": notes, "backup": os.path.basename(backup),
-            "remaining": after["problems"],
-            "message": f"{len(before['problems'])} broken active path(s) replaced; " + after["message"]}
+    n_paths = sum(1 for p in before["problems"] if not p.get("data"))
+    n_rows = len(before["problems"]) - n_paths
+    done = ([f"{n_paths} broken active path(s) replaced"] if n_paths else []) + \
+           ([f"{n_rows} data row(s) of invalid paths dropped"] if n_rows else [])
+    return {"repaired": before["problems"], "notes": notes, "backup": os.path.basename(backup) if backup else "",
+            "remaining": after["problems"], "message": "; ".join(done) + "; " + after["message"]}
 
 
 def main(argv: List[str]) -> int:

@@ -79,3 +79,57 @@ def test_stale_moves_in_flight_are_found_and_dropped(tmp_path, monkeypatch):
     assert out["remaining"] == []
     cfg = tomli.load(open(tdir / "restart.toml", "rb"))
     assert [[2], ["9"]] not in cfg["current"]["locked"] and len(cfg["current"]["locked"]) == 3
+
+
+def _order_block(cycle, orders):
+    rows = "".join(f"{i:10d} {o:12.6f} {o:12.6f}\n" for i, o in enumerate(orders))
+    return f"# Cycle: {cycle}, status: ACC, move: None\n#     Time       Orderp\n{rows}\n"
+
+
+def test_data_rows_of_invalid_paths_are_found_and_dropped(tmp_path):
+    """check_data finds rows of infretis_data whose path (order data in the packed store, released or not) is
+    not valid in an ensemble it has weight in; fix_data drops that weight, removes empty rows, keeps a backup."""
+    from infretis.tools.designer import repair as R
+
+    tdir = tmp_path / "run"
+    (tdir / "load").mkdir(parents=True)
+    paths = {
+        10: [0.1, 0.25, 0.4, 0.15],          # valid [0+] path (start A, crosses 0.2, back in A)
+        11: [0.385, 0.199, 0.058, 0.304],    # like 9591 of mono7_to_free: starts outside A, ends between states
+        12: [0.1, 0.25, 0.28, 0.1],          # valid in [0+] (crosses 0.2), not in [1+] (max 0.28 < 0.3)
+    }
+    order, index, pos = "", "", 0
+    for pn, orders in paths.items():
+        block = _order_block(pn, orders)
+        index += f"P {pn} {pn} ACC {len(orders)} {pos} {pos + len(block)} 0 0 0 0 1 0 0 -\n"
+        order += block
+        pos += len(block)
+    index += "R 11\nA 13 10\n"                # 11 released (its order data stays), 13 an alias of 10
+    (tdir / "load" / "order.txt").write_text(order)
+    (tdir / "load" / "index.txt").write_text(index)
+    (tdir / "infretis.toml").write_text("[simulation]\ninterfaces = [0.2, 0.3, 1.0]\n")
+
+    def row(pn, length, omax, fr):
+        w = ["----" if f == "----" else "1.0" for f in fr]
+        return f"\t{pn:3d}\t{length:5d}\t{omax:8.5f}\t" + "\t".join(fr) + "\t" + "\t".join(w) + "\t\n"
+
+    data = ("#intf: 0.2,0.3,1.0\n"
+            + row(10, 4, 0.4, ["----", "3.0", "2.0"])
+            + row(11, 4, 0.385, ["----", "969.0", "----"])
+            + row(12, 4, 0.28, ["----", "5.0", "1.5"])
+            + row(13, 4, 0.4, ["----", "1.0", "----"]))
+    (tdir / "infretis_data_6.txt").write_text(data)
+
+    found = R.check_data(str(tdir))
+    assert [(f["path"], f["ensembles"]) for f in found] == [(11, ["001"]), (12, ["002"])]
+    assert "starts at 0.385" in found[0]["problem"] and found[0]["weight"] == 969.0
+    assert "does not cross" in found[1]["problem"]
+
+    notes = R.fix_data(str(tdir), "T")
+    assert len(notes) == 2 and "row removed" in notes[0] and "weight in 002 dropped" in notes[1]
+    new = (tdir / "infretis_data_6.txt").read_text().splitlines()
+    assert [ln.split("\t")[1].strip() for ln in new[1:]] == ["10", "12", "13"]
+    tok12 = new[2].split("\t")
+    assert tok12[4:7] == ["----", "5.0", "----"] and tok12[7:10] == ["----", "1.0", "----"]
+    assert (tdir / "infretis_data_6.txt.before_repair_T").read_text() == data
+    assert R.check_data(str(tdir)) == []
