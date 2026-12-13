@@ -52,9 +52,11 @@ def repair_active_paths(config: dict, paths: list, ensembles: dict) -> list:
         problem = path_end_problem(path, ensembles[i])
         if problem:
             bad[i] = problem
-    if not bad:
-        return paths
     cur = config["current"]
+    if not bad:
+        fix_stale_locks(cur, {})
+        return paths
+    replaced = {}
     load_dir = config["simulation"]["load_dir"]
     packed = storage_mode(config) == "packed"
     store = get_store(load_dir) if packed else None
@@ -96,6 +98,7 @@ def repair_active_paths(config: dict, paths: list, ensembles: dict) -> list:
                 )
                 paths[i] = new_path
                 cur["active"][i] = new_pn
+                replaced[int(old.path_number)] = new_pn
                 cur.get("frac", {}).pop(str(old.path_number), None)
                 if int(old.path_number) not in [int(a) for a in cur["active"]]:
                     store.release(load_dir, int(old.path_number))
@@ -131,11 +134,44 @@ def repair_active_paths(config: dict, paths: list, ensembles: dict) -> list:
         )
         paths[i] = new_path
         cur["active"][i] = new_pn
+        replaced[int(old.path_number)] = new_pn
         cur.get("frac", {}).pop(str(old.path_number), None)
         if packed and int(old.path_number) not in [int(a) for a in cur["active"]]:
             store.release(load_dir, int(old.path_number))
         del bad[i]  # repaired: a valid source for the ensembles after it
+    fix_stale_locks(cur, replaced)
     return paths
+
+
+def stale_locks(cur: dict) -> list:
+    """The moves in flight at the stop ([current] locked) that name a path
+    which is not active (any more): a restart would fail to pick them."""
+    active = {int(a) for a in cur.get("active", [])}
+    return [
+        lock for lock in cur.get("locked", []) or []
+        if any(int(pn) not in active for pn in lock[1])
+    ]
+
+
+def fix_stale_locks(cur: dict, replaced: dict) -> list:
+    """Point the moves in flight ([current] locked) at the paths that
+    replaced theirs (``replaced``: old -> new path number); drop the ones
+    that still name a path that is not active (they are picked anew).
+    Returns notes of what changed."""
+    notes = []
+    locks = cur.get("locked", []) or []
+    for lock in locks:
+        new = [str(replaced.get(int(pn), pn)) for pn in lock[1]]
+        if new != [str(pn) for pn in lock[1]]:
+            notes.append(f"move in flight {lock[1]} -> {new}")
+            lock[1] = new
+    stale = stale_locks(cur)
+    if stale:
+        cur["locked"] = [lock for lock in locks if lock not in stale]
+        notes.append(f"dropped moves in flight naming inactive paths: {[lock[1] for lock in stale]}")
+    for note in notes:
+        logger.warning("Restart: %s", note)
+    return notes
 
 
 def minus_path_from(sources: list, ens0: dict, store, new_pn: int, cycle: int):

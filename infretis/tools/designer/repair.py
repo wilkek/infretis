@@ -77,6 +77,12 @@ def check(tdir: str) -> Dict[str, Any]:
             problem = f"only {path.length} phase points"
         if problem:
             problems.append({"ensemble": f"{i:03d}", "path": int(path.path_number), "problem": problem})
+    from infretis.setup import stale_locks
+
+    for lock in stale_locks(config.get("current", {})):
+        problems.append({"ensemble": "move", "path": int(lock[1][0]),
+                         "problem": f"a move in flight at the stop names path(s) {', '.join(map(str, lock[1]))}, "
+                                    "which are not active: a restart cannot pick it"})
     msg = (f"{len(problems)} broken active path(s)" if problems else
            f"all {len(paths)} active paths start and end in a state")
     return {"problems": problems, "message": msg, "cstep": config.get("current", {}).get("cstep")}

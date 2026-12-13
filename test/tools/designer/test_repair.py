@@ -33,7 +33,8 @@ def _run(tmp_path):
     config = {"simulation": {"load_dir": "load", "interfaces": INTF, "shooting_moves": ["sh"] * 8,
                              "tis_set": {"maxlength": 1000, "lambda_minus_one": False}},
               "output": {"storage": "packed", "delete_old": True, "keep_maxop_trajs": True},
-              "current": {"active": [9, 10, 2, 3, 4, 5, 6, 7], "traj_num": 20, "cstep": 5, "frac": {}}}
+              "current": {"active": [9, 10, 2, 3, 4, 5, 6, 7], "traj_num": 20, "cstep": 5, "frac": {},
+                          "locked": [[[0], ["9"]], [[1], ["10"]], [[3], ["3"]]]}}
     with open(tdir / "restart.toml", "wb") as fh:
         tomli_w.dump(config, fh)
     return tdir
@@ -52,10 +53,29 @@ def test_check_and_repair(tmp_path, monkeypatch):
     assert out["backup"].startswith("restart.toml.before_repair_") and (tdir / out["backup"]).is_file()
     cfg = tomli.load(open(tdir / "restart.toml", "rb"))
     assert cfg["current"]["active"][:2] == [21, 20] and cfg["current"]["traj_num"] == 22
+    # the moves in flight at the stop follow the replaced paths (b7n13b9: "11235 is not in list")
+    assert cfg["current"]["locked"] == [[[0], ["21"]], [[1], ["20"]], [[3], ["3"]]]
     assert repair.check(str(tdir))["problems"] == []
     log = (tdir / "adjustments.log").read_text()
-    assert log.count("repair (Check paths)") == 2 and "3 stored frames" in log
+    assert log.count("repair (Check paths)") == 4 and "3 stored frames" in log and "move in flight" in log
     st = get_store(str(tdir / "load"))
     assert st.has_path(21) and not st.has_path(9)
     # nothing to do the second time
     assert repair.repair(str(tdir))["repaired"] == []
+
+
+def test_stale_moves_in_flight_are_found_and_dropped(tmp_path, monkeypatch):
+    """A run repaired by an older version: active paths fine, but [current] locked still names a replaced path."""
+    tdir = _run(tmp_path)
+    monkeypatch.setattr(gen, "job_active", lambda folder: None)
+    repair.repair(str(tdir))
+    cfg = tomli.load(open(tdir / "restart.toml", "rb"))
+    cfg["current"]["locked"].append([[2], ["9"]])          # 9 is gone
+    with open(tdir / "restart.toml", "wb") as fh:
+        tomli_w.dump(cfg, fh)
+    out = repair.check(str(tdir))
+    assert [p["ensemble"] for p in out["problems"]] == ["move"] and out["problems"][0]["path"] == 9
+    out = repair.repair(str(tdir))
+    assert out["remaining"] == []
+    cfg = tomli.load(open(tdir / "restart.toml", "rb"))
+    assert [[2], ["9"]] not in cfg["current"]["locked"] and len(cfg["current"]["locked"]) == 3
