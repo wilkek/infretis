@@ -557,4 +557,22 @@ def test_codepin_run_code_setting(monkeypatch, tmp_path):
     old = "a\nexport PYTHONPATH=/d/run_code/infretis-1_inftools-2/infretis:/d/run_code/x/inftools${PYTHONPATH:+:$PYTHONPATH}\n"
     new = "a\n" + line + "\n"
     assert C.keep_pinned(new, old) == new
-    assert G.DEFAULTS["run_code"] == "frozen" and "run_code" in G.SETTINGS_HELP
+    assert G.DEFAULTS["run_code"] == "live" and "run_code" in G.SETTINGS_HELP
+
+
+def test_codepin_unpin_at_submit(tmp_path):
+    """run_code = live (default): a run.sh still pinned to a frozen copy gets the live code line when submitted."""
+    from infretis.tools.designer import codepin as C
+    from infretis.tools.designer import generate as G
+    script = tmp_path / "run.sh"
+    script.write_text("#!/bin/bash\nsource env.sh\n"
+                      "# the infretis / inftools of the designer (packed path storage: few files per run); frozen copy of the committed code (codepin.py): x\n"
+                      "export PYTHONPATH=/d/run_code/infretis-aa_inftools-bb/infretis:/d/run_code/infretis-aa_inftools-bb/inftools${PYTHONPATH:+:$PYTHONPATH}\n"
+                      "export OMP_NUM_THREADS=1\n")
+    live = "# live code\nexport PYTHONPATH=/x/infretis_packed:/x/inftools_packed${PYTHONPATH:+:$PYTHONPATH}"
+    assert C.unpin_file(str(script), live) == "infretis-aa_inftools-bb"
+    text = script.read_text()
+    assert "run_code" not in text and "frozen copy" not in text
+    assert text == "#!/bin/bash\nsource env.sh\n" + live + "\nexport OMP_NUM_THREADS=1\n"
+    assert "switched from the frozen copy infretis-aa_inftools-bb" in (tmp_path / "adjustments.log").read_text()
+    assert C.unpin_file(str(script), live) is None          # nothing pinned any more

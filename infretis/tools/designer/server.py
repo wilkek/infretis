@@ -224,6 +224,16 @@ def api_probe(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     return result
 
 
+def _live_code(system: Dict[str, Any], script: str) -> None:
+    """run_code = live (the default): a job script still pinned to a frozen code copy is switched to the current
+    code before it is submitted (codepin.unpin_file; noted in adjustments.log)."""
+    from infretis.tools.designer import codepin
+
+    mode = str({**gen.DEFAULTS, **(system.get("settings") or {})}.get("run_code") or "").strip().lower()
+    if mode == "live":
+        codepin.unpin_file(script, gen.code_line("live"))
+
+
 def _sbatch(script: str, cwd: str, extra: Optional[List[str]] = None) -> Tuple[Optional[int], str]:
     """sbatch a script; note the job id in job.txt (a pending job has no log yet). Returns (id, message)."""
     try:   # a script written on another cluster may name a partition this one does not have
@@ -294,6 +304,7 @@ def _submit_md(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
         elif dry:
             out[key] = {"message": "will be submitted", "job": None, "new": True}
         else:
+            _live_code(system, os.path.join(info["dir"], "md.sh"))
             jid, msg = _sbatch("md.sh", info["dir"])
             out[key] = {"message": msg, "job": jid, "new": jid is not None}
     return out
@@ -395,6 +406,7 @@ def _submit(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
             new += 1
             continue
         extra = [f"--dependency=afterok:{':'.join(str(j) for j in sorted(set(deps)))}"] if deps else []
+        _live_code(system, os.path.join(tdir, "run.sh"))
         jid, msg = _sbatch("run.sh", tdir, extra)
         if jid and conv:
             gen.continue_converged(tdir)

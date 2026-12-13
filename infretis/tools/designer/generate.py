@@ -49,7 +49,7 @@ DEFAULTS = {
     "slurm_time": "24:00:00",
     "slurm_mem": "4G",
     "env_line": "",
-    "run_code": "frozen",     # frozen: run.sh uses a frozen copy of the committed code (codepin); live: the checkout
+    "run_code": "live",       # live: run.sh uses the designer's checkout; frozen: a frozen copy of the committed code (codepin)
     "zero_momentum": True,
     "auto_lambda_b": "yes",   # infinit moves lambda_B into B when the paths reaching it are not committed
     "converged_tol": 0.2,     # setup rounds dropped once no interface moves by more than this x its spacing
@@ -94,10 +94,10 @@ SETTINGS_HELP = {
     "slurm_time": "SLURM time limit of run.sh (hh:mm:ss).",
     "slurm_mem": "SLURM memory of run.sh.",
     "env_line": "Shell line put into run.sh before the run, e.g. 'source /path/env.sh' or 'module load ...'.",
-    "run_code": "Code the jobs run with. frozen (default): a copy of the committed infretis / inftools, made once "
-                "per commit; later edits never reach a run, and a started run keeps its copy when regenerated. live: "
-                "the designer's own checkout; every job start (Restart, requeue) takes the code as it is then, "
-                "uncommitted edits included. Switching a started run: change this, then Regenerate (Settings).",
+    "run_code": "Code the jobs run with. live (default): the designer's own checkout; every job start (Start, "
+                "Restart, requeue) takes the code as it is then, uncommitted edits included, and a script still pinned "
+                "to a frozen copy is switched to it when it is submitted. frozen: a copy of the committed infretis / "
+                "inftools made once per commit; later edits never reach a run.",
     "zero_momentum": "tis_set.zero_momentum: remove the total momentum when velocities are drawn (not for 1-D toy systems "
                      "or systems with frozen atoms/walls).",
     "auto_lambda_b": "infinit, after every short round: when the paths that reach lambda_B are not committed "

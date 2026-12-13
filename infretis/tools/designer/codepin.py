@@ -130,3 +130,37 @@ def keep_pinned(new_text: str, old_text: str) -> str:
     if old and new and old != new:
         return new_text.replace(new, old)
     return new_text
+
+
+def unpin_file(script: str, live_line: str) -> Optional[str]:
+    """Switch a job script (run.sh / md.sh) from its frozen copy to the live code before it is submitted.
+
+    ``live_line`` is the code line for the live checkout (generate.code_line("live"): a comment line and the
+    export line). The frozen export line and the comment line just above it are replaced; the change is noted in
+    adjustments.log next to the script. Returns the name of the copy it used, or None when nothing changed.
+    """
+    try:
+        with open(script, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return None
+    old = pinned_line(text)
+    if not old:
+        return None
+    lines = text.splitlines(keepends=True)
+    i = next(k for k, ln in enumerate(lines) if ln.rstrip("\n") == old)
+    start = i - 1 if i > 0 and lines[i - 1].lstrip().startswith("#") and "codepin" in lines[i - 1] else i
+    lines[start:i + 1] = [live_line.rstrip("\n") + "\n"]
+    tmp = script + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write("".join(lines))
+    os.replace(tmp, script)
+    copy = old.split(f"{os.sep}{MARK}{os.sep}", 1)[1].split(os.sep, 1)[0]
+    try:
+        import time
+        with open(os.path.join(os.path.dirname(script), "adjustments.log"), "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + f"  {os.path.basename(script)}: code switched from the frozen "
+                     f"copy {copy} to the live checkout (run_code = live) at submit\n")
+    except OSError:
+        pass
+    return copy
