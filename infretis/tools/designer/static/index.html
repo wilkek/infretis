@@ -302,6 +302,27 @@
   .tpal .grad { width:84px; height:10px; border-radius:5px; }
   .colrow { display:flex; gap:8px; align-items:center; margin:3px 0; }
   .colrow input[type=color], label.f input[type=color] { width:38px; height:26px; padding:1px 2px; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; }
+  /* the pages in a subtle tint of the project colour (pageColor(), PAGE_TINT; set by applyProjColor), so it is plain
+     which project is open: page background with the MD and RETIS sheets (.page: #page-md, #page-retis, #page-cv),
+     the drawing / Rates canvas, side panels, dialogs and the status window; cards, plots, inputs and menus stay white */
+  body, .page { background:var(--proj-bg, var(--bg)); }
+  svg#svg { background:radial-gradient(circle, rgba(15,23,42,.10) 1px, transparent 1.2px) 0 0/22px 22px, var(--proj-canvas, #fafbfd); }
+  aside { background:linear-gradient(180deg, var(--proj-side, #f8f9fd), var(--proj-side2, #f3f4f9)); }
+  #overlay .dlg, #output .win { background:var(--proj-dlg, #fff); }
+  /* header: nothing in it changes its width while working, so the buttons stay where they are. Status texts have a
+     fixed width (full text in the tooltip), the busy text floats under the header, the temperature selector keeps its
+     slot, ⟳ Server marks new code by colour only, the inputs take what is left */
+  header > * { flex:none; }
+  header > input[type=text] { flex:1 1 150px; min-width:110px; width:auto; }
+  #workdir-info { width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #save-state { width:120px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #tsel { width:150px; visibility:hidden; } #tsel.on { visibility:visible; }
+  #btn-restart-server.stale { background:linear-gradient(180deg, #fbbf24, #f59e0b); border-color:#d97706; color:#111; }
+  #btn-outsource { min-width:158px; }
+  #jobmode { white-space:nowrap; }
+  #busy { position:absolute; right:16px; top:100%; margin-top:1px; max-width:60vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+          background:#fffbeb; color:#92400e; border:1px solid #fde68a; border-top:none; border-radius:0 0 8px 8px; padding:2px 10px; font-size:12px; pointer-events:none; }
+  #busy:empty { display:none; }
   .edge path { stroke-width:2.2; }
   .edge text { font-size:12.5px; paint-order:stroke; stroke:#fafbfd; stroke-width:4px; stroke-linejoin:round; }
   .edge text.rate { font-size:12.5px; }
@@ -402,7 +423,7 @@
   <span class="brand" role="img" aria-label="InfRETISsimo" title="InfRETISsimo: the rate-system designer of infretis"><svg class="clef" viewBox="-16 -23 32 46" aria-hidden="true"><defs><linearGradient id="clefgrad" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#4f46e5"/><stop offset="1" stop-color="#7c3aed"/></linearGradient></defs><g fill="none" stroke="url(#clefgrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path transform="rotate(-60)" d="M0,0 C5,-7.5 13.5,-7.5 13.5,0 C13.5,7.5 5,7.5 0,0 C-5,-7.5 -13.5,-7.5 -13.5,0 C-13.5,7.5 -5,7.5 0,0"/><path d="M4.5,-21 C2,-9 -1,7 -2.5,16 C-3.2,20.5 -8.5,20.5 -8,16.5"/></g><circle cx="-7.2" cy="16.8" r="2.3" fill="#7c3aed"/></svg><strong>RETISsimo</strong></span><svg class="tagline" viewBox="0 0 200 36" role="img" aria-label="compose your rate network"><title>compose your rate network: a reactive path from λ_A (lowest line) across the interfaces to λ_B (top line)</title><g class="staff"><line x1="0" x2="186" y1="6" y2="6" class="edge"/><line x1="0" x2="186" y1="12" y2="12"/><line x1="0" x2="186" y1="18" y2="18"/><line x1="0" x2="186" y1="24" y2="24"/><line x1="0" x2="186" y1="30" y2="30" class="edge"/></g><path id="tagpath" d="M2,34 C20,35 26,26 42,28 S62,20 78,23 S100,13 116,16 S140,6 162,6" fill="none"/><text dominant-baseline="central"><textPath href="#tagpath" startOffset="0">compose your rate network</textPath></text><ellipse cx="174" cy="6" rx="4" ry="2.8" transform="rotate(-22 174 6)" class="note"/><line x1="177.6" x2="177.6" y1="6" y2="24" class="stem"/></svg>
   <button id="btn-home" title="the start page: recent projects, a new project, open a folder">⌂ Home</button>
   <button id="btn-temps" title="temperature series: the same rate network at several temperatures (each temperature is a project of its own), Arrhenius fits on the Rates page">🌡 Temperatures…</button>
-  <select id="tsel" hidden title="switch to another temperature of this series"></select>
+  <select id="tsel" title="switch to another temperature of this series"></select>
   <button id="btn-colors" title="project colours: the colour of every state box, a new random palette (picked when a project is set up, so projects are not confused)"><span class="pdot"></span></button>
   <input type="text" id="sysname" placeholder="project name (new or existing folder)" size="30" title="name of the project: it becomes a new folder (the production work directory) inside the folder the designer was started in">
   <input type="text" id="workdir" placeholder="work directory" size="30" title="where system.json and the run directories go; follows the project name, or type any folder">
@@ -1006,11 +1027,13 @@ function draw() {
   if (PAGE === "rates" && sys.states.length) drawCaption();
   renderSteps();
 }
-// ---------- project colours: a random base hue per project (system.json "palette": {"hue": 0-359}), picked when the
-// project is set up (new project, a copy into a new folder, a template), so two projects never look alike; every
-// state gets a colour around it, or its own ("color", chosen in its panel). A project without a stored palette gets a
-// stable hue from its name (the project of a temperature member: the same as its project); nothing is written for that.
-const PAL_OFFS = [0, 36, -36, 72, -72, 18, -18, 54, -54, 90, -90];
+// ---------- project colour: one per project. A random hue (system.json "palette": {"hue": 0-359}) picked when the
+// project is set up (new project, a copy into a new folder, a template), so two projects never look alike; in a
+// temperature series the colour of the project's temperature on the series' cold -> warm palette instead; a colour
+// chosen by hand ("palette": {"color"}) wins over both. Every state box has it (or its own "color", chosen in its
+// panel); the pages get a subtle tint of it ("page_color" when chosen by hand). A project without a stored palette
+// gets a stable hue from its name (a temperature member: its project's until the series is read); nothing is
+// written for that.
 function hashHue(str) { let h = 2166136261; for (const ch of String(str)) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } return (h >>> 0) % 360; }
 function projKey() { return String(sys.temperature_of || SAVE_DIR || sys.workdir || sys.name || "").replace(/\/+$/, "").split("/").pop(); }
 function palHue() { const p = sys.palette; return p && p.hue !== null && p.hue !== undefined && p.hue !== "" && Number.isFinite(+p.hue) ? ((Math.round(+p.hue) % 360) + 360) % 360 : hashHue(projKey()); }
@@ -1018,48 +1041,78 @@ function hslHex(h, s, l) { s /= 100; l /= 100; const a = s * Math.min(l, 1 - l),
 function hexRgb(c) { const m = /^#?([0-9a-f]{6})$/i.exec(String(c || "").trim()); if (!m) return null; const v = parseInt(m[1], 16); return [v >> 16, (v >> 8) & 255, v & 255]; }
 function hexHue(c) { const r = hexRgb(c); if (!r) return 0; const [R, G, B] = r.map(x => x / 255), mx = Math.max(R, G, B), d = mx - Math.min(R, G, B); if (!d) return 0; const h = mx === R ? ((G - B) / d + 6) % 6 : mx === G ? (B - R) / d + 2 : (R - G) / d + 4; return Math.round(h * 60) % 360; }
 function mixHex(c, w, t) { const a = hexRgb(c), b = hexRgb(w); if (!a || !b) return c; return "#" + a.map((x, i) => Math.round(x + (b[i] - x) * t).toString(16).padStart(2, "0")).join(""); }
-// colour k of the palette: hues around the base hue, a second lighter round after the first eleven
-function paletteColor(k) { return hslHex((palHue() + PAL_OFFS[k % PAL_OFFS.length] + 360) % 360, 62, 47 + (Math.floor(k / PAL_OFFS.length) % 2) * 10); }
-function projColor() { return paletteColor(0); }
-function stateColor(s) { return hexRgb(s && s.color) ? s.color : paletteColor(Math.max(0, sys.states.indexOf(s))); }
-function applyProjColor() { document.documentElement.style.setProperty("--proj", projColor()); }
+const PAGE_TINT = 0.92;   // white share of the page background: 0.92 = 8 % of the project colour on white (tune here)
+// the colour of this project's temperature when it belongs to a series (TEMPS), else null
+function seriesColor() {
+  try {
+    const ms = (TEMPS && TEMPS.members) || []; if (ms.length < 2) return null;
+    const here = String(SAVE_DIR || sys.workdir || "").replace(/\/+$/, ""), m = ms.find(x => String(x.workdir).replace(/\/+$/, "") === here);
+    return m ? tempColor(m.T) : null;
+  } catch (e) { return null; }   // the series code is not set up yet (first drawing)
+}
+function projColor() { const p = sys.palette; return p && hexRgb(p.color) ? p.color : seriesColor() || hslHex(palHue(), 62, 47); }
+function pageColor() { return hexRgb(sys.page_color) ? sys.page_color : mixHex(projColor(), "#ffffff", PAGE_TINT); }
+function stateColor(s) { return hexRgb(s && s.color) ? s.color : projColor(); }
+// the colours as CSS variables: the dot, the header line, the page colour and still lighter versions of it (canvas,
+// side panels, dialogs)
+const PROJ_TINTS = { "--proj-bg": 0, "--proj-canvas": 0.4, "--proj-side": 0.55, "--proj-side2": 0.2, "--proj-dlg": 0.7 };
+let PROJ_APPLIED = "";
+function applyProjColor() {
+  const c = projColor(), pg = pageColor(), st = document.documentElement.style; st.setProperty("--proj", c);
+  Object.entries(PROJ_TINTS).forEach(([k, t]) => st.setProperty(k, mixHex(pg, "#ffffff", t)));
+  PROJ_APPLIED = c + pg;
+}
 // a new random palette, at least 45° away from the current hue; clear: the states' own colours go too
 function rollPalette(clear) {
   const old = palHue(); let h;
   do { h = Math.floor(Math.random() * 360); } while (Math.abs(((h - old + 540) % 360) - 180) < 45);
   sys.palette = { hue: h };
-  if (clear) (sys.states || []).forEach(s => { delete s.color; });
+  if (seriesColor()) sys.palette.color = hslHex(h, 62, 47);   // in a temperature series: by hand, over the temperature colour
+  if (clear) { (sys.states || []).forEach(s => { delete s.color; }); delete sys.page_color; }
   if (typeof document !== "undefined") applyProjColor();
 }
 // the project colours (the dot next to the project name): base colour, a new random palette, the colour of each state
 function colorsDialog() {
   const ov = el("div", { id: "overlay" }), close = () => ov.remove();
   const dlg = el("div", { class: "dlg home", style: "min-width:min(520px, 94vw)" });
-  const base = el("input", { type: "color", value: projColor(), title: "the base colour of the project: the states without a colour of their own take theirs around it" });
+  const base = el("input", { type: "color", value: projColor(), title: "the colour of the project: every state without a colour of its own, and a light tint of it on the pages" });
   const note = el("div", { class: "hint" }), list = el("div");
   const fill = () => {
-    note.textContent = sys.palette ? "Stored in system.json (\"palette\"; a state's own colour as its \"color\")." : "No palette stored yet: the colours come from the project name. A change here stores them in system.json.";
+    base.value = projColor(); page.value = pageColor();
+    const own = !!(sys.palette && hexRgb(sys.palette.color)), ser = seriesColor();
+    baseReset.disabled = !own; baseReset.title = ser ? "back to the colour of this temperature on the series palette" : "back to the random colour (🎲 for another one)";
+    pageReset.disabled = !hexRgb(sys.page_color);
+    note.textContent = (ser ? (own ? "Temperature series: chosen by hand here; without it this temperature has its colour on the cold → warm palette (🌡 Temperatures…). " : "Temperature series: the project colour is the colour of this temperature on the cold → warm palette (🌡 Temperatures…); a colour chosen here wins. ") : "") +
+      (sys.palette ? "Stored in system.json (\"palette\", \"page_color\"; a state's own colour as its \"color\")." : "No colour stored yet: it comes from the project name. A change here stores it in system.json.");
     list.innerHTML = "";
     if (!sys.states.length) list.append(el("div", { class: "hint" }, "no states yet"));
     sys.states.forEach(s => {
       const c = el("input", { type: "color", value: stateColor(s), title: "the colour of " + shownName(s) });
       c.oninput = () => { s.color = c.value; draw(); };
       c.onchange = () => { fill(); renderInspector(); };
-      const auto = el("button", { title: "back to the colour the palette gives it", onclick: () => { delete s.color; draw(); fill(); renderInspector(); } }, "palette");
+      const auto = el("button", { title: "back to the project colour", onclick: () => { delete s.color; draw(); fill(); renderInspector(); } }, "project colour");
       auto.disabled = !s.color;
       list.append(el("div", { class: "colrow" }, c, el("span", { style: "min-width:150px" }, shownName(s)), auto, el("span", { class: "hint" }, s.color ? "own colour" : "")));
     });
   };
-  base.oninput = () => { sys.palette = { hue: hexHue(base.value) }; applyProjColor(); draw(); fill(); };
-  base.onchange = () => { base.value = projColor(); renderInspector(); };
-  const roll = el("button", { class: "primary", title: "a new random palette; the states' own colours are reset to it", onclick: () => { rollPalette(true); base.value = projColor(); draw(); fill(); renderInspector(); } }, "🎲 Re-roll");
+  base.oninput = () => { sys.palette = { hue: hexHue(base.value), color: base.value }; applyProjColor(); draw(); fill(); };
+  base.onchange = () => { fill(); renderInspector(); };
+  const baseReset = el("button", { onclick: () => { if (sys.palette) delete sys.palette.color; applyProjColor(); draw(); fill(); renderInspector(); } }, "reset");
+  const page = el("input", { type: "color", value: pageColor(), title: "the background of the pages (drawing, MD, RETIS, Rates, dialogs); by default a light version of the project colour" });
+  page.oninput = () => { sys.page_color = page.value; applyProjColor(); fill(); };
+  const pageReset = el("button", { title: "back to the light version of the project colour", onclick: () => { delete sys.page_color; applyProjColor(); fill(); } }, "reset");
+  const roll = el("button", { class: "primary", title: "a new random project colour; the states' own colours are reset to it", onclick: () => { rollPalette(true); base.value = projColor(); draw(); fill(); renderInspector(); } }, "🎲 Re-roll");
   dlg.append(el("div", { class: "row", style: "justify-content:space-between" }, el("h2", {}, "Project colours"), el("button", { onclick: close }, "×")),
-    el("div", { class: "hint" }, "Every project gets a random palette when it is set up, so projects (and browser tabs) are not confused: the state boxes, the dot next to the project name and the line under the header. The bar on top of a box keeps the MD status (green done, amber running, red failed, yellow no structure)."),
-    el("div", { class: "colrow" }, el("b", {}, "Palette"), base, roll), note, el("h3", {}, "States"), list);
+    el("div", { class: "hint" }, "Every project gets a random colour when it is set up, so projects (and browser tabs) are not confused: all its state boxes, the dot next to the project name, the line under the header and a light tint of the pages (drawing, MD, RETIS, Rates, dialogs). In a temperature series every temperature has its colour from cold to warm. The bar on top of a box keeps the MD status (green done, amber running, red failed, yellow no structure)."),
+    el("div", { class: "colrow" }, el("b", { style: "min-width:110px" }, "Project colour"), base, baseReset, roll),
+    el("div", { class: "colrow" }, el("b", { style: "min-width:110px" }, "Page colour"), page, pageReset), note, el("h3", {}, "States"), list);
   fill();
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
 $("#btn-colors").onclick = () => colorsDialog();
+// the status texts of the header have a fixed width (CSS): their full text goes into the tooltip
+["#workdir-info", "#save-state", "#busy"].forEach(q => { const e = $(q); if (!e) return; const base = e.title || "";
+  new MutationObserver(() => { e.title = e.textContent + (base ? (e.textContent ? "\n\n" : "") + base : ""); }).observe(e, { childList: true, characterData: true, subtree: true }); });
 let RATE_UNITS = new Set();
 // k_BT with a subscript B
 function richText(t, str) {
@@ -1499,10 +1552,10 @@ function renderEditor() {
     const col = el("input", { type: "color", value: stateColor(s), "data-keep": "1", title: "the colour of this state's box" });
     col.oninput = () => { s.color = col.value; draw(); };
     col.onchange = () => renderInspector();
-    const colAuto = el("button", { "data-keep": "1", title: "back to the colour the project palette gives it", onclick: () => { delete s.color; draw(); renderInspector(); } }, "palette");
+    const colAuto = el("button", { "data-keep": "1", title: "back to the project colour", onclick: () => { delete s.color; draw(); renderInspector(); } }, "project colour");
     colAuto.disabled = !s.color;
     box.append(el("label", { class: "f" }, "Colour", el("span", { class: "colrow" }, col, colAuto, el("button", { "data-keep": "1", onclick: ev => { ev.preventDefault(); colorsDialog(); } }, "project colours…")),
-      el("span", {}, s.color ? "its own colour" : "from the project palette (the dot next to the project name: all states, a new palette)")));
+      el("span", {}, s.color ? "its own colour" : "the project colour (the dot next to the project name: all states, a new colour)")));
     const accept = sys.engine.class === "lammps" ? ".xyz,.lammpstrj,.data,.lmp,.txt" : ".xyz,.g96,.gro,.pdb,.cif";
     const file = el("input", { type: "file", accept });
     const info = el("span", {}, s.xyz ? `${s.natoms} atoms` + (s.box ? ", box " + s.box.map(fmt).join(" ") : ", no box") + (s.native && s.native.name ? ", file " + s.native.name : "") : "none");
@@ -1657,8 +1710,9 @@ let STALE_SEEN = "";
 async function checkCodeStale() {
   let r; try { r = await api("/api/code_stale", {}); } catch (e) { return; }
   const b = $("#btn-restart-server"), n = (r.stale || []).length;
-  b.style.background = n ? "#f59e0b" : ""; b.style.color = n ? "#000" : "";
-  b.textContent = n ? "⟳ Server (new code)" : "⟳ Server";
+  if (!b.dataset.title) b.dataset.title = b.title;
+  b.classList.toggle("stale", !!n);   // marked by colour and tooltip only: the label, and so the header, stays
+  b.title = b.dataset.title + (n ? "\n\nNEW CODE since the server started (" + r.started + "): " + r.stale.slice(0, 8).join(", ") + (n > 8 ? " …" : "") + ". Restart to use it." : "");
   b.dataset.stale = n ? "the server started " + r.started + "; changed since: " + r.stale.slice(0, 8).join(", ") + (n > 8 ? " …" : "") : "";
   if (n && b.dataset.stale !== STALE_SEEN) { STALE_SEEN = b.dataset.stale; log("the code changed since the server started (" + r.started + "): Stop, Restart, Check & repair and Generate still use the old code until ⟳ Server (" + r.stale.slice(0, 4).join(", ") + (n > 4 ? " …" : "") + ")", "warn"); }
 }
@@ -2410,9 +2464,10 @@ function tempColor(T) {
 function renderTempSel() {
   const sel = $("#tsel"); if (!sel) return;
   const ms = ((TEMPS && TEMPS.members) || []).slice().sort((a, b) => a.T - b.T);
-  sel.hidden = ms.length < 2; sel.innerHTML = "";
+  sel.hidden = false; sel.classList.toggle("on", ms.length > 1); sel.innerHTML = "";   // the slot stays (the header does not move)
   ms.forEach(m => { const o = el("option", { value: m.workdir, style: "color:" + tempColor(m.T) }, "● T = " + m.T + (m.base ? " (project)" : "")); if (m.open) o.selected = true; sel.append(o); });
   const cur = ms.find(m => m.open); sel.style.borderLeft = cur && ms.length > 1 ? "6px solid " + tempColor(cur.T) : "";
+  if (projColor() + pageColor() !== PROJ_APPLIED) draw();   // a temperature added or removed, another palette: the project colour follows
 }
 function tempPaletteChooser(after) {
   const row = el("div", { class: "tpals" }, el("span", { class: "hint" }, "colours, cold → warm:"));
