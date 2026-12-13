@@ -1125,14 +1125,15 @@ function colorsDialog() {
 $("#btn-colors").onclick = () => colorsDialog();
 // Home: the project colour of a recent project (r from /api/home: palette, temperature_of, path), the same rule as projColor()
 function projColorOf(r) { const p = r.palette; return p && hexRgb(p.color) ? p.color : hslHex(hueOf(p, String(r.temperature_of || r.path || "").replace(/\/+$/, "").split("/").pop()), 62, 47); }
-function homePal(r) { return TEMP_PALETTES[r.temperature_palette] ? r.temperature_palette : "blue-red"; }
-function palGrad(name, deg) { return "linear-gradient(" + deg + "deg," + TEMP_PALETTES[name].stops.join(",") + ")"; }
-function homeEdge(r) { return "padding-left:13px; background:" + (r.series ? palGrad(homePal(r), 180) : "linear-gradient(" + projColorOf(r) + "," + projColorOf(r) + ")") + " left / 4px 100% no-repeat"; }
-function homeBlob(r) { return r.series ? el("span", { class: "hpill", style: "background:" + palGrad(homePal(r), 90), title: "temperature series, " + TEMP_PALETTES[homePal(r)].label + " from cold to warm" }) : el("span", { class: "hblob", style: "background:" + projColorOf(r), title: "project colour (its state boxes)" }); }
+// Home may be intense: full project colours and the unsoftened palettes (raw); inside a project the soft ones
+function homePal(r) { return TEMP_PALETTES[r.temperature_palette] ? r.temperature_palette : namePalette(String(r.path || "").replace(/\/+$/, "").split("/").pop()); }
+function palGrad(name, deg, raw) { return "linear-gradient(" + deg + "deg," + (raw ? TEMP_PALETTES_RAW : TEMP_PALETTES)[name].stops.join(",") + ")"; }
+function homeEdge(r) { return "padding-left:13px; background:" + (r.series ? palGrad(homePal(r), 180, true) : "linear-gradient(" + projColorOf(r) + "," + projColorOf(r) + ")") + " left / 4px 100% no-repeat"; }
+function homeBlob(r) { return r.series ? el("span", { class: "hpill", style: "background:" + palGrad(homePal(r), 90, true), title: "temperature series, " + TEMP_PALETTES[homePal(r)].label + " from cold to warm" }) : el("span", { class: "hblob", style: "background:" + projColorOf(r), title: "project colour (its state boxes)" }); }
 // one chip per temperature of a series, cold to warm, in its colour: a click opens that temperature
 function homeChips(r, close) {
   if (!r.series) return "";
-  const ms = (r.members || []).slice().sort((a, b) => a.T - b.T), cols = tempColors(ms.map(m => m.T), homePal(r));
+  const ms = (r.members || []).slice().sort((a, b) => a.T - b.T), cols = tempColors(ms.map(m => m.T), homePal(r), true);
   return el("div", { class: "hchips" }, ...ms.map(m => el("button", { class: "hchip" + (m.workdir === r.last ? " last" : ""), "data-workdir": m.workdir,
     title: "open T = " + m.T + (r.T_unit ? " " + r.T_unit : "") + (m.base ? " (the project itself)" : "") + ": " + m.workdir + " · " + (m.runs || 0) + " runs" + (m.jobs ? " · " + m.jobs + " jobs" : "") + (m.seen ? " · opened " + ago(m.seen) : ""),
     onclick: async ev => { ev.stopPropagation(); close(); await openRecent(m.workdir); } }, el("span", { class: "tchip", style: "background:" + cols.get(+m.T) }), String(m.T) + (r.T_unit === "K" ? " K" : ""))));
@@ -2454,8 +2455,11 @@ async function tempsDialog() {
     const add = el("button", { class: "primary", onclick: async () => {
       const Ts = inp.value.split(/[ ,;]+/).filter(Boolean).map(Number);
       if (!Ts.length || Ts.some(x => !(x > 0))) { log("temperatures: positive numbers, separated by commas", "warn"); return; }
+      const first = t.members.length < 2;   // the series is set up now: a random cold -> warm palette for it
       try { const r = await api("/api/add_temperatures", { system: sys, temperatures: Ts }); if (!(sys.modules || []).includes("temperature")) sys.modules = (sys.modules || []).concat(["temperature"]);
-        log("added " + r.made.map(m => "T = " + m.T).join(", ") + ": open each with the 🌡 selector, then Run MD, Generate runs, Run RETIS", "ok"); close(); await refreshTemps(); tempsDialog(); }
+        log("added " + r.made.map(m => "T = " + m.T).join(", ") + ": open each with the 🌡 selector, then Run MD, Generate runs, Run RETIS", "ok"); close(); await refreshTemps();
+        if (first && !TEMP_PALETTES[sys.temperature_palette]) await setTempPalette(randomPalette(), null);
+        tempsDialog(); }
       catch (e) { log(e.message.split("\n")[0], "bad"); }
     } }, "Add");
     inp.onkeydown = ev => { if (ev.key === "Enter") add.onclick(); };
@@ -2489,11 +2493,15 @@ const TEMP_PALETTES_RAW = {
   "steel-copper": { label: "steel → copper", stops: ["#3e5c76", "#6f8aa3", "#a59b8f", "#c98a5a", "#b06a2c"] },
 };
 const TEMP_PALETTES = Object.fromEntries(Object.entries(TEMP_PALETTES_RAW).map(([k, p]) => [k, { label: p.label, stops: p.stops.map(c => mixHex(c, SOFT_GREY, SOFTEN)) }]));
-function tempPaletteName() { return TEMP_PALETTES[sys.temperature_palette] ? sys.temperature_palette : "blue-red"; }
+function tempPaletteName() { return TEMP_PALETTES[sys.temperature_palette] ? sys.temperature_palette : namePalette(projKey()); }
+// a series without a stored palette: a stable pick from the folder name of its project (not written until chosen)
+function namePalette(key) { const ks = Object.keys(TEMP_PALETTES); let h = 2166136261; for (const ch of "palette:" + key) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } h ^= h >>> 16; h = Math.imul(h, 0x85ebca6b); h ^= h >>> 13; h = Math.imul(h, 0xc2b2ae35); h ^= h >>> 16; return ks[(h >>> 0) % ks.length]; }
+// a random palette, another than `not`
+function randomPalette(not) { const ks = Object.keys(TEMP_PALETTES).filter(k => k !== not); return ks[Math.floor(Math.random() * ks.length)]; }
 function samplePalette(stops, t) { t = Math.max(0, Math.min(1, t)); const x = t * (stops.length - 1), i = Math.min(Math.floor(x), stops.length - 2); return mixHex(stops[i], stops[i + 1], x - i); }
 // the temperatures of the series (members, and those of the last fit), cold to warm
 function tempList() { const Ts = ((TEMPS && TEMPS.members) || []).concat((TSERIES && TSERIES.members) || []).map(m => +m.T).filter(Number.isFinite); return [...new Set(Ts)].sort((a, b) => a - b); }
-function tempColors(Ts, name) { const st = (TEMP_PALETTES[name] || TEMP_PALETTES[tempPaletteName()]).stops, u = [...new Set(Ts.map(Number))].sort((a, b) => a - b), n = u.length; return new Map(u.map((T, i) => [T, samplePalette(st, n > 1 ? i / (n - 1) : 0)])); }
+function tempColors(Ts, name, raw) { const P = raw ? TEMP_PALETTES_RAW : TEMP_PALETTES, st = (P[name] || P[tempPaletteName()]).stops, u = [...new Set(Ts.map(Number))].sort((a, b) => a - b), n = u.length; return new Map(u.map((T, i) => [T, samplePalette(st, n > 1 ? i / (n - 1) : 0)])); }
 function tempColor(T) {
   const Ts = tempList(), m = tempColors(Ts); T = +T; if (m.has(T)) return m.get(T);
   let best = null, d = Infinity; Ts.forEach(x => { const e = Math.abs(x - T); if (e < d) { d = e; best = x; } });
@@ -2512,6 +2520,7 @@ function tempPaletteChooser(after) {
   const row = el("div", { class: "tpals" }, el("span", { class: "hint" }, "colours, cold → warm:"));
   Object.entries(TEMP_PALETTES).forEach(([k, p]) => row.append(el("button", { class: "tpal" + (k === tempPaletteName() ? " on" : ""), title: p.label + ": for every temperature of the series", onclick: () => setTempPalette(k, after) },
     el("span", { class: "grad", style: "background:linear-gradient(90deg," + p.stops.join(",") + ")" }), p.label)));
+  row.append(el("button", { class: "tpal", title: "another palette at random (for every temperature of the series)", onclick: () => setTempPalette(randomPalette(tempPaletteName()), after) }, el("span", { style: "font-size:15px; line-height:1" }, "🎲"), "re-roll"));
   return row;
 }
 // the palette goes into the open project (autosave) and into the project and every other member of the series
