@@ -778,6 +778,81 @@ def api_temperature_palette(body: Dict[str, Any], default_workdir: str) -> Dict[
     return {"palette": name, "written": written}
 
 
+ENGINE_PER_TEMPERATURE = ("temperature",)   # engine settings each member of a temperature series keeps
+
+
+def _short(value: Any, n: int = 60) -> Any:
+    if value is None:
+        return None
+    text = value if isinstance(value, str) else json.dumps(value)
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def _key_diff(old: Dict[str, Any], new: Dict[str, Any], prefix: str) -> List[Dict[str, Any]]:
+    return [{"key": prefix + k, "old": _short(old.get(k)), "new": _short(new.get(k))}
+            for k in sorted(set(old) | set(new), key=str) if old.get(k) != new.get(k)]
+
+
+def api_apply_settings_temperatures(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """The settings and the engine of the open project (body["system"]) into every other temperature of its series.
+
+    Copied: ``settings`` (the RETIS / infinit / SLURM settings of the Settings panel, generate.DEFAULTS) as a whole,
+    and ``engine`` (class, settings, files, ...) except the engine settings in ENGINE_PER_TEMPERATURE, which each
+    member keeps. Not copied: name, workdir, temperature_of, colours, temperature_palette, modules, the drawing
+    (states, transitions with their order parameters and interfaces) and everything else. ``dry``: nothing is
+    written, the changes are listed. The open project is left out (the page saves it); runs are not touched (the
+    settings apply at a run's next Regenerate / Restart). Returns ``members`` [{workdir, T, name, changes: [{key,
+    old, new}]}] (values shortened), ``changed`` (members with changes) and ``source_T``.
+    """
+    import copy
+
+    from infretis.tools.designer import temperature as TS
+
+    src = gen.normalize(body["system"])
+    wd = _workdir(src, default_workdir)
+    if not os.path.isfile(os.path.join(wd, "system.json")):
+        raise ValueError("save the project first")
+    ms = TS.members(TS.base_of(wd))
+    if len(ms) < 2:
+        raise ValueError("this project is not part of a temperature series (add temperatures first)")
+    dry = bool(body.get("dry"))
+    src_settings = copy.deepcopy(src.get("settings") or {})
+    src_eng = copy.deepcopy(src.get("engine") or {})
+    try:
+        source_T = TS.engine_T(src)
+    except ValueError:
+        source_T = None
+    out = []
+    for m in ms:
+        if os.path.realpath(m["workdir"]) == os.path.realpath(wd):
+            continue
+        fname = os.path.join(m["workdir"], "system.json")
+        with open(fname, encoding="utf-8") as fh:
+            sysd = json.load(fh)
+        eng = sysd.get("engine") or {}
+        own = eng.get("settings") or {}
+        new_eng = copy.deepcopy(src_eng)
+        new_eng["settings"] = {k: v for k, v in (src_eng.get("settings") or {}).items() if k not in ENGINE_PER_TEMPERATURE}
+        for k in ENGINE_PER_TEMPERATURE:
+            if k in own:
+                new_eng["settings"][k] = own[k]
+        changes = _key_diff(sysd.get("settings") or {}, src_settings, "settings.")
+        for k in sorted(set(eng) | set(new_eng), key=str):
+            a, b = eng.get(k), new_eng.get(k)
+            if isinstance(a, dict) and isinstance(b, dict):
+                changes += _key_diff(a, b, f"engine.{k}.")
+            elif a != b:
+                changes.append({"key": f"engine.{k}", "old": _short(a), "new": _short(b)})
+        if changes and not dry:
+            sysd["settings"] = copy.deepcopy(src_settings)
+            sysd["engine"] = new_eng
+            with open(fname, "w", encoding="utf-8") as fh:
+                json.dump(sysd, fh, indent=1)
+        out.append({"workdir": m["workdir"], "T": m["T"], "name": m["name"], "changes": changes})
+    return {"source": wd, "source_T": source_T, "dry": dry, "members": out,
+            "changed": sum(1 for x in out if x["changes"])}
+
+
 def api_temperature_series(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """Rates per arrow and temperature, Arrhenius fits, free energies per temperature, prediction at body['at']."""
     from infretis.tools.designer import temperature as TS
@@ -1459,6 +1534,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
             elif self.path == "/api/temperatures":
                 self._json(HTTPStatus.OK, api_temperatures(body, self.workdir))
+            elif self.path == "/api/apply_settings_temperatures":
+                self._json(HTTPStatus.OK, api_apply_settings_temperatures(body, self.workdir))
             elif self.path == "/api/temperature_palette":
                 self._json(HTTPStatus.OK, api_temperature_palette(body, self.workdir))
             elif self.path == "/api/add_temperatures":

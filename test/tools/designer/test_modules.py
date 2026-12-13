@@ -466,6 +466,50 @@ def test_home_colours_and_series_grouping(tmp_path):
     assert "series" not in out[1] and out[1]["runs"] == 1
 
 
+def test_apply_settings_to_all_temperatures(tmp_path):
+    import json as _json
+
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+
+    base = _ts_project(tmp_path)
+    sysd = TS._load(base)
+    sysd.update({"settings": {"workers": 4, "maxlength": 1000}, "palette": {"hue": 10}, "temperature_palette": "viridis"})
+    sysd["engine"]["files"] = {"ff": "old force field"}
+    with open(os.path.join(base, "system.json"), "w", encoding="utf-8") as fh:
+        _json.dump(sysd, fh)
+    m09, m11 = [m["workdir"] for m in TS.add_members(base, [0.09, 0.11])]
+    src = TS._load(m09)                                        # apply from a member
+    src["settings"] = {"workers": 16, "maxlength": 5000, "slurm_time": "48:00:00"}
+    src["engine"]["settings"]["salt"] = 0.5
+    src["engine"]["files"] = {"ff": "new force field"}
+    src["palette"] = {"hue": 99, "color": "#123456"}
+    src["states"] = []                                          # the drawing is never copied
+    before = {d: TS._load(d) for d in (base, m11)}
+    dry = S.api_apply_settings_temperatures({"system": src, "dry": True}, base)
+    assert {d: TS._load(d) for d in (base, m11)} == before      # a dry run writes nothing
+    assert dry["changed"] == 2 and dry["source_T"] == 0.09 and sorted(x["T"] for x in dry["members"]) == [0.1, 0.11]
+    keys = {x["T"]: {c["key"]: (c["old"], c["new"]) for c in x["changes"]} for x in dry["members"]}
+    assert keys[0.1]["settings.workers"] == ("4", "16") and keys[0.1]["settings.slurm_time"] == (None, "48:00:00")
+    assert keys[0.11]["engine.settings.salt"] == (None, "0.5") and keys[0.11]["engine.files.ff"] == ("new force field"[:0] + "old force field", "new force field")
+    assert not any(k.endswith(".temperature") for k in keys[0.1]) and not any(k.startswith(("palette", "states", "name")) for k in keys[0.1])
+    S.api_apply_settings_temperatures({"system": src, "dry": False}, base)
+    for d, T in ((base, 0.1), (m11, 0.11)):
+        s = TS._load(d)
+        assert s["settings"] == src["settings"] and s["engine"]["files"] == {"ff": "new force field"}
+        assert s["engine"]["settings"]["salt"] == 0.5 and s["engine"]["settings"]["temperature"] == T
+        assert s["name"] == before[d]["name"] and s["workdir"] == before[d]["workdir"] and s.get("temperature_of") == before[d].get("temperature_of")
+        assert s["palette"] == before[d]["palette"] and s["temperature_palette"] == "viridis" and len(s["states"]) == 2
+    assert "settings" not in TS._load(m09) or TS._load(m09)["settings"] != src["settings"]   # the open one: saved by the page
+    again = S.api_apply_settings_temperatures({"system": src, "dry": True}, base)
+    assert again["changed"] == 0 and all(not x["changes"] for x in again["members"])
+    single = tmp_path / "single"
+    single.mkdir()
+    (single / "system.json").write_text(_json.dumps({"engine": {"class": "lammps", "settings": {"atom_style": "oxdna", "temperature": 0.1}}, "states": [], "transitions": []}))
+    with pytest.raises(ValueError):
+        S.api_apply_settings_temperatures({"system": {"workdir": str(single), "states": [], "transitions": []}}, str(single))
+
+
 def test_temperature_kelvin_units(tmp_path):
     from infretis.tools.designer import temperature as TS
 
