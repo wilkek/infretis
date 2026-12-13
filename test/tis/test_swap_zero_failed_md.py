@@ -94,3 +94,53 @@ def test_successful_swap_still_accepted():
     assert accept and status == "ACC"
     assert [p.order[0] for p in path0.phasepoints] == [2.5, 1.5, 1.0, 3.0]
     assert [p.order[0] for p in path1.phasepoints] == [1.0, 3.0, 3.2, 1.5]
+
+
+def _md_items(picked):
+    return {
+        "picked": picked,
+        "moves": [],
+        "mc_moves": ["sh", "sh", "sh"],
+        "trial_len": [],
+        "trial_op": [],
+        "generated": [],
+        "interfaces": [0.2, 0.3, 1.0],
+        "cap": None,
+    }
+
+
+def test_run_md_never_accepts_an_invalid_path(monkeypatch):
+    """Whatever the move reports, run_md turns an accepted path that is not
+    valid in its ensemble into a rejection (ERR) and keeps the old path."""
+    from infretis.core import tis
+
+    old = _path([0.1, 0.35, 0.1])
+    ens1 = _ens((0.2, 0.2, 1.0), "L")
+    ens1["tis_set"] = {"maxlength": 100, "lambda_minus_one": False}
+    monkeypatch.setattr(tis, "ENGINES", {})
+    monkeypatch.setattr(tis, "log_mdlogs", lambda *_: None)
+
+    # [0+] trial that stops between the states (like path 9591 of mono7_to_free)
+    bad = _path([0.1, 0.25, 0.385, 0.3])
+    monkeypatch.setattr(tis, "select_shoot", lambda picked: (True, [bad], "ACC"))
+    picked = {0: {"ens": ens1, "traj": old, "exe_dir": "."}}
+    out = tis.run_md(_md_items(picked))
+    assert out["status"] == "ERR"
+    assert picked[0]["traj"] is old
+    assert "[001]" in out["invalid_paths"][0] and "incomplete" in out["invalid_paths"][0]
+
+    # [0+] trial that never crosses lambda_0
+    flat = _path([0.1, 0.15, 0.1])
+    monkeypatch.setattr(tis, "select_shoot", lambda picked: (True, [flat], "ACC"))
+    picked = {0: {"ens": ens1, "traj": old, "exe_dir": "."}}
+    out = tis.run_md(_md_items(picked))
+    assert out["status"] == "ERR" and "does not cross" in out["invalid_paths"][0]
+
+    # a valid trial is accepted as before
+    good = _path([0.1, 0.25, 0.32, 0.15])
+    monkeypatch.setattr(tis, "select_shoot", lambda picked: (True, [good], "ACC"))
+    monkeypatch.setattr(tis, "calc_cv_vector", lambda *a, **k: (1.0,))
+    picked = {0: {"ens": ens1, "traj": old, "exe_dir": "."}}
+    out = tis.run_md(_md_items(picked))
+    assert out["status"] == "ACC" and picked[0]["traj"] is good
+    assert "invalid_paths" not in out

@@ -1097,6 +1097,12 @@ class REPEX_state:
             self.space.worker_failed(full[0])
         elif md_items.get("status") != "ERR":
             self.space.ok()
+        for why in md_items.get("invalid_paths", []):
+            logger.warning(
+                "Move rejected (ERR): its new path is not valid in ensemble "
+                "%s; the old path stays",
+                why,
+            )
         pn_news = []
         md_items["md_end"] = time.time()
         picked = md_items["picked"]

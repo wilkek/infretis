@@ -69,6 +69,18 @@ def run_md(md_items: Dict[str, Any]) -> Dict[str, Any]:
             eng.last_failure = None
     _, trials, status = select_shoot(picked)
     subcycles1 = np.sum([i.steps for j in ENGINES.values() for i in j])
+    # last line of defence: whatever went wrong in the move, a path that is
+    # not valid in its ensemble is never accepted (it would sit in the
+    # ensemble, collect weight and seed the next moves); the old paths stay
+    if status == "ACC":
+        invalid = [
+            f"[{ens_num + 1:03d}] {why}"
+            for trial, ens_num in zip(trials, picked.keys())
+            if (why := accepted_path_problem(trial, picked[ens_num]["ens"], ens_num + 1))
+        ]
+        if invalid:
+            status = "ERR"
+            md_items["invalid_paths"] = invalid
     # why the engines failed (the main process acts on a full disk)
     md_items["engine_failures"] = [
         eng.last_failure
@@ -278,6 +290,27 @@ def path_end_problem(path: InfPath, ens_set: Dict[str, Any]) -> Optional[str]:
             f"ends at {path.phasepoints[-1].order[0]:.6g}, between the "
             f"states ({left:g}, {right:g}): incomplete"
         )
+    return None
+
+
+def accepted_path_problem(
+    path: InfPath, ens_set: Dict[str, Any], ens_idx: int
+) -> Optional[str]:
+    """Why a path cannot be the accepted path of ensemble ``ens_idx`` (0 is [0-]), or None.
+
+    It must start and end in a state (path_end_problem), start on the
+    ensemble's side (start_cond) and, from [0+] on, cross the ensemble's
+    interface.
+    """
+    why = path_end_problem(path, ens_set)
+    if why:
+        return why
+    left, middle, right = ens_set["interfaces"]
+    start = path.get_start_point(left, right)
+    if start not in ens_set.get("start_cond", ("L", "R")):
+        return f"starts in {start}, the ensemble starts in {ens_set['start_cond']}"
+    if ens_idx >= 1 and path.ordermax[0] <= middle:
+        return f"does not cross its interface {middle:g} (max {path.ordermax[0]:.6g})"
     return None
 
 
