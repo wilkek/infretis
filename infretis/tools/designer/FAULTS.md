@@ -16,16 +16,19 @@ nothing to repair; **open** = only noted, an auto fix still to be built.
 | F4 | 2026-12-13 | Restarted jobs OUT_OF_MEMORY within seconds (MaxRSS ~64 MB) | Setting slurm_mem "64" written as `--mem=64` (SLURM: MB) | **code** `slurm_mem()` "GB if no unit" (other session; committed with its work) |
 | F5 | 2026-12-13 | Fixes in the designer never reached the running runs | run.sh pinned to a frozen code copy; Regenerate keeps the pin | **button** setting `run_code = live` + Regenerate (9a1cae8) |
 | F6 | 2026-12-13 | After a path repair the restart failed: `ValueError: 11235 is not in list` (pick_lock) | `[current] locked` (moves in flight at the stop) still named the replaced paths | **auto** at every restart and **button** (9478fba) |
-| F7 | 2026-12-13 | A repair / restart "did not work" although the fix was committed | The designer server (started before the commit) and the runs (run.sh on a frozen copy) still ran older code | **open**: the page should say when the server is older than the checkout (⟳ Server) and when a run is pinned to an older copy than the current code (offer run_code = live / Regenerate) |
+| F7 | 2026-12-13 | A repair / restart "did not work" although the fix was committed | The designer server (started before the commit) and the runs (run.sh on a frozen copy) still ran older code | **button**: ⟳ Server turns orange "(new code)" when loaded infretis / inftools files changed after the server started (b61fa58); runs: `run_code = live` is the default and a frozen run.sh is switched to the checkout at every submit (08b0f18) |
+| F8 | 2026-12-13 | mono7_to_free: the invalid [0^+] path 9591 sat in 001 for ~1900 cycles of the production round; its row in infretis_data_6.txt holds 30.5 % of the round's [0^+] weight (P(cross 0.243 \| 0^+) 0.877 instead of 0.823, mean [0^+] length 14.3 instead of 18.8 frames) | F2 (a failed zero swap accepted); nothing checked accepted paths while the run went on; the screen log shows every 10th cycle only, so its creation is not logged | **code** a418381: `run_md` turns any accepted path that is not valid in its ensemble into ERR (old path stays, warning in sim.log). Data already written: **open**, see below |
+| F9 | 2026-12-13 | Linked runs T2, T6, T7, B7N11B9 (b7n11b9): no sync to /vast since 2026-12-12 ~23:00 while the jobs go on; a kill would lose a day of moves | retis_scratch.sh: `while sleep 600; do sync_back; done` ends for good when `sleep` fails (`sleep: write error: Disk quota exceeded`, F3) | **open**: the wrapper loop must survive a failed sleep (the user's own script); Stop (USR1) still does the final sync. The designer could flag a linked run whose last sync is older than 3x the interval |
 
 ## Open auto fixes (ideas, most useful first)
 
 - **F3, storage full, rest.** Done: in-run discard / retry / wait (diskspace.py). Still open: a quota
   pre-check before submit / Restart, and a banner on the RETIS sheet when the project quota is above ~90 %.
-- **F2 follow-up, broken active paths while a run goes on.** 9591 was an invalid active path for hours
-  before it crashed the run. The status poll of the RETIS sheet (or the convergence watcher in run.sh)
-  could run `repair.check` (order data only, cheap) every few minutes and flag the run, so it is stopped
-  and repaired before it crashes; infinit could also check at every round boundary.
+- **F8, data of an invalid path already written.** From a418381 on no invalid path can become active. Rows written
+  before (9591 in mono7_to_free) stay in infretis_data: the analysis should drop the rows of paths the repair or the
+  guard named, and for older data offer to drop a named path (mono7_to_free: row 9591).
+- **F9, linked-run sync watchdog.** Read `scratch_status` / `scratch_sync.log` of linked runs and warn when the last
+  sync is older than 3x SYNC_INTERVAL while the job runs ("Stop saves it; then Restart").
 - **F1 follow-up, memory growth.** `memory.log` already records anon memory every 5 min: the RETIS sheet
   could warn when it grows steadily and would reach `--mem` within the next hours (with the estimated time),
   so a leak or too-small `--mem` shows before the OOM kill.
