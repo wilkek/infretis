@@ -10,6 +10,11 @@ connected components): F is then given within each group of two or more states, 
 with rates in both directions also from that pair alone, ΔF = -k_BT ln(k_ab / k_ba) (detailed balance of a
 two-state system). ``missing`` lists the arrows that still lack a rate, with the reason.
 
+Symmetry copies: a state with ``equivalent_to`` (the id of another state, e.g. "V_Br P1 other site" -> "V_Br P1",
+the vacancy on a neighbouring site of the same kind) is one population state with that one. Its rates count for the
+representative: an arrow into it becomes a loop (a hop that does not change the populations), and it is not listed
+as a state of its own.
+
 Units: k_BT at the simulation temperature. Rates per time when every rate has one (same time step), else per
 phase point; populations and F do not depend on the time unit as long as all rates share it.
 """
@@ -25,8 +30,22 @@ from infretis.tools.designer import network as N
 N_BOOT = 400
 
 
+def _representatives(system: Dict[str, Any]) -> Dict[str, str]:
+    """State name -> name of its representative (``equivalent_to`` followed to its end; itself without one)."""
+    st = {s["id"]: s for s in system.get("states", [])}
+    out = {}
+    for s in st.values():
+        cur, seen = s, set()
+        while cur.get("equivalent_to") in st and cur["id"] not in seen:
+            seen.add(cur["id"])
+            cur = st[cur["equivalent_to"]]
+        out[s.get("name") or s["id"]] = cur.get("name") or cur["id"]
+    return out
+
+
 def _state_names(system: Dict[str, Any]) -> List[str]:
-    return [s.get("name") or s["id"] for s in system.get("states", [])]
+    rep = _representatives(system)
+    return [s.get("name") or s["id"] for s in system.get("states", []) if rep.get(s.get("name") or s["id"]) == (s.get("name") or s["id"])]
 
 
 def _arrow_label(frm: str, to: List[str]) -> str:
@@ -40,6 +59,7 @@ def edges_from_status(system: Dict[str, Any], status: Dict[str, Any]) -> Tuple[L
     per_time = all(((v.get("rate") or {}).get("per_time") is not None) for _, v in runs if (v.get("rate") or {}))
     key, unit = ("per_time", None) if per_time else ("per_phase_point", "phase point")
     edges, missing = [], []
+    rep = _representatives(system)
     for name, v in runs:
         t = trans.get(v.get("transition"), {})
         frm, to = v.get("from"), list(v.get("to") or [])
@@ -79,7 +99,9 @@ def edges_from_status(system: Dict[str, Any], status: Dict[str, Any]) -> Tuple[L
                 missing.append({"run": name, "arrow": f"{frm} → {tgt}",
                                 "reason": f"no reactive path of {name} ends in {tgt} yet"})
                 continue
-            e = {"source": frm, "target": tgt, "rate": float(k) * float(f), "run": name}
+            e = {"source": rep.get(frm, frm), "target": rep.get(tgt, tgt), "rate": float(k) * float(f), "run": name}
+            if e["target"] != tgt or e["source"] != frm:
+                e["arrow"] = f"{frm} → {tgt}"
             if rel is not None and np.isfinite(rel) and rel > 0:
                 e["sigma"] = e["rate"] * float(rel)
             edges.append(e)

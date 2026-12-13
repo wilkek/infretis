@@ -616,6 +616,11 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
         designer["end_state_column"] = int(spec["op"].get("end_state_column", 1))
         designer["end_state_columns"] = [int(c) for c in spec["op"]["end_state_columns"]]
         designer["end_state_rule"] = spec["op"].get("end_state_rule", "max")
+    elif len(spec["targets"]) > 1 and isinstance(op_section.get("end_states"), list):
+        # an own class with END_STATES (own_op.py): column 1 holds the code of the head, 1..N in head order
+        designer["end_state_column"] = 1
+        designer["end_state_codes"] = list(range(1, len(spec["targets"]) + 1))
+        designer["end_state_labels"] = [str(x) for x in op_section["end_states"][:len(spec["targets"])]]
     config["designer"] = designer
     if system.get("toml_base"):
         # an uploaded infretis.toml is the source of every key the designer does not manage itself:
