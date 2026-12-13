@@ -16,6 +16,7 @@ nothing to repair; **open** = only noted, an auto fix still to be built.
 | F4 | 2026-12-13 | Restarted jobs OUT_OF_MEMORY within seconds (MaxRSS ~64 MB) | Setting slurm_mem "64" written as `--mem=64` (SLURM: MB) | **code** `slurm_mem()` "GB if no unit" (other session; committed with its work) |
 | F5 | 2026-12-13 | Fixes in the designer never reached the running runs | run.sh pinned to a frozen code copy; Regenerate keeps the pin | **button** setting `run_code = live` + Regenerate (9a1cae8) |
 | F6 | 2026-12-13 | After a path repair the restart failed: `ValueError: 11235 is not in list` (pick_lock) | `[current] locked` (moves in flight at the stop) still named the replaced paths | **auto** at every restart and **button** (9478fba) |
+| F7 | 2026-12-13 | A repair / restart "did not work" although the fix was committed | The designer server (started before the commit) and the runs (run.sh on a frozen copy) still ran older code | **open**: the page should say when the server is older than the checkout (⟳ Server) and when a run is pinned to an older copy than the current code (offer run_code = live / Regenerate) |
 
 ## Open auto fixes (ideas, most useful first)
 
