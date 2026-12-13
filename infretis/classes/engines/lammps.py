@@ -1084,17 +1084,22 @@ class LAMMPSEngine(EngineBase):
             except Exception:  # pylint: disable=broad-except
                 pass
             self._lmp = None
-            self._consecutive_errors = getattr(self, "_consecutive_errors", 0) + 1
+            from infretis.classes.diskspace import is_disk_full  # pylint: disable=import-outside-toplevel
+
+            # a full disk is not the engine's fault: the main process discards
+            # unused data and waits (SpaceGuard), it does not count here
+            if not is_disk_full(err):
+                self._consecutive_errors = getattr(self, "_consecutive_errors", 0) + 1
             msg = (
                 f"LAMMPS (library) failed for {name} at phase point "
                 f"{step_nr}: {err}"
             )
-            if self._consecutive_errors > self.max_consecutive_errors:
+            if getattr(self, "_consecutive_errors", 0) > self.max_consecutive_errors:
                 raise RuntimeError(msg + " (too many consecutive failures)") from err
             # a failed propagation rejects the move (status ERR) instead of
             # ending the run; after max_consecutive_errors failures in a row
             # it is treated as a real problem
-            logger.error("%s -> move rejected (%i in a row)", msg, self._consecutive_errors)
+            logger.error("%s -> move rejected (%i in a row)", msg, getattr(self, "_consecutive_errors", 0))
             path.rejected_by = msg
             os.chdir(cwd)
             return False, msg

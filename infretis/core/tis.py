@@ -64,8 +64,18 @@ def run_md(md_items: Dict[str, Any]) -> Dict[str, Any]:
     # perform the hw move:
     picked = md_items["picked"]
     subcycles0 = np.sum([i.steps for j in ENGINES.values() for i in j])
+    for engs in ENGINES.values():
+        for eng in engs:
+            eng.last_failure = None
     _, trials, status = select_shoot(picked)
     subcycles1 = np.sum([i.steps for j in ENGINES.values() for i in j])
+    # why the engines failed (the main process acts on a full disk)
+    md_items["engine_failures"] = [
+        eng.last_failure
+        for engs in ENGINES.values()
+        for eng in engs
+        if getattr(eng, "last_failure", None)
+    ]
 
     # Record data
     for trial, ens_num in zip(trials, picked.keys()):

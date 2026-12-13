@@ -748,7 +748,13 @@ class PackedStore:
     def _index_append(self, line: str) -> None:
         if self.readonly:
             raise PermissionError("Store opened read-only")
-        self._index_size = _append(self.index_file, line.encode("utf-8"))[1]
+        size0 = os.path.getsize(self.index_file) if os.path.isfile(self.index_file) else 0
+        try:
+            self._index_size = _append(self.index_file, line.encode("utf-8"))[1]
+        except OSError:
+            # never leave half a line in the index (a full disk): undo it
+            _truncate(self.index_file, size0, [])
+            raise
 
     def live_paths(self) -> Set[int]:
         """Path numbers whose frames are still on disk."""
@@ -900,7 +906,23 @@ class PackedStore:
         if self.opaque:
             configs, uses = self._move_files(path, move)
         else:
-            configs, uses = self._copy_frames(path)
+            # a failed write (full disk) is undone, so the path can be stored
+            # again later: the chunk keeps only complete, counted frames
+            chunk0, end0, nframes0 = self.cur_chunk, self.cur_end, self.cur_nframes
+            idx0 = (
+                os.path.getsize(self.chunk_idx_file(chunk0))
+                if os.path.isfile(self.chunk_idx_file(chunk0))
+                else 0
+            )
+            try:
+                configs, uses = self._copy_frames(path)
+            except OSError:
+                notes: List[str] = []
+                _truncate(self.chunk_file(chunk0), end0, notes)
+                _truncate(self.chunk_idx_file(chunk0), idx0, notes)
+                _IDX_CACHE.pop(self.chunk_idx_file(chunk0), None)
+                self.cur_chunk, self.cur_end, self.cur_nframes = chunk0, end0, nframes0
+                raise
         new_path = path.copy()
         for phasepoint, config in zip(new_path.phasepoints, configs):
             phasepoint.config = config

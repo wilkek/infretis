@@ -124,6 +124,19 @@ class REPEX_state:
         # keep track of olds in case of delete_old = True
         self.pn_olds = {}
 
+        # a full disk: discard the run's unused data, retry once, then wait
+        # between further tries (diskspace.py; [output] disk_full_wait,
+        # disk_full_max_wait, disk_full_max_total in seconds)
+        from infretis.classes.diskspace import SpaceGuard  # pylint: disable=import-outside-toplevel
+
+        out = self.config.get("output", {})
+        self.space = SpaceGuard(
+            self.free_run_space,
+            wait=float(out.get("disk_full_wait", 600)),
+            max_wait=float(out.get("disk_full_max_wait", 3600)),
+            max_total=float(out.get("disk_full_max_total", 7200)),
+        )
+
     @property
     def prob(self):
         """Calculate the P matrix."""
@@ -897,8 +910,49 @@ class REPEX_state:
             fracs = [str(i) for i in self.traj_data[key]["frac"]]
             self.config["current"]["frac"][str(key)] = fracs
 
-        with open("./restart.toml", "wb") as f:
-            tomli_w.dump(self.config, f)
+        def write():
+            # a temporary file first: a full disk never leaves a cut restart.toml
+            with open("./restart.toml.tmp", "wb") as f:
+                tomli_w.dump(self.config, f)
+            os.replace("./restart.toml.tmp", "./restart.toml")
+
+        self.space.run(write, "writing restart.toml")
+
+    def free_run_space(self):
+        """Discard the run's own unused data when the storage is full.
+
+        delete_old: the paths waiting in the delete queue (replaced, no
+        longer active, not out at a worker) are released now instead of a
+        few moves later, keep_maxop_trajs still keeps the highest one; the
+        packed store deletes chunk files no path uses any more. Returns a
+        short note of what was done.
+        """
+        notes = []
+        out = self.config["output"]
+        if out.get("delete_old") and self.pn_olds:
+            load_dir = self.config["simulation"]["load_dir"]
+            busy = {str(pn) for pn in self.live_paths()} | {
+                str(pn) for pn in self.locked_paths()
+            }
+            released = []
+            for pn_old, info in list(self.pn_olds.items()):
+                if pn_old in busy or self.pstore.is_link(load_dir, pn_old):
+                    continue
+                if out.get("keep_maxop_trajs") and info["max_op"][0] >= self.maxop:
+                    continue
+                self.pstore.release(load_dir, pn_old, info["adress"])
+                if self.storage == "dirs":
+                    self._remove_path_dir(load_dir, pn_old)
+                self.pn_olds.pop(pn_old)
+                released.append(pn_old)
+            if released:
+                notes.append(f"released {len(released)} retired paths ({', '.join(released)})")
+        if self.storage == "packed":
+            before = len(self.pstore.chunk_refs)
+            self.pstore._gc()  # pylint: disable=protected-access
+            if len(self.pstore.chunk_refs) < before:
+                notes.append(f"deleted {before - len(self.pstore.chunk_refs)} unused chunk files")
+        return "; ".join(notes)
 
     def printing(self):
         """Check if print."""
@@ -1034,6 +1088,15 @@ class REPEX_state:
 
     def treat_output(self, md_items):
         """Treat output."""
+        # a worker that could not write (full disk): discard, the next move is
+        # the retry; when it stays full, wait before going on (SpaceGuard)
+        from infretis.classes.diskspace import is_disk_full  # pylint: disable=import-outside-toplevel
+
+        full = [m for m in md_items.get("engine_failures", []) if is_disk_full(m)]
+        if full:
+            self.space.worker_failed(full[0])
+        elif md_items.get("status") != "ERR":
+            self.space.ok()
         pn_news = []
         md_items["md_end"] = time.time()
         picked = md_items["picked"]
@@ -1063,7 +1126,10 @@ class REPEX_state:
                     ),
                     "status": path_status,
                 }
-                out_traj = self.pstore.output(self.cstep, data)
+                out_traj = self.space.run(
+                    lambda: self.pstore.output(self.cstep, data),
+                    f"storing path {traj_num}",
+                )
                 self.traj_data[traj_num] = {
                     "frac": np.zeros(self.n, dtype="longdouble"),
                     "max_op": out_traj.ordermax,
@@ -1123,7 +1189,10 @@ class REPEX_state:
                     ),
                     "status": path_status,
                 }
-                rej_traj = self.pstore.output(self.cstep, data_rej)
+                rej_traj = self.space.run(
+                    lambda: self.pstore.output(self.cstep, data_rej),
+                    f"storing rejected path {pn_old}",
+                )
                 # remove rejected trajectory files if delete_old = True
                 if self.config["output"]["delete_old"]:
                     for adress in rej_traj.adress:
@@ -1146,7 +1215,10 @@ class REPEX_state:
 
         # write succ data to infretis_data.txt
         if md_items["status"] == "ACC":
-            write_to_pathens(self, md_items["pnum_old"])
+            self.space.run(
+                lambda: write_to_pathens(self, md_items["pnum_old"]),
+                "writing infretis_data.txt",
+            )
 
         self.sort_trajstate()
         cdict = self.config["current"]

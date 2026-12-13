@@ -333,6 +333,9 @@ class EngineBase(metaclass=ABCMeta):
             path.rejected_by = str(err)
             msg_file.write(f"# {status}")
             success = False
+        if not success and getattr(path, "rejected_by", None):
+            # run_md hands it to the main process (e.g. a full disk: SpaceGuard)
+            self.last_failure = path.rejected_by
         self.steps += path.length
 
         # Reset to initial state:
