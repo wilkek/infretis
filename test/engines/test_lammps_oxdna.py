@@ -207,6 +207,10 @@ def test_propagate_external(tmp_path):
     orders = [ph.order[0] for ph in path.phasepoints]
     assert all(0.0 <= o < 2.0 for o in orders)
     assert all(-1.5 < ph.vpot < -0.8 for ph in path.phasepoints)
+    # a stored phase point keeps no per-frame arrays (they would hold the
+    # whole frame alive: GBs for long paths)
+    assert all(getattr(ph, "quat", None) is None for ph in path.phasepoints)
+    assert all(getattr(ph, "angmom", None) is None for ph in path.phasepoints)
     # the trajectory holds the quaternions and angular momenta
     traj = tmp_path / "worker_3_False/oxtest.lammpstrj"
     _, _, _, _, extra = read_lammpstrj_full(str(traj), 3, N_ATOMS)
@@ -221,6 +225,7 @@ def test_library_matches_external(tmp_path):
     engine = make_engine(oxdna_config(tmp_path, library=True), tmp_path, seed=5)
     library = propagate(engine, tmp_path)[0]
     engine._lmp.close()
+    assert all(getattr(ph, "quat", None) is None for ph in library.phasepoints)
     for p1, p2 in zip(external.phasepoints, library.phasepoints):
         assert np.allclose(p1.order, p2.order, atol=1e-6)
         assert np.isclose(p1.vpot, p2.vpot, atol=1e-6)

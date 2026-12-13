@@ -383,6 +383,15 @@ class EngineBase(metaclass=ABCMeta):
         system_copy.vel = snapshot.get("vel", np.zeros(0))
         system_copy.vpot = snapshot.get("vpot", None)
         system_copy.ekin = snapshot.get("ekin", None)
+        # per-frame arrays that only the order parameter needs while it is
+        # calculated (oxDNA: quaternions and angular momenta, views into
+        # the whole frame that was read): a stored phase point must not
+        # keep them, or every point of a path holds a full frame
+        # (~9 kB instead of ~0.8 kB per point at 59 particles; paths of
+        # 10^5 points then take GBs in the workers and in the main process)
+        for per_frame in ("quat", "angmom"):
+            if getattr(system_copy, per_frame, None) is not None:
+                setattr(system_copy, per_frame, None)
         for external in ("config", "vel_rev"):
             if hasattr(system_copy, external) and external in snapshot:
                 setattr(system_copy, external, snapshot[external])
