@@ -510,6 +510,85 @@ def test_apply_settings_to_all_temperatures(tmp_path):
         S.api_apply_settings_temperatures({"system": {"workdir": str(single), "states": [], "transitions": []}}, str(single))
 
 
+def test_run_all_temperatures(tmp_path, monkeypatch):
+    import json as _json
+
+    from infretis.tools.designer import generate as G
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+    from infretis.tools.designer.ops import candidates, choose
+    from infretis.tools.designer.xyz import parse_xyz
+
+    xa = "3\nstate A\nH 0 0 0\nH 0.74 0 0\nH 5 0 0\n"
+    xb = "3\nstate B\nH 0 0 0\nH 3.0 0 0\nH 5 0 0\n"
+    c, cr = candidates(parse_xyz(xa), parse_xyz(xb)), candidates(parse_xyz(xb), parse_xyz(xa))
+    base = tmp_path / "proj"
+    base.mkdir()
+    sysd = {"name": "proj", "workdir": str(base), "engine": {"class": "turtlemd", "settings": {"temperature": 1.0}, "files": {}},
+            "settings": {"workers": 1, "steps_per_iter": [10, 20], "auto_probe": "no"},
+            "states": [{"id": "s1", "name": "bound", "x": 0, "y": 0, "xyz": xa, "natoms": 3},
+                       {"id": "s2", "name": "free", "x": 1, "y": 0, "xyz": xb, "natoms": 3}],
+            "transitions": [{"id": "t1", "from": "s1", "targets": ["s2"], "op": choose(c), "candidates": c, "probe": {}},
+                            {"id": "t2", "from": "s2", "targets": ["s1"], "op": choose(cr), "candidates": cr, "probe": {}}]}
+    (base / "system.json").write_text(_json.dumps(sysd))
+    cold, warm = [m["workdir"] for m in TS.add_members(str(base), [0.8, 1.2])]
+    G.generate(TS._load(str(base)), str(base))          # T = 1.0: generated, nothing started
+    G.generate(TS._load(cold), cold)                     # T = 0.8: generated; its sbatch fails below
+    # T = 1.2: never generated
+    submitted = {}
+    calls = []
+
+    def sbatch(script, cwd, extra=None):
+        if "T0.8" in cwd:
+            raise RuntimeError("sbatch: error: cluster down")
+        calls.append((os.path.relpath(cwd, str(tmp_path)), script))
+        submitted[os.path.realpath(cwd)] = 100 + len(calls)
+        return 100 + len(calls), f"submitted job {100 + len(calls)}"
+
+    running = {os.path.realpath(os.path.join(str(base), "transitions", "free_to_bound")): 7}   # already queued
+    monkeypatch.setattr(S, "_sbatch", sbatch)
+    monkeypatch.setattr(G, "job_active", lambda folder: (lambda j: {"job": j, "state": "PENDING"} if j else None)(
+        running.get(os.path.realpath(str(folder))) or submitted.get(os.path.realpath(str(folder)))))
+    open_sys = TS._load(str(base))
+    plan = S.api_run_all_temperatures({"system": open_sys, "what": "retis", "dry": True}, str(base))
+    by_T = {m["T"]: m for m in plan["members"]}
+    assert [m["T"] for m in plan["members"]] == [0.8, 1.0, 1.2] and calls == []
+    assert by_T[0.8]["actions"] == ["2 MD jobs", "2 RETIS runs"]
+    assert by_T[1.0]["actions"] == ["2 MD jobs", "1 RETIS run"] and by_T[1.0]["open"]       # free_to_bound is queued
+    assert by_T[1.2]["actions"] == ["generate", "2 MD jobs", "2 RETIS runs"]
+    assert not os.path.isdir(os.path.join(warm, "transitions"))                             # a dry run writes nothing
+    md_plan = S.api_run_all_temperatures({"system": open_sys, "what": "md", "dry": True}, str(base))
+    assert [m["actions"] for m in md_plan["members"]] == [["2 MD jobs"], ["2 MD jobs"], ["generate", "2 MD jobs"]]
+    # only the selected temperatures
+    r = S.api_run_all_temperatures({"system": open_sys, "what": "retis", "members": [str(base)]}, str(base))
+    assert [m["T"] for m in r["members"]] == [1.0] and {c[0] for c in calls} == {"proj/md/bound", "proj/md/free", "proj/transitions/bound_to_free"}
+    assert all("submitted job" in s for s in r["members"][0]["submitted"]) and len(r["members"][0]["submitted"]) == 3
+    calls.clear()
+    r = S.api_run_all_temperatures({"system": open_sys, "what": "retis"}, str(base))
+    by_T = {m["T"]: m for m in r["members"]}
+    assert "cluster down" in by_T[0.8]["error"]                                              # one error ...
+    assert by_T[1.0]["submitted"] == [] and not by_T[1.0]["error"]                           # ... queued / submitted: skipped
+    assert by_T[1.2]["submitted"][0].startswith("generated") and len(by_T[1.2]["submitted"]) == 5   # ... the rest goes on
+    assert {c[0] for c in calls} == {"proj/temperatures/T1.2/md/bound", "proj/temperatures/T1.2/md/free",
+                                     "proj/temperatures/T1.2/transitions/bound_to_free", "proj/temperatures/T1.2/transitions/free_to_bound"}
+    with pytest.raises(ValueError):
+        S.api_run_all_temperatures({"system": open_sys, "what": "everything"}, str(base))
+
+
+def test_apply_settings_selected_temperatures_only(tmp_path):
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+
+    base = _ts_project(tmp_path)
+    m09, m11 = [m["workdir"] for m in TS.add_members(base, [0.09, 0.11])]
+    src = TS._load(m09)
+    src["settings"] = {"workers": 32}
+    r = S.api_apply_settings_temperatures({"system": src, "members": [m11]}, base)
+    assert [m["T"] for m in r["members"]] == [0.11] and r["changed"] == 1
+    assert TS._load(m11)["settings"] == {"workers": 32} and TS._load(base)["settings"] == {}
+
+
+
 def test_temperature_kelvin_units(tmp_path):
     from infretis.tools.designer import temperature as TS
 

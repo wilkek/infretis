@@ -816,6 +816,8 @@ def api_apply_settings_temperatures(body: Dict[str, Any], default_workdir: str) 
     if len(ms) < 2:
         raise ValueError("this project is not part of a temperature series (add temperatures first)")
     dry = bool(body.get("dry"))
+    chosen = body.get("members")   # the temperatures selected in the dialog (member folders); None: all
+    chosen = None if chosen is None else {os.path.realpath(x) for x in chosen}
     src_settings = copy.deepcopy(src.get("settings") or {})
     src_eng = copy.deepcopy(src.get("engine") or {})
     try:
@@ -825,6 +827,8 @@ def api_apply_settings_temperatures(body: Dict[str, Any], default_workdir: str) 
     out = []
     for m in ms:
         if os.path.realpath(m["workdir"]) == os.path.realpath(wd):
+            continue
+        if chosen is not None and os.path.realpath(m["workdir"]) not in chosen:
             continue
         fname = os.path.join(m["workdir"], "system.json")
         with open(fname, encoding="utf-8") as fh:
@@ -851,6 +855,129 @@ def api_apply_settings_temperatures(body: Dict[str, Any], default_workdir: str) 
         out.append({"workdir": m["workdir"], "T": m["T"], "name": m["name"], "changes": changes})
     return {"source": wd, "source_T": source_T, "dry": dry, "members": out,
             "changed": sum(1 for x in out if x["changes"])}
+
+
+RUN_ALL_WHAT = ("md", "retis", "retis+restart")
+
+
+def _never_generated(system: Dict[str, Any], workdir: str) -> bool:
+    tdir = os.path.join(workdir, "transitions")
+    runs = any(os.path.isfile(os.path.join(tdir, d, "infretis.toml")) for d in os.listdir(tdir)) if os.path.isdir(tdir) else False
+    return not runs and not any(v.get("generated") for v in gen.md_status(system, workdir).values())
+
+
+def _generate_blockers(system: Dict[str, Any]) -> List[str]:
+    """What keeps Generate from writing a project: arrows without an order parameter, states without a structure."""
+    st = {x["id"]: x for x in system["states"]}
+    out = []
+    for spec in gen.directions(system):
+        if gen.excluded(spec["t"]) or spec.get("op"):
+            continue
+        out.append(f"the arrow {st[spec['from']]['name']} -> {'/'.join(st[x]['name'] for x in spec['targets'])} has no order parameter")
+    for sid in gen.states_in_runs(system):
+        if not st[sid].get("xyz"):
+            out.append(f"the state {st[sid]['name']} has no structure")
+    return out
+
+
+def _run_all_member(system: Dict[str, Any], workdir: str, what: str, dry: bool, progress, label: str) -> Dict[str, Any]:
+    """Run MD / Run RETIS (/ Restart) of one temperature, as its buttons do: Generate when it was never generated, the
+    MDs that have none (_submit_md), the runs not started (_submit), what stopped (api_restart_all)."""
+    res: Dict[str, Any] = {"actions": [], "blockers": [], "submitted": [], "error": None}
+    if _never_generated(system, workdir):
+        res["blockers"] = _generate_blockers(system)
+        if res["blockers"]:
+            return res
+        n_md = len([s for s in gen.states_in_runs(system)
+                    if any(x.get("op") and s in [x["from"]] + list(x["targets"]) for x in gen.directions(system))])
+        n_runs = len([x for x in gen.directions(system) if not gen.excluded(x["t"])])
+        res["actions"].append("generate")
+        if dry:
+            res["actions"].append(f"{n_md} MD job{'s' if n_md != 1 else ''}")
+            if what != "md":
+                res["actions"].append(f"{n_runs} RETIS run{'s' if n_runs != 1 else ''}")
+            return res
+        progress(f"{label}: Generate")
+        made = gen.generate(system, workdir)
+        res["submitted"].append(f"generated ({len(made)} folders)")
+    progress(f"{label}: Run MD")
+    with SUBMIT_LOCK:
+        md = _submit_md({"system": system, "dry": dry}, workdir)
+    for k, v in md.items():
+        if v.get("blocked"):
+            res["blockers"].append(f"MD {k}: {v['message']}")
+        elif v.get("new") and not dry:
+            res["submitted"].append(f"MD {k}: {v['message']}")
+    n = sum(1 for v in md.values() if v.get("new"))
+    if dry and n:
+        res["actions"].append(f"{n} MD job{'s' if n != 1 else ''}")
+    if what in ("retis", "retis+restart"):
+        progress(f"{label}: Run RETIS")
+        with SUBMIT_LOCK:
+            r = _submit({"system": system, "dry": dry}, workdir)
+        runs = {k: str(v) for k, v in r.items() if k not in ("MD", "_new")}
+        new_runs = [k for k, v in runs.items() if ("will be submitted" in v if dry else "submitted job" in v)]
+        for k, v in runs.items():
+            if "inspect it" in v or "does not exist on this cluster" in v or v.startswith("not submitted"):
+                res["blockers"].append(f"{k}: {v}")
+            elif k in new_runs and not dry:
+                res["submitted"].append(f"{k}: {v}")
+        if dry and new_runs:
+            res["actions"].append(f"{len(new_runs)} RETIS run{'s' if len(new_runs) != 1 else ''}")
+    if what == "retis+restart":
+        progress(f"{label}: Restart")
+        plan = api_restart_all({"system": system, "dry": dry}, workdir)
+        sub = {k: str(v) for k, v in (plan.get("submit") or {}).items() if k != "_new"}
+        if dry:
+            n = (plan.get("submit") or {}).get("_new", 0)
+            if n:
+                res["actions"].append(f"{n} restart{'s' if n != 1 else ''}")
+        else:
+            res["submitted"] += [f"restart {k}: {v}" for k, v in sub.items() if "submitted job" in v]
+    return res
+
+
+def api_run_all_temperatures(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    """Run MD / Run RETIS in every temperature of the series of the open project (the ▾ of Run MD / Run RETIS).
+
+    ``what``: "md" (Generate where never generated, then the MDs that have none), "retis" (that, then the runs not
+    started, after the MDs of their states) or "retis+restart" (and Restart what stopped). Everything else is left
+    as the single-project buttons leave it (queued, running, finished, converged, failed and not inspected). ``dry``:
+    the plan only. The open project is taken as the page has it (body["system"]), the others from their system.json.
+    Per temperature, cold to warm: actions (dry), blockers, submitted (with job ids) and an error, if one came up:
+    an error in one temperature does not stop the others.
+    """
+    from infretis.tools.designer import temperature as TS
+
+    progress = progress or (lambda text: None)
+    what = body.get("what") or "retis"
+    if what not in RUN_ALL_WHAT:
+        raise ValueError(f"what: one of {', '.join(RUN_ALL_WHAT)}, not {what!r}")
+    dry = bool(body.get("dry"))
+    src = gen.normalize(body["system"])
+    wd = _workdir(src, default_workdir)
+    if not os.path.isfile(os.path.join(wd, "system.json")):
+        raise ValueError("save the project first")
+    ms = TS.members(TS.base_of(wd))
+    if len(ms) < 2:
+        raise ValueError("this project is not part of a temperature series (add temperatures first)")
+    chosen = body.get("members")   # the temperatures selected in the dialog (member folders); None: all
+    chosen = None if chosen is None else {os.path.realpath(x) for x in chosen}
+    out = []
+    for m in ms:
+        if chosen is not None and os.path.realpath(m["workdir"]) not in chosen:
+            continue
+        here = os.path.realpath(m["workdir"]) == os.path.realpath(wd)
+        ent = {"T": m["T"], "workdir": m["workdir"], "name": m["name"], "open": here}
+        try:
+            system = src if here else gen.normalize(TS._load(m["workdir"]))     # pylint: disable=protected-access
+            system["workdir"] = m["workdir"]
+            ent.update(_run_all_member(system, m["workdir"], what, dry, progress, f"T = {m['T']:g}"))
+        except Exception as err:  # pylint: disable=broad-except
+            ent.update({"actions": ent.get("actions", []), "blockers": ent.get("blockers", []),
+                        "submitted": ent.get("submitted", []), "error": str(err).split("\n")[0]})
+        out.append(ent)
+    return {"what": what, "dry": dry, "members": out}
 
 
 def api_temperature_series(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
@@ -1534,6 +1661,11 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
             elif self.path == "/api/temperatures":
                 self._json(HTTPStatus.OK, api_temperatures(body, self.workdir))
+            elif self.path == "/api/run_all_temperatures":
+                if body.get("async"):
+                    self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_run_all_temperatures(body, self.workdir, progress), "run all temperatures")})
+                else:
+                    self._json(HTTPStatus.OK, api_run_all_temperatures(body, self.workdir))
             elif self.path == "/api/apply_settings_temperatures":
                 self._json(HTTPStatus.OK, api_apply_settings_temperatures(body, self.workdir))
             elif self.path == "/api/temperature_palette":

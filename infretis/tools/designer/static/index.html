@@ -334,6 +334,14 @@
           background:#fffbeb; color:#92400e; border:1px solid #fde68a; border-top:none; border-radius:0 0 8px 8px; padding:2px 10px; font-size:12px; pointer-events:none; }
   #busy:empty { display:none; }
   #tool-detect { min-width:9.5em; }   /* its count changes: the width does not */
+  /* Run MD / Run RETIS: a ▾ for all temperatures, only in a series (else invisible, its slot kept: the header stays) */
+  .split.runall > button:first-child { border-radius:8px 0 0 8px; }
+  .split.runall > button.tall { border-radius:0 8px 8px 0; border-left:0; padding-left:7px; padding-right:7px; }
+  .split.runall > button.tall.off { visibility:hidden; }
+  .runmenu { position:fixed; z-index:70; min-width:320px; }
+  .runmenu button { white-space:normal; }
+  .tempsel tr.off td { opacity:.55; }
+  .tempsel .diffs { font:11.5px ui-monospace, monospace; white-space:pre-wrap; color:var(--muted); margin-top:2px; }
   .edge path { stroke-width:2.2; }
   .edge text { font-size:12.5px; paint-order:stroke; stroke:#fafbfd; stroke-width:4px; stroke-linejoin:round; }
   .edge text.rate { font-size:12.5px; }
@@ -450,8 +458,10 @@
       <button data-mode="anew">Regenerate runs from scratch (old folders to transitions_failed/)</button>
       <button data-mode="md">Regenerate MD (done MDs to md_old/; Run MD runs them again)</button>
     </div></span>
-  <button id="btn-md" title="sbatch the MD of every state that has none yet (md/<state>/md.sh); green when every state has its MD">Run MD</button>
-  <button id="btn-submit" title="sbatch every generated run that has not started; a run waits for the MD jobs of its states and places its interfaces from their frames">Run RETIS</button>
+  <span class="split runall" id="split-md"><button id="btn-md" title="sbatch the MD of every state that has none yet (md/<state>/md.sh); green when every state has its MD">Run MD</button><button id="btn-md-all" class="tall" title="Run MD in every temperature of the series">▾</button>
+    <div id="md-all-menu" class="menu runmenu" hidden><button data-what="md">Run MD in all temperatures (Generate where never generated)</button></div></span>
+  <span class="split runall" id="split-retis"><button id="btn-submit" title="sbatch every generated run that has not started; a run waits for the MD jobs of its states and places its interfaces from their frames">Run RETIS</button><button id="btn-retis-all" class="tall" title="Run RETIS in every temperature of the series">▾</button>
+    <div id="retis-all-menu" class="menu runmenu" hidden><button data-what="retis">Run RETIS in all temperatures (Generate where needed)</button><button data-what="retis+restart">… and restart what stopped</button></div></span>
   <button id="btn-restart" title="restart what stopped, at once: every RETIS run with a restart.toml resumes where it stopped (not queued, running, finished or converged ones), every state MD that stopped before its end continues from its last frame, and queued jobs that can never start (they wait for a job that failed) are queued again. Failed jobs are marked as inspected. Runs that never started are left to Run RETIS. Shows the plan first.">↻ Restart RETIS</button>
   <button id="btn-stopall" title="cancel every queued or running SLURM job of this project (state MDs and runs); runs resume from their last saved move with Restart or Run RETIS">■ Stop all</button>
   <button id="btn-outsource" title="move the RETIS runs of this project (transitions/ and transitions_failed/) to another storage area, e.g. project space; they stay reachable through symlinks, the project folder stays where it is">Outsource runs…</button>
@@ -2484,6 +2494,9 @@ async function tempsDialog() {
     inp.onkeydown = ev => { if (ev.key === "Enter") add.onclick(); };
     if (t.members.length > 1) dlg.append(el("h3", {}, "Settings"), el("div", { class: "row" }, el("button", { onclick: () => applySettingsToTemps() }, "Apply settings to all temperatures"),
       el("span", { class: "hint" }, "the RETIS settings and the engine of the open project (T = " + ((t.members.find(m => m.open) || {}).T ?? "?") + ") into every other temperature; each keeps its own temperature, drawing and interfaces")));
+    if (t.members.length > 1) { const wsel = el("select", {}, el("option", { value: "md" }, "Run MD"), el("option", { value: "retis", selected: "selected" }, "Run RETIS"), el("option", { value: "retis+restart" }, "Run RETIS and restart what stopped"));
+      dlg.append(el("h3", {}, "Run"), el("div", { class: "row" }, wsel, el("button", { class: "primary", onclick: () => { close(); runAllTemps(wsel.value); } }, "Run all temperatures…"),
+        el("span", { class: "hint" }, "in every temperature: Generate where never generated, then what its own button does; a plan comes first"))); }
     dlg.append(tempPaletteChooser(() => { close(); tempsDialog(); }));
     dlg.append(el("h3", {}, "Add temperatures"), el("div", { class: "row" }, inp, add), el("div", { class: "hint" }, "Temperatures in the engine's unit (" + (t.T_unit || "") + "). Edits of the drawing later are not copied to existing temperatures."));
   }
@@ -2535,10 +2548,60 @@ function renderTempSel() {
   sel.hidden = false; sel.classList.toggle("on", ms.length > 1); sel.innerHTML = "";   // the slot stays (the header does not move)
   ms.forEach(m => { const o = el("option", { value: m.workdir, style: "color:" + tempColor(m.T) }, "● T = " + m.T + (m.base ? " (project)" : "")); if (m.open) o.selected = true; sel.append(o); });
   const cur = ms.find(m => m.open); sel.style.borderLeft = cur && ms.length > 1 ? "6px solid " + tempColor(cur.T) : "";
-  if (projColor() + pageColor() !== PROJ_APPLIED) draw();
+  if (projColor() + pageColor() !== PROJ_APPLIED) draw();   // a temperature added or removed, another palette: the project colour follows
   const st = $("#settings-temps");   // the end of the settings panel: only in a series
   if (st) { st.innerHTML = ""; if (ms.length > 1) st.append(el("button", { style: "margin-top:8px", title: "write the RETIS settings and the engine of this project into the other " + (ms.length - 1) + " temperature(s) of the series (each keeps its temperature); shows what changes first", onclick: () => applySettingsToTemps() }, "Apply settings to all temperatures")); }
+  ["#btn-md-all", "#btn-retis-all"].forEach(q => { const b = $(q); if (b) b.classList.toggle("off", ms.length < 2); });   // the ▾ only in a series
 }
+// ▾ of Run MD / Run RETIS (in a series): the same for every selected temperature (server: api_run_all_temperatures);
+// a plan first, shown in the temperature selection dialog, then the run as a background job, then the report
+const RUN_ALL_LABEL = { md: "Run MD in all temperatures", retis: "Run RETIS in all temperatures", "retis+restart": "Run RETIS in all temperatures and restart what stopped" };
+["md", "retis"].forEach(k => { const b = $("#btn-" + k + "-all"), m = $("#" + k + "-all-menu"); if (!b || !m) return;
+  b.onclick = ev => { ev.stopPropagation(); document.querySelectorAll(".runmenu").forEach(x => { if (x !== m) x.hidden = true; }); m.hidden = !m.hidden; if (!m.hidden) placeMenu(m, b); };
+  m.querySelectorAll("button").forEach(x => x.onclick = ev => { ev.stopPropagation(); m.hidden = true; runAllTemps(x.dataset.what); }); });
+document.addEventListener("click", () => document.querySelectorAll(".runmenu").forEach(x => { x.hidden = true; }));
+// the selection dialog of the multi-temperature actions: one row per temperature (cold to warm, its colour, what would
+// happen), a checkbox each (rows with nothing to do or blocked: unchecked, greyed), all / none; resolves to the chosen
+// member folders, or null (Cancel). o: {title, rows: [{m, text, cls, details, checked, enabled}], verb, note}
+function tempSelectDialog(o) {
+  return new Promise(res => {
+    const ov = el("div", { id: "overlay" }), done = v => { ov.remove(); res(v); };
+    const dlg = el("div", { class: "dlg home tempsel", style: "min-width:min(680px, 94vw)" });
+    const boxes = [], go = el("button", { class: "primary" }), tb = el("table", {});
+    const count = () => { const n = boxes.filter(b => b.checked).length; go.textContent = o.verb + " " + n + " temperature" + (n === 1 ? "" : "s"); go.disabled = !n; };
+    o.rows.slice().sort((a, b) => a.m.T - b.m.T).forEach(r => {
+      const cb = el("input", { type: "checkbox", "data-workdir": r.m.workdir }); cb.checked = !!(r.checked && r.enabled); cb.disabled = !r.enabled; cb.onchange = count; boxes.push(cb);
+      tb.append(el("tr", { class: r.enabled ? "" : "off" }, el("td", {}, cb), el("td", { class: "num", style: "white-space:nowrap" }, el("span", { class: "tchip", style: "background:" + tempColor(r.m.T) }), "T = " + r.m.T + (r.m.open ? " (open)" : "")),
+        el("td", { class: r.cls || "" }, r.text, r.details && r.details.length ? el("div", { class: "diffs" }, r.details.join("\n")) : "")));
+    });
+    const all = el("button", { onclick: () => { boxes.forEach(b => { if (!b.disabled) b.checked = true; }); count(); } }, "all");
+    const none = el("button", { onclick: () => { boxes.forEach(b => { b.checked = false; }); count(); } }, "none");
+    go.onclick = () => done(boxes.filter(b => b.checked).map(b => b.dataset.workdir));
+    dlg.append(el("h2", {}, o.title), el("div", { class: "row" }, el("span", { class: "hint" }, "temperatures:"), all, none), tb, o.note ? el("div", { class: "hint" }, o.note) : "",
+      el("div", { class: "row", style: "justify-content:flex-end; margin-top:10px" }, el("button", { onclick: () => done(null) }, "Cancel"), go));
+    count(); ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) done(null); }; document.body.append(ov);
+  });
+}
+async function runAllTemps(what) {
+  if (!needName()) return;
+  sync(); if (SAVE_DIR && saveSnap() !== LAST_SAVED) await autoSaveNow();
+  let plan; busy(true, "planning: " + RUN_ALL_LABEL[what]);
+  try { plan = await runJob("/api/run_all_temperatures", { system: sys, what, dry: true }, "planning"); } catch (e) { busy(false); log(RUN_ALL_LABEL[what] + ": " + e.message.split("\n")[0], "bad"); return; }
+  busy(false);
+  const rows = plan.members.map(m => { const blocked = !!m.error || (m.blockers.length > 0 && !m.actions.length), has = m.actions.length > 0;
+    return { m, enabled: has && !m.error, checked: has && !blocked,
+      text: m.error ? "error: " + m.error : blocked ? "blocked: " + m.blockers.join("; ") : (has ? m.actions.join(", ") : "nothing to do") + (m.blockers.length ? " (held back: " + m.blockers.join("; ") + ")" : ""),
+      cls: blocked ? "bad" : has ? "" : "hint" }; });
+  const chosen = await tempSelectDialog({ title: RUN_ALL_LABEL[what] + "?", rows, verb: "Run in",
+    note: "Each temperature as its own buttons would do: Generate only where it was never generated, then the state MDs that have none" + (what === "md" ? "" : ", then the runs that have not started (after the MD of their states)") + (what === "retis+restart" ? ", then Restart what stopped" : "") + ". Queued, running, finished and converged jobs are left alone." });
+  if (!chosen || !chosen.length) return;
+  let r; busy(true, RUN_ALL_LABEL[what]);
+  try { r = await runJob("/api/run_all_temperatures", { system: sys, what, dry: false, members: chosen }, RUN_ALL_LABEL[what]); } catch (e) { busy(false); log(RUN_ALL_LABEL[what] + ": " + e.message.split("\n")[0], "bad"); return; }
+  busy(false);
+  log(RUN_ALL_LABEL[what] + ":\n" + r.members.map(m => "T = " + m.T + ": " + (m.error ? "ERROR " + m.error : (m.submitted.length ? m.submitted.join("; ") : "nothing submitted") + (m.blockers.length ? " — held back: " + m.blockers.join("; ") : ""))).join("\n"), r.members.some(m => m.error) ? "bad" : "ok");
+  await refreshAll();
+}
+
 // the settings (RETIS / infinit, SLURM) and the engine of the open project into every other temperature of the series
 // (server: api_apply_settings_temperatures): a dry run lists the changes, a confirm writes them. The runs are not touched.
 async function applySettingsToTemps() {
@@ -2547,14 +2610,15 @@ async function applySettingsToTemps() {
   const ch = r.members.filter(m => m.changes.length);
   if (!ch.length) { log("settings: every temperature of the series has these settings already (nothing written)", "ok"); return; }
   const v = x => x === null || x === undefined ? "(none)" : String(x);
-  let lines = []; ch.forEach(m => { lines.push("T = " + m.T + " (" + m.name + "):"); m.changes.forEach(c => lines.push("   " + c.key + ": " + v(c.old) + " → " + v(c.new))); });
-  if (lines.length > 40) lines = lines.slice(0, 38).concat(["   … " + (lines.length - 38) + " more lines"]);
   const here = (r.source_T !== null && r.source_T !== undefined) ? " (T = " + r.source_T + ")" : "";
-  if (!confirm("Apply the settings and the engine of this project" + here + " to the other temperatures?\n\n" + lines.join("\n") +
-    "\n\nKept per temperature: its temperature, name, folder, colours, drawing, order parameters and interfaces. The runs are not touched: the new settings apply at a run's next Regenerate (apply the current settings) or Restart; running jobs go on unchanged.")) return;
-  try { const w = await api("/api/apply_settings_temperatures", { system: sys, dry: false });
+  const rows = r.members.map(m => ({ m, enabled: m.changes.length > 0, checked: m.changes.length > 0, cls: m.changes.length ? "" : "hint",
+    text: m.changes.length ? m.changes.length + " change" + (m.changes.length > 1 ? "s" : "") : "has these settings already", details: m.changes.map(c => c.key + ": " + v(c.old) + " → " + v(c.new)) }));
+  const chosen = await tempSelectDialog({ title: "Apply the settings and the engine of this project" + here + " to the other temperatures?", rows, verb: "Apply to",
+    note: "Kept per temperature: its temperature, name, folder, colours, drawing, order parameters and interfaces. The runs are not touched: the new settings apply at a run's next Regenerate (apply the current settings) or Restart; running jobs go on unchanged." });
+  if (!chosen || !chosen.length) return;
+  try { const w = await api("/api/apply_settings_temperatures", { system: sys, dry: false, members: chosen });
     log("settings applied to " + w.changed + " temperature(s): " + w.members.filter(m => m.changes.length).map(m => "T = " + m.T + " (" + m.changes.length + " change" + (m.changes.length > 1 ? "s" : "") + ")").join(", ") + "; they take effect at each run's next Regenerate (apply the current settings) or Restart", "ok"); }
-  catch (e) { log("apply settings: " + e.message.split("\n")[0], "bad"); }   // a temperature added or removed, another palette: the project colour follows
+  catch (e) { log("apply settings: " + e.message.split("\n")[0], "bad"); }
 }
 function tempPaletteChooser(after) {
   const row = el("div", { class: "tpals" }, el("span", { class: "hint" }, "colours, cold → warm:"));
