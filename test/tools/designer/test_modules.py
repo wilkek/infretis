@@ -541,3 +541,20 @@ def test_codepin_code_line(monkeypatch, tmp_path):
     P.set_setting("run_code_dir", str(tmp_path / "store"))
     line = G.code_line()
     assert "frozen copy" in line and str(tmp_path / "store") in line
+
+
+def test_codepin_run_code_setting(monkeypatch, tmp_path):
+    """Project setting run_code = live: run.sh uses the checkout, and regenerating a started run that had a
+    frozen copy switches it to the checkout (keep_pinned keeps a frozen line only for a frozen one)."""
+    from infretis.tools.designer import codepin as C
+    from infretis.tools.designer import generate as G
+    monkeypatch.delenv("INFRETISSIMO_RUN_CODE", raising=False)
+    monkeypatch.setattr(G, "code_roots", lambda: ["/x/infretis_packed", "/x/inftools_packed"])
+    line = G.code_line("live")
+    assert "live checkout (setting run_code = live)" in line
+    assert "export PYTHONPATH=/x/infretis_packed:/x/inftools_packed" in line
+    assert C.pinned_line(line) is None
+    old = "a\nexport PYTHONPATH=/d/run_code/infretis-1_inftools-2/infretis:/d/run_code/x/inftools${PYTHONPATH:+:$PYTHONPATH}\n"
+    new = "a\n" + line + "\n"
+    assert C.keep_pinned(new, old) == new
+    assert G.DEFAULTS["run_code"] == "frozen" and "run_code" in G.SETTINGS_HELP

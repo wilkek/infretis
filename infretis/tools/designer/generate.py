@@ -49,6 +49,7 @@ DEFAULTS = {
     "slurm_time": "24:00:00",
     "slurm_mem": "4G",
     "env_line": "",
+    "run_code": "frozen",     # frozen: run.sh uses a frozen copy of the committed code (codepin); live: the checkout
     "zero_momentum": True,
     "auto_lambda_b": "yes",   # infinit moves lambda_B into B when the paths reaching it are not committed
     "converged_tol": 0.2,     # setup rounds dropped once no interface moves by more than this x its spacing
@@ -93,6 +94,10 @@ SETTINGS_HELP = {
     "slurm_time": "SLURM time limit of run.sh (hh:mm:ss).",
     "slurm_mem": "SLURM memory of run.sh.",
     "env_line": "Shell line put into run.sh before the run, e.g. 'source /path/env.sh' or 'module load ...'.",
+    "run_code": "Code the jobs run with. frozen (default): a copy of the committed infretis / inftools, made once "
+                "per commit; later edits never reach a run, and a started run keeps its copy when regenerated. live: "
+                "the designer's own checkout; every job start (Restart, requeue) takes the code as it is then, "
+                "uncommitted edits included. Switching a started run: change this, then Regenerate (Settings).",
     "zero_momentum": "tis_set.zero_momentum: remove the total momentum when velocities are drawn (not for 1-D toy systems "
                      "or systems with frozen atoms/walls).",
     "auto_lambda_b": "infinit, after every short round: when the paths that reach lambda_B are not committed "
@@ -674,13 +679,15 @@ def packed_supported() -> bool:
     return importlib.util.find_spec("infretis.classes.packedstore") is not None
 
 
-def code_line() -> str:
+def code_line(mode: str = "") -> str:
     """Shell line of run.sh / md.sh: the jobs run the same infretis / inftools as the designer (the packed-store
     versions, which keep a run in a few files) and the designer's own helpers (place_interfaces, probe), whatever
     the environment line sets up."""
     live = code_roots()
     note = "frozen copy of the committed code (codepin.py): later edits of the designer's checkout never reach this run"
-    if os.environ.get("INFRETISSIMO_RUN_CODE", "").lower() == "live":
+    if str(mode or "").strip().lower() == "live":
+        roots, note = live, "live checkout (setting run_code = live): edits there reach this run at its next start"
+    elif os.environ.get("INFRETISSIMO_RUN_CODE", "").lower() == "live":
         roots, note = live, "live checkout (INFRETISSIMO_RUN_CODE=live): edits there reach this run at its next start"
     else:
         from . import codepin
@@ -1110,7 +1117,7 @@ def write_md_dir(system: Dict[str, Any], state_id: str, mdir: str) -> str:
     partition = f"#SBATCH --partition={s['slurm_partition']}\n" if s.get("slurm_partition") else ""
     with open(script, "w", encoding="utf-8") as fh:
         fh.write(MD_TEMPLATE.format(job=slug(state["name"]), partition=partition, time=s.get("md_time") or s["slurm_time"],
-                                    mem=s["slurm_mem"], env=s.get("env_line", ""), code=code_line(), mddir=os.path.abspath(mdir),
+                                    mem=s["slurm_mem"], env=s.get("env_line", ""), code=code_line(s.get("run_code", "")), mddir=os.path.abspath(mdir),
                                     conf=os.path.basename(conf), nsteps=frames, seed=int(s["seed"])))
     os.chmod(script, 0o755)
     return script
@@ -1235,7 +1242,7 @@ def write_transition(system: Dict[str, Any], spec: Dict[str, Any], tdir: str) ->
     with open(os.path.join(tdir, "run.sh"), "w", encoding="utf-8") as fh:
         fh.write(SLURM_TEMPLATE.format(job=name, partition=partition, workers=config["runner"]["workers"],
                                        time=s["slurm_time"], mem=s["slurm_mem"], env=s.get("env_line", ""),
-                                       code=code_line(), rundir=os.path.abspath(tdir)))
+                                       code=code_line(s.get("run_code", "")), rundir=os.path.abspath(tdir)))
     os.chmod(os.path.join(tdir, "run.sh"), 0o755)
     return config
 
