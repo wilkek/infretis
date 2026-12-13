@@ -701,6 +701,34 @@ def api_add_temperatures(body: Dict[str, Any], default_workdir: str) -> Dict[str
     return {"made": TS.add_members(TS.base_of(wd), [float(x) for x in body.get("temperatures") or []])}
 
 
+def api_temperature_palette(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """The cold -> warm palette of a temperature series (system.json "temperature_palette") into the project and every
+    temperature member, so all of them colour the temperatures alike. The open one (body["system"]) is left out: the
+    page saves it itself."""
+    from infretis.tools.designer import temperature as TS
+
+    name = str(body.get("palette") or "")
+    if not name or len(name) > 40 or not all(c.isalnum() or c in "-_" for c in name):
+        raise ValueError(f"not a palette name: {name!r}")
+    wd = _workdir(gen.normalize(body["system"]), default_workdir)
+    if not os.path.isfile(os.path.join(wd, "system.json")):
+        raise ValueError("save the project first")
+    written = []
+    for m in TS.members(TS.base_of(wd)):
+        if os.path.realpath(m["workdir"]) == os.path.realpath(wd):
+            continue
+        fname = os.path.join(m["workdir"], "system.json")
+        with open(fname, encoding="utf-8") as fh:
+            sysd = json.load(fh)
+        if sysd.get("temperature_palette") == name:
+            continue
+        sysd["temperature_palette"] = name
+        with open(fname, "w", encoding="utf-8") as fh:
+            json.dump(sysd, fh, indent=1)
+        written.append(m["workdir"])
+    return {"palette": name, "written": written}
+
+
 def api_temperature_series(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """Rates per arrow and temperature, Arrhenius fits, free energies per temperature, prediction at body['at']."""
     from infretis.tools.designer import temperature as TS
@@ -1382,6 +1410,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
             elif self.path == "/api/temperatures":
                 self._json(HTTPStatus.OK, api_temperatures(body, self.workdir))
+            elif self.path == "/api/temperature_palette":
+                self._json(HTTPStatus.OK, api_temperature_palette(body, self.workdir))
             elif self.path == "/api/add_temperatures":
                 self._json(HTTPStatus.OK, api_add_temperatures(body, self.workdir))
             elif self.path == "/api/temperature_series":

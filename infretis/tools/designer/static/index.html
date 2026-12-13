@@ -281,10 +281,27 @@
   .state:hover rect:not(.bar) { stroke:#a5b4fc; }
   .state.selected rect:not(.bar), .state.multi rect:not(.bar) { stroke:var(--accent); stroke-width:2.5; filter:drop-shadow(0 0 0 rgba(0,0,0,0)) drop-shadow(0 4px 14px rgba(79,70,229,.25)); }
   .state.selected rect.bar, .state.multi rect.bar { fill:var(--accent); }
-  .state.md-done rect:not(.bar) { stroke:#86efac; } .state.md-done rect.bar { fill:var(--ok); }
-  .state.md-running rect:not(.bar) { stroke:#fcd34d; } .state.md-running rect.bar { fill:#f59e0b; }
+  .state.md-done rect.bar { fill:var(--ok); }
+  .state.md-running rect.bar { fill:#f59e0b; }
   .state.md-failed rect:not(.bar) { stroke:#fca5a5; fill:#fff7f7; } .state.md-failed rect.bar { fill:var(--bad); }
   .state.noxyz rect:not(.bar) { stroke-dasharray:5 4; } .state.noxyz rect.bar { fill:#fcd34d; }
+  /* project colours (system.json "palette", a state's own "color"): a light tint, a rim and a stripe on the left in
+     the colour of the state; the bar on top keeps the MD status (green done, amber running, red failed, yellow no
+     structure), a selected box keeps the accent rim */
+  .state rect:not(.bar) { fill:var(--sc-fill, #fff); stroke:var(--sc-line, #cbd5e1); stroke-width:1.5; }
+  .state.md-failed rect:not(.bar) { stroke-width:2.5; }
+  .state.drop rect:not(.bar) { fill:#dbeafe; stroke:var(--accent); stroke-width:2.5; }
+  .state line.stripe { stroke:var(--sc, #a5b4fc); stroke-width:5; stroke-linecap:round; pointer-events:none; }
+  header { border-bottom:3px solid var(--proj, var(--line)); }
+  #btn-colors { padding-left:8px; padding-right:8px; }
+  #btn-colors .pdot { display:inline-block; width:13px; height:13px; border-radius:50%; background:var(--proj, #a5b4fc); vertical-align:-2px; box-shadow:0 0 0 1px rgba(15,23,42,.18); }
+  .tchip { display:inline-block; width:10px; height:10px; border-radius:3px; margin-right:5px; vertical-align:-1px; box-shadow:0 0 0 1px rgba(15,23,42,.12); }
+  .tpals { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin:6px 0; }
+  .tpal { display:inline-flex; flex-direction:column; gap:3px; align-items:center; padding:4px 7px; border:1px solid var(--line); border-radius:8px; font-size:11px; background:#fff; cursor:pointer; }
+  .tpal.on { border-color:var(--accent); box-shadow:0 0 0 2px rgba(37,99,235,.18); }
+  .tpal .grad { width:84px; height:10px; border-radius:5px; }
+  .colrow { display:flex; gap:8px; align-items:center; margin:3px 0; }
+  .colrow input[type=color], label.f input[type=color] { width:38px; height:26px; padding:1px 2px; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; }
   .edge path { stroke-width:2.2; }
   .edge text { font-size:12.5px; paint-order:stroke; stroke:#fafbfd; stroke-width:4px; stroke-linejoin:round; }
   .edge text.rate { font-size:12.5px; }
@@ -386,6 +403,7 @@
   <button id="btn-home" title="the start page: recent projects, a new project, open a folder">⌂ Home</button>
   <button id="btn-temps" title="temperature series: the same rate network at several temperatures (each temperature is a project of its own), Arrhenius fits on the Rates page">🌡 Temperatures…</button>
   <select id="tsel" hidden title="switch to another temperature of this series"></select>
+  <button id="btn-colors" title="project colours: the colour of every state box, a new random palette (picked when a project is set up, so projects are not confused)"><span class="pdot"></span></button>
   <input type="text" id="sysname" placeholder="project name (new or existing folder)" size="30" title="name of the project: it becomes a new folder (the production work directory) inside the folder the designer was started in">
   <input type="text" id="workdir" placeholder="work directory" size="30" title="where system.json and the run directories go; follows the project name, or type any folder">
   <span id="workdir-info" class="hint"></span>
@@ -959,10 +977,12 @@ function draw() {
     edges.append(g);
   });
   colorArrowHeads(edges);
+  applyProjColor();
   sys.states.forEach(s => {
     const g = document.createElementNS(svgNS, "g");
     g.setAttribute("class", "state" + (s.xyz ? "" : " noxyz") + (mdClass(s) ? " md-" + mdClass(s) : "") + (selected && selected.type === "state" && selected.id === s.id ? " selected" : "") + (multi.includes(s.id) ? " multi" : "") + (connectFrom && connectFrom.id === s.id ? " selected" : ""));
     g.setAttribute("data-id", s.id);
+    const sc = stateColor(s); g.setAttribute("style", `--sc:${sc};--sc-line:${mixHex(sc, "#ffffff", 0.45)};--sc-fill:${mixHex(sc, "#ffffff", 0.91)}`);
     const bw = boxW(s);
     g.setAttribute("transform", `translate(${s.x - bw / 2},${s.y - 34})`);
     const r = document.createElementNS(svgNS, "rect"); r.setAttribute("width", bw); r.setAttribute("height", 68); r.setAttribute("rx", 14);
@@ -977,6 +997,7 @@ function draw() {
       const tt = document.createElementNS(svgNS, "title"); tt.textContent = "MD " + progText(mp); g.append(tt);
       g.append(r, trk, bar, t1, t2);
     } else g.append(r, bar, t1, t2);
+    r.after(svgEl("line", { class: "stripe", x1: 7, x2: 7, y1: 18, y2: 50 }));
     g.addEventListener("mousedown", ev => { if (ev.button === 0) startDrag(ev, s); });
     g.addEventListener("contextmenu", ev => { ev.preventDefault(); ev.stopPropagation(); unselect(s); });
     g.onclick = ev => { ev.stopPropagation(); if (justDragged()) return; if (PAGE === "rates") { if (mdOf(s)) { MD_TAB = s.id; showPage("md"); } return; } if (mode === "connect") connectClick(s); else if (mode === "endstate") endStateClick(s); else if (multi.includes(s.id)) { renderInspector(); } else select({ type: "state", id: s.id }); };
@@ -985,6 +1006,60 @@ function draw() {
   if (PAGE === "rates" && sys.states.length) drawCaption();
   renderSteps();
 }
+// ---------- project colours: a random base hue per project (system.json "palette": {"hue": 0-359}), picked when the
+// project is set up (new project, a copy into a new folder, a template), so two projects never look alike; every
+// state gets a colour around it, or its own ("color", chosen in its panel). A project without a stored palette gets a
+// stable hue from its name (the project of a temperature member: the same as its project); nothing is written for that.
+const PAL_OFFS = [0, 36, -36, 72, -72, 18, -18, 54, -54, 90, -90];
+function hashHue(str) { let h = 2166136261; for (const ch of String(str)) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } return (h >>> 0) % 360; }
+function projKey() { return String(sys.temperature_of || SAVE_DIR || sys.workdir || sys.name || "").replace(/\/+$/, "").split("/").pop(); }
+function palHue() { const p = sys.palette; return p && p.hue !== null && p.hue !== undefined && p.hue !== "" && Number.isFinite(+p.hue) ? ((Math.round(+p.hue) % 360) + 360) % 360 : hashHue(projKey()); }
+function hslHex(h, s, l) { s /= 100; l /= 100; const a = s * Math.min(l, 1 - l), f = n => { const k = (n + h / 30) % 12; return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); }; return "#" + [f(0), f(8), f(4)].map(x => Math.round(255 * x).toString(16).padStart(2, "0")).join(""); }
+function hexRgb(c) { const m = /^#?([0-9a-f]{6})$/i.exec(String(c || "").trim()); if (!m) return null; const v = parseInt(m[1], 16); return [v >> 16, (v >> 8) & 255, v & 255]; }
+function hexHue(c) { const r = hexRgb(c); if (!r) return 0; const [R, G, B] = r.map(x => x / 255), mx = Math.max(R, G, B), d = mx - Math.min(R, G, B); if (!d) return 0; const h = mx === R ? ((G - B) / d + 6) % 6 : mx === G ? (B - R) / d + 2 : (R - G) / d + 4; return Math.round(h * 60) % 360; }
+function mixHex(c, w, t) { const a = hexRgb(c), b = hexRgb(w); if (!a || !b) return c; return "#" + a.map((x, i) => Math.round(x + (b[i] - x) * t).toString(16).padStart(2, "0")).join(""); }
+// colour k of the palette: hues around the base hue, a second lighter round after the first eleven
+function paletteColor(k) { return hslHex((palHue() + PAL_OFFS[k % PAL_OFFS.length] + 360) % 360, 62, 47 + (Math.floor(k / PAL_OFFS.length) % 2) * 10); }
+function projColor() { return paletteColor(0); }
+function stateColor(s) { return hexRgb(s && s.color) ? s.color : paletteColor(Math.max(0, sys.states.indexOf(s))); }
+function applyProjColor() { document.documentElement.style.setProperty("--proj", projColor()); }
+// a new random palette, at least 45° away from the current hue; clear: the states' own colours go too
+function rollPalette(clear) {
+  const old = palHue(); let h;
+  do { h = Math.floor(Math.random() * 360); } while (Math.abs(((h - old + 540) % 360) - 180) < 45);
+  sys.palette = { hue: h };
+  if (clear) (sys.states || []).forEach(s => { delete s.color; });
+  if (typeof document !== "undefined") applyProjColor();
+}
+// the project colours (the dot next to the project name): base colour, a new random palette, the colour of each state
+function colorsDialog() {
+  const ov = el("div", { id: "overlay" }), close = () => ov.remove();
+  const dlg = el("div", { class: "dlg home", style: "min-width:min(520px, 94vw)" });
+  const base = el("input", { type: "color", value: projColor(), title: "the base colour of the project: the states without a colour of their own take theirs around it" });
+  const note = el("div", { class: "hint" }), list = el("div");
+  const fill = () => {
+    note.textContent = sys.palette ? "Stored in system.json (\"palette\"; a state's own colour as its \"color\")." : "No palette stored yet: the colours come from the project name. A change here stores them in system.json.";
+    list.innerHTML = "";
+    if (!sys.states.length) list.append(el("div", { class: "hint" }, "no states yet"));
+    sys.states.forEach(s => {
+      const c = el("input", { type: "color", value: stateColor(s), title: "the colour of " + shownName(s) });
+      c.oninput = () => { s.color = c.value; draw(); };
+      c.onchange = () => { fill(); renderInspector(); };
+      const auto = el("button", { title: "back to the colour the palette gives it", onclick: () => { delete s.color; draw(); fill(); renderInspector(); } }, "palette");
+      auto.disabled = !s.color;
+      list.append(el("div", { class: "colrow" }, c, el("span", { style: "min-width:150px" }, shownName(s)), auto, el("span", { class: "hint" }, s.color ? "own colour" : "")));
+    });
+  };
+  base.oninput = () => { sys.palette = { hue: hexHue(base.value) }; applyProjColor(); draw(); fill(); };
+  base.onchange = () => { base.value = projColor(); renderInspector(); };
+  const roll = el("button", { class: "primary", title: "a new random palette; the states' own colours are reset to it", onclick: () => { rollPalette(true); base.value = projColor(); draw(); fill(); renderInspector(); } }, "🎲 Re-roll");
+  dlg.append(el("div", { class: "row", style: "justify-content:space-between" }, el("h2", {}, "Project colours"), el("button", { onclick: close }, "×")),
+    el("div", { class: "hint" }, "Every project gets a random palette when it is set up, so projects (and browser tabs) are not confused: the state boxes, the dot next to the project name and the line under the header. The bar on top of a box keeps the MD status (green done, amber running, red failed, yellow no structure)."),
+    el("div", { class: "colrow" }, el("b", {}, "Palette"), base, roll), note, el("h3", {}, "States"), list);
+  fill();
+  ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
+}
+$("#btn-colors").onclick = () => colorsDialog();
 let RATE_UNITS = new Set();
 // k_BT with a subscript B
 function richText(t, str) {
@@ -1126,7 +1201,7 @@ async function openProject(dir) {
   $("#sysname").value = name; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo();
   const r = await api("/api/system?workdir=" + encodeURIComponent(dir));
   if (r.system) { await $("#btn-load").onclick(); $("#sysname").value = name; sys.name = name; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo(); markSaved(dir); }   // the folder names the project, whatever name its system.json carries
-  else { SAVE_DIR = dir; LAST_SAVED = null; log("project folder " + dir + ": everything is saved there by itself", "ok"); await autoRead(dir, false); renderEngineForm(); renderTomlInfo(); renderSteps(); }
+  else { rollPalette(true); SAVE_DIR = dir; LAST_SAVED = null; log("project folder " + dir + ": everything is saved there by itself", "ok"); await autoRead(dir, false); renderEngineForm(); renderTomlInfo(); renderSteps(); }
   listFiles(dir); rememberHere();
 }
 $("#files-refresh").onclick = () => listFiles(filesDir);
@@ -1407,6 +1482,9 @@ function renderEditor() {
   if (multi.length > 1) {
     box.append(el("h3", {}, multi.length + " states selected"), el("div", { class: "next" }, "Drag one of them to move all. + Arrow, then click the start state: one forked arrow from it to these states (one run with several end states). Del deletes them."));
     box.append(el("div", {}, multi.map(id => stateById(id)).filter(Boolean).map(shownName).join(", ")));
+    const mc = el("input", { type: "color", value: stateColor(stateById(multi[0])), title: "one colour for all selected states" });
+    mc.oninput = () => { multi.forEach(id => { const s = stateById(id); if (s) s.color = mc.value; }); draw(); };
+    box.append(el("label", { class: "f" }, "Colour of these states", el("span", { class: "colrow" }, mc)));
     return;
   }
   if (!selected) { box.append(el("h3", {}, "Selection"), el("div", { class: "hint" }, "Click a state or an arrow to edit it. The strip above shows what to do next."), el("div", { class: "hint", style: "margin-top:8px" }, "Every arrow is one RETIS run from its start state to its head; draw the opposite direction as a second arrow. An arrow with several heads (+ Arrow head) is one run that may end in any of them, e.g. an association that can bind either block; its rate is split by the end state the paths reach.")); return; }
@@ -1418,6 +1496,13 @@ function renderEditor() {
     const fixed = nameFixed(s);
     const name = el("input", { type: "text", value: shownName(s), "data-keep": "1" }); name.onchange = () => { if (!renameState(s, name.value)) name.value = shownName(s); renderInspector(); };
     box.append(el("label", { class: "f" }, "Name", name, el("span", {}, fixed ? "folder name " + s.name + " stays (its MD or runs have started): the new name is the one shown in the drawing, the Rates figure and the tables" : "also the name of its MD folder and of the run folders (a_to_b)")));
+    const col = el("input", { type: "color", value: stateColor(s), "data-keep": "1", title: "the colour of this state's box" });
+    col.oninput = () => { s.color = col.value; draw(); };
+    col.onchange = () => renderInspector();
+    const colAuto = el("button", { "data-keep": "1", title: "back to the colour the project palette gives it", onclick: () => { delete s.color; draw(); renderInspector(); } }, "palette");
+    colAuto.disabled = !s.color;
+    box.append(el("label", { class: "f" }, "Colour", el("span", { class: "colrow" }, col, colAuto, el("button", { "data-keep": "1", onclick: ev => { ev.preventDefault(); colorsDialog(); } }, "project colours…")),
+      el("span", {}, s.color ? "its own colour" : "from the project palette (the dot next to the project name: all states, a new palette)")));
     const accept = sys.engine.class === "lammps" ? ".xyz,.lammpstrj,.data,.lmp,.txt" : ".xyz,.g96,.gro,.pdb,.cif";
     const file = el("input", { type: "file", accept });
     const info = el("span", {}, s.xyz ? `${s.natoms} atoms` + (s.box ? ", box " + s.box.map(fmt).join(" ") : ", no box") + (s.native && s.native.name ? ", file " + s.native.name : "") : "none");
@@ -1542,10 +1627,13 @@ async function commitProjectName(now) {
   const wd = $("#workdir").value.trim();
   if (!wd || (wd === BASE && !$("#sysname").value.trim())) { if (now) needName(); return; }   // the start folder itself only by name
   if (wd !== SAVE_DIR) {
+    let fresh = true;
     try {
       const r = await api("/api/system?workdir=" + encodeURIComponent(wd));
+      fresh = !r.system;
       if (r.system && !confirm(wd + " already holds a project (system.json). Write this drawing over it?")) { log("not saved into " + wd + ": it holds another project", "warn"); return; }
     } catch (e) { /* a new folder */ }
+    if (fresh && (SAVE_DIR || !sys.palette)) rollPalette(true);   // a new project, or a copy into a new folder: colours of its own
     sync(); SAVE_DIR = wd; LAST_SAVED = null; await autoSaveNow(); listFiles(filesDir); workdirInfo(); rememberHere(); log("project folder " + wd + ": everything is saved there by itself", "ok");
   } else if (now) await autoSaveNow();
 }
@@ -2265,10 +2353,7 @@ function renderRatesPanel(box) {
 let TEMPS = null, TSERIES = null, TS_AT = "";
 async function refreshTemps() {
   try { sync(); TEMPS = await api("/api/temperatures", { system: sys }); } catch (e) { TEMPS = null; }
-  const sel = $("#tsel"); if (!sel) return;
-  const ms = (TEMPS && TEMPS.members) || [];
-  sel.hidden = ms.length < 2; sel.innerHTML = "";
-  ms.forEach(m => { const o = el("option", { value: m.workdir }, "T = " + m.T + (m.base ? " (project)" : "")); if (m.open) o.selected = true; sel.append(o); });
+  renderTempSel();
 }
 $("#tsel").onchange = async () => { const m = ((TEMPS || {}).members || []).find(x => x.workdir === $("#tsel").value); if (m && !m.open) { TSERIES = null; await openRecent(m.workdir); } };
 async function tempsDialog() {
@@ -2281,7 +2366,7 @@ async function tempsDialog() {
   if (!t.members.length) dlg.append(el("div", { class: "bad" }, t.problem || "save the project first (its system.json is copied for every temperature)"));
   else {
     const tb = el("table", {}, el("tr", {}, el("th", {}, "T (" + (t.T_unit || "") + ")"), el("th", {}, "folder"), el("th", {}, "runs"), el("th", {}, "")));
-    t.members.forEach(m => tb.append(el("tr", {}, el("td", { class: "num" }, String(m.T) + (m.base ? " (project)" : "")), el("td", { class: "hint" }, m.workdir), el("td", { class: "num" }, String(m.runs)),
+    t.members.forEach(m => tb.append(el("tr", {}, el("td", { class: "num" }, el("span", { class: "tchip", style: "background:" + tempColor(m.T) }), String(m.T) + (m.base ? " (project)" : "")), el("td", { class: "hint" }, m.workdir), el("td", { class: "num" }, String(m.runs)),
       el("td", {}, m.open ? el("span", { class: "hint" }, "open now") : el("button", { onclick: async () => { close(); TSERIES = null; await openRecent(m.workdir); } }, "Open")))));
     dlg.append(tb);
     const inp = el("input", { type: "text", size: 30, placeholder: "e.g. " + (t.kelvin ? "280, 320, 340" : "0.09, 0.11") });
@@ -2293,6 +2378,7 @@ async function tempsDialog() {
       catch (e) { log(e.message.split("\n")[0], "bad"); }
     } }, "Add");
     inp.onkeydown = ev => { if (ev.key === "Enter") add.onclick(); };
+    dlg.append(tempPaletteChooser(() => { close(); tempsDialog(); }));
     dlg.append(el("h3", {}, "Add temperatures"), el("div", { class: "row" }, inp, add), el("div", { class: "hint" }, "Temperatures in the engine's unit (" + (t.T_unit || "") + "). Edits of the drawing later are not copied to existing temperatures."));
   }
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
@@ -2300,6 +2386,47 @@ async function tempsDialog() {
 $("#btn-temps").onclick = () => tempsDialog();
 let TS_COMP = new Set(), TS_CUSTOM = "", TS_PLOT = null;
 function tsComponents() { return [...TS_COMP].concat(TS_CUSTOM.split(";").map(s => s.trim()).filter(Boolean)); }
+// cold → warm palettes of a temperature series (system.json "temperature_palette", the same in the project and in every
+// temperature member): the temperatures sorted from cold to warm get colours evenly spaced along the palette, the
+// coldest the cold end. Computed from the members every time, so they follow when a temperature is added or removed.
+const TEMP_PALETTES = {
+  "blue-red": { label: "blue → red", stops: ["#2b4c9b", "#4f7fc4", "#8f6fb8", "#d0587e", "#d7301f"] },
+  viridis: { label: "viridis", stops: ["#440154", "#3b528b", "#21918c", "#5ec962", "#c2b11f"] },
+  plasma: { label: "plasma", stops: ["#0d0887", "#6a00a8", "#b12a90", "#e16462", "#f0912e"] },
+  cividis: { label: "indigo → amber", stops: ["#00224e", "#35456c", "#666970", "#948e77", "#c8b866", "#e0b11c"] },
+  "teal-orange": { label: "teal → orange", stops: ["#005f73", "#0a9396", "#94b49f", "#ee9b00", "#ca6702"] },
+};
+function tempPaletteName() { return TEMP_PALETTES[sys.temperature_palette] ? sys.temperature_palette : "blue-red"; }
+function samplePalette(stops, t) { t = Math.max(0, Math.min(1, t)); const x = t * (stops.length - 1), i = Math.min(Math.floor(x), stops.length - 2); return mixHex(stops[i], stops[i + 1], x - i); }
+// the temperatures of the series (members, and those of the last fit), cold to warm
+function tempList() { const Ts = ((TEMPS && TEMPS.members) || []).concat((TSERIES && TSERIES.members) || []).map(m => +m.T).filter(Number.isFinite); return [...new Set(Ts)].sort((a, b) => a - b); }
+function tempColors(Ts, name) { const st = (TEMP_PALETTES[name] || TEMP_PALETTES[tempPaletteName()]).stops, u = [...new Set(Ts.map(Number))].sort((a, b) => a - b), n = u.length; return new Map(u.map((T, i) => [T, samplePalette(st, n > 1 ? i / (n - 1) : 0)])); }
+function tempColor(T) {
+  const Ts = tempList(), m = tempColors(Ts); T = +T; if (m.has(T)) return m.get(T);
+  let best = null, d = Infinity; Ts.forEach(x => { const e = Math.abs(x - T); if (e < d) { d = e; best = x; } });
+  return best !== null && d <= 1e-6 * Math.max(1, Math.abs(T)) ? m.get(best) : "#64748b";
+}
+// the toolbar selector: one entry per temperature, cold to warm, in its colour; the open one marks the selector
+function renderTempSel() {
+  const sel = $("#tsel"); if (!sel) return;
+  const ms = ((TEMPS && TEMPS.members) || []).slice().sort((a, b) => a.T - b.T);
+  sel.hidden = ms.length < 2; sel.innerHTML = "";
+  ms.forEach(m => { const o = el("option", { value: m.workdir, style: "color:" + tempColor(m.T) }, "● T = " + m.T + (m.base ? " (project)" : "")); if (m.open) o.selected = true; sel.append(o); });
+  const cur = ms.find(m => m.open); sel.style.borderLeft = cur && ms.length > 1 ? "6px solid " + tempColor(cur.T) : "";
+}
+function tempPaletteChooser(after) {
+  const row = el("div", { class: "tpals" }, el("span", { class: "hint" }, "colours, cold → warm:"));
+  Object.entries(TEMP_PALETTES).forEach(([k, p]) => row.append(el("button", { class: "tpal" + (k === tempPaletteName() ? " on" : ""), title: p.label + ": for every temperature of the series", onclick: () => setTempPalette(k, after) },
+    el("span", { class: "grad", style: "background:linear-gradient(90deg," + p.stops.join(",") + ")" }), p.label)));
+  return row;
+}
+// the palette goes into the open project (autosave) and into the project and every other member of the series
+async function setTempPalette(k, after) {
+  sys.temperature_palette = k; renderTempSel(); if (after) after();
+  if (!SAVE_DIR || !(TEMPS && TEMPS.members && TEMPS.members.length > 1)) return;
+  try { sync(); await api("/api/temperature_palette", { system: sys, palette: k }); }
+  catch (e) { log("the other temperatures of the series get this palette after ⟳ Server (" + e.message.split("\n")[0] + ")", "warn"); }
+}
 const TS_COLORS = ["#2563eb", "#ea580c", "#16a34a", "#9333ea", "#dc2626", "#0891b2", "#ca8a04", "#db2777"];
 // points with error bars + dashed fit line per [label, points, fit] (x = 1/T, log k)
 function tsLines(list) {
@@ -2307,7 +2434,8 @@ function tsLines(list) {
   list.forEach(([label, points, f], i) => {
     const color = TS_COLORS[i % TS_COLORS.length], ps = points.filter(p => p.k > 0);
     const pts = ps.map(p => [1 / p.T, p.k]), bars = ps.filter(p => p.sigma).map(p => [1 / p.T, Math.max(p.k - p.sigma, p.k * 0.05), p.k + p.sigma]);
-    out.push({ pts, color, dots: true, noline: true, r: 3, bars, label });
+    const perT = list.length === 1;   // a single line: every point (a temperature) in its colour of the cold → warm palette
+    out.push({ pts, color, dots: true, noline: true, r: perT ? 3.6 : 3, bars, label, dotColor: perT ? p => tempColor(1 / p[0]) : null });
     if (f && pts.length) { const xs = pts.map(p => p[0]); const lo = Math.min(...xs), hi = Math.max(...xs), span = (hi - lo) || hi * 0.1; const line = []; for (let j = 0; j <= 20; j++) { const x = lo - 0.1 * span + 1.2 * span * j / 20; line.push([x, Math.exp(f.lnk0 - f.Ea_over_kB * x)]); } out.push({ pts: line, color, dash: "4 3" }); }
   });
   return out;
@@ -2334,7 +2462,8 @@ function tempSeriesCard() {
     busy(false);
   } }, "Save plot");
   box.append(el("div", { class: "row" }, go, el("span", { class: "hint" }, "predict at T ="), atIn, plotBtn), compBox, plotMsg,
-    el("div", { class: "hint" }, TEMPS.members.length + " temperatures: " + TEMPS.members.map(m => m.T).join(", ") + " (" + TEMPS.T_unit + ")"));
+    el("div", { class: "hint" }, TEMPS.members.length + " temperatures: ", ...TEMPS.members.slice().sort((a, b) => a.T - b.T).map(m => el("span", { style: "margin-right:8px; white-space:nowrap" }, el("span", { class: "tchip", style: "background:" + tempColor(m.T) }), String(m.T))), "(" + TEMPS.T_unit + ")"),
+    tempPaletteChooser(renderInspector));
   if (TS_PLOT) {
     const u = n => "/plot?workdir=" + encodeURIComponent(TS_PLOT.workdir) + "&name=" + encodeURIComponent(n);
     box.append(el("div", { class: "row" }, el("span", { class: "hint" }, "saved in " + TS_PLOT.folder + ": "),
@@ -2361,8 +2490,8 @@ function tempSeriesCard() {
   });
   if (ts.components && !(ts.escape || []).length) box.append(el("div", { class: "hint" }, "Components need hop vectors: select an arrow on the drawing page and fill in Δr per arrow head."));
   // free energies of the states per temperature
-  const Tk = Object.keys(ts.fe || {}), names = sys.states.map(s => s.name);
-  const ftab = el("table", {}, el("tr", {}, el("th", {}, "F (k_BT)"), ...Tk.map(T => el("th", {}, "T = " + T))));
+  const Tk = Object.keys(ts.fe || {}).sort((a, b) => a - b), names = sys.states.map(s => s.name);
+  const ftab = el("table", {}, el("tr", {}, el("th", {}, "F (k_BT)"), ...Tk.map(T => el("th", {}, el("span", { class: "tchip", style: "background:" + tempColor(T) }), "T = " + T))));
   names.forEach(n => ftab.append(el("tr", {}, el("td", {}, n), ...Tk.map(T => { const fe = ts.fe[T], g = (fe.groups || []).find(x => x.states.includes(n)); return el("td", { class: "num" }, g ? fF(g.F[n], g.F_err && g.F_err[n]) + (fe.complete ? "" : " *") : "–"); }))));
   box.append(el("div", { class: "hint" }, el("b", {}, "Free energy of the states per temperature"), " (* within a group only: not all rates there yet)"), ftab);
   if (ts.at) {
@@ -2485,13 +2614,13 @@ function linePlot(o) {
   o.series.forEach(sr => {
     let seg = [];
     const flush = () => { if (seg.length > 1 && !sr.noline) g.append(svgEl("polyline", { points: seg.join(" "), fill: "none", stroke: sr.color, "stroke-width": sr.width || 1.3, "stroke-dasharray": sr.dash || "" })); else if (seg.length === 1) { const [cx, cy] = seg[0].split(","); g.append(svgEl("circle", { cx, cy, r: 1.8, fill: sr.color })); } seg = []; };
-    sr.pts.forEach(p => { if (ok(p) && p[0] >= x0 - 1e-12 && p[0] <= x1 + 1e-12) { seg.push(X(p[0]).toFixed(1) + "," + clip(Y(p[1])).toFixed(1)); if (sr.dots) g.append(svgEl("circle", { cx: X(p[0]), cy: Y(p[1]), r: sr.r || 1.8, fill: sr.color })); } else flush(); });
+    sr.pts.forEach(p => { if (ok(p) && p[0] >= x0 - 1e-12 && p[0] <= x1 + 1e-12) { seg.push(X(p[0]).toFixed(1) + "," + clip(Y(p[1])).toFixed(1)); if (sr.dots) g.append(svgEl("circle", { cx: X(p[0]), cy: Y(p[1]), r: sr.r || 1.8, fill: sr.dotColor ? sr.dotColor(p) : sr.color })); } else flush(); });
     flush();
     // note heads (music theme): a tilted filled oval with a stem, up when the note sits low in the plot, else down
     (sr.notes || []).forEach(([x, y]) => { if (!(x >= x0 && x <= x1) || !ok([x, y])) return; const cx = X(x), cy = clip(Y(y)), up = cy > T + ph / 2;
       g.append(svgEl("ellipse", { cx, cy, rx: 5.2, ry: 3.6, fill: sr.noteColor || sr.color, transform: `rotate(-22 ${cx} ${cy})` }));
       g.append(svgEl("line", { x1: up ? cx + 4.8 : cx - 4.8, x2: up ? cx + 4.8 : cx - 4.8, y1: cy, y2: up ? cy - 26 : cy + 26, stroke: sr.noteColor || sr.color, "stroke-width": 1.2 })); });
-    (sr.bars || []).forEach(([x, lo, hi]) => { if (!(x >= x0 && x <= x1) || !(hi > lo) || (o.logy && !(lo > 0))) return; g.append(svgEl("line", { x1: X(x), x2: X(x), y1: clip(Y(lo)), y2: clip(Y(hi)), stroke: sr.color, "stroke-width": 1 })); });
+    (sr.bars || []).forEach(([x, lo, hi]) => { if (!(x >= x0 && x <= x1) || !(hi > lo) || (o.logy && !(lo > 0))) return; g.append(svgEl("line", { x1: X(x), x2: X(x), y1: clip(Y(lo)), y2: clip(Y(hi)), stroke: sr.dotColor ? sr.dotColor([x]) : sr.color, "stroke-width": 1 })); });
   });
   let lastX = -1e9, lift = 0;
   (o.vlines || []).slice().sort((p, q) => p.x - q.x).forEach(v => { if (v.x === null || v.x === undefined || v.x < x0 || v.x > x1) return; const px = X(v.x); lift = px - lastX < 40 ? (lift ? 0 : 10) : 0; lastX = px; g.append(svgEl("line", { x1: px, x2: px, y1: T, y2: T + ph, stroke: v.color || "#111827", "stroke-dasharray": v.dash || "4 3" })); if (v.label) g.append(svgEl("text", { x: px + 2, y: T + 9 + lift, class: "nm" }, v.label)); });
@@ -2871,7 +3000,7 @@ function sync() { sys.name = $("#sysname").value; sys.workdir = $("#workdir").va
     REMEMBER_ON = true; rememberHere();
     return;
   }
-  if (existing.system) { sys = existing.system; sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = ""; log("loaded " + r.workdir + "/system.json as template", "ok"); }
+  if (existing.system) { sys = existing.system; sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = ""; rollPalette(true); log("loaded " + r.workdir + "/system.json as template", "ok"); }
   await autoRead(r.workdir, !!existing.system);
   projectFolder();   // the project name names the folder the runs go to, never the start folder itself
   renderEngineForm(); renderTomlInfo(); draw(); renderInspector();
@@ -2927,7 +3056,7 @@ async function openRecent(path) {
 function newProject(name, folder) {
   SAVE_DIR = null; LAST_SAVED = null;
   sys = { name: "", workdir: "", engine: { class: "ase", settings: {}, files: {} }, settings: {}, states: [], transitions: [] };
-  resetUndo(); STATUS = {}; RATES = {}; STATUS_KNOWN = false; MD = {}; MDSTATS = {}; STATE_FE = null; RETIS_TAB = null; MD_TAB = null;
+  rollPalette(true); resetUndo(); STATUS = {}; RATES = {}; STATUS_KNOWN = false; MD = {}; MDSTATS = {}; STATE_FE = null; RETIS_TAB = null; MD_TAB = null;
   projectParent = folder.replace(/\/+$/, "") || BASE; autoWorkdir = null; $("#workdir").value = projectParent; $("#sysname").value = name; sys.name = name;
   projectFolder(); listFiles(projectParent); renderEngineForm(); renderTomlInfo(); select(null); showPage("scheme"); draw(); renderInspector(); updateRunButtons(); renderSteps();
   log("new project " + name + " in " + $("#workdir").value + ": pick the engine, draw the states and arrows (saved there by itself)", "ok");

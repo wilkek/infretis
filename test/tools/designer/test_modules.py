@@ -400,6 +400,32 @@ def test_temperature_members_and_arrhenius_series(tmp_path):
     assert g["F"]["B"] - g["F"]["A"] == pytest.approx(1.0 / 0.2 - np.log(10), abs=1e-6)
 
 
+def test_temperature_palette_reaches_every_member(tmp_path):
+    from infretis.tools.designer import generate as gen
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+
+    base = _ts_project(tmp_path)
+    made = TS.add_members(base, [0.09, 0.11])
+    open_member = TS._load(made[0]["workdir"])
+    r = S.api_temperature_palette({"system": open_member, "palette": "viridis"}, base)
+    assert sorted(r["written"]) == sorted([base, made[1]["workdir"]])      # the open one is saved by the page
+    assert TS._load(base)["temperature_palette"] == "viridis"
+    assert TS._load(made[1]["workdir"])["temperature_palette"] == "viridis"
+    assert "temperature_palette" not in TS._load(made[0]["workdir"])
+    assert S.api_temperature_palette({"system": open_member, "palette": "viridis"}, base)["written"] == []
+    with pytest.raises(ValueError):
+        S.api_temperature_palette({"system": open_member, "palette": "../x"}, base)
+    # the colour keys of the page survive normalize and the save
+    sysd = TS._load(base)
+    sysd["palette"] = {"hue": 211}
+    sysd["states"][0]["color"] = "#12ab34"
+    S.api_system_save(gen.normalize(sysd), base)
+    back = S.api_system_load(base)["system"]
+    assert back["palette"] == {"hue": 211} and back["states"][0]["color"] == "#12ab34"
+    assert back["temperature_palette"] == "viridis"
+
+
 def test_temperature_kelvin_units(tmp_path):
     from infretis.tools.designer import temperature as TS
 
