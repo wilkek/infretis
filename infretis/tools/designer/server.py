@@ -857,7 +857,7 @@ def api_apply_settings_temperatures(body: Dict[str, Any], default_workdir: str) 
             "changed": sum(1 for x in out if x["changes"])}
 
 
-RUN_ALL_WHAT = ("md", "retis", "retis+restart")
+RUN_ALL_WHAT = ("md", "retis", "retis+restart", "restart", "stop")
 
 
 def _never_generated(system: Dict[str, Any], workdir: str) -> bool:
@@ -937,8 +937,58 @@ def _run_all_member(system: Dict[str, Any], workdir: str, what: str, dry: bool, 
     return res
 
 
+def _stop_member(system: Dict[str, Any], workdir: str, dry: bool, progress, label: str) -> Dict[str, Any]:
+    """■ Stop all of one temperature: api_stop_all with its own rules (linked runs by the stop command of their
+    linked_runs.toml, linked runs without one left to their own scripts, everything else scancel). Dry: the queued and
+    running jobs it would stop, with their job ids."""
+    res: Dict[str, Any] = {"actions": [], "blockers": [], "submitted": [], "error": None}
+    linked_run, linked_cfg = getattr(gen, "linked_run", None), getattr(gen, "linked_cfg", None)
+    tdir = os.path.join(workdir, "transitions")
+    for name in sorted(os.listdir(tdir)) if linked_run and linked_cfg and os.path.isdir(tdir) else []:
+        folder = os.path.join(tdir, name)
+        if linked_run(folder) and not linked_cfg(folder).get("stop") and gen.job_active(folder):
+            res["blockers"].append(f"{name}: linked run without a stop command (stop it with its own scripts)")
+    if dry:
+        jobs = api_stop_all({"system": system, "dry": True}, workdir)["jobs"]
+        res["actions"] = [f"{j['what']}: job {j['job']}" + (f" ({j['state']})" if j.get("state") else "") for j in jobs]
+        return res
+    progress(f"{label}: Stop all")
+    r = api_stop_all({"system": system}, workdir)
+    if r["jobs"]:
+        res["submitted"].append(r["message"])
+    return res
+
+
+def _restart_member(system: Dict[str, Any], workdir: str, dry: bool, progress, label: str) -> Dict[str, Any]:
+    """↻ Restart RETIS of one temperature: api_restart_all with its own rules (what stopped resumes; queued, running,
+    finished and converged runs and runs that never started are left alone). Dry: what would resume."""
+    res: Dict[str, Any] = {"actions": [], "blockers": [], "submitted": [], "error": None}
+    if not dry:
+        progress(f"{label}: Restart")
+    plan = api_restart_all({"system": system, "dry": dry}, workdir)
+    sub = {k: str(v) for k, v in (plan.get("submit") or {}).items() if k != "_new"}
+    why = {x["what"]: x["reason"] for x in plan.get("failed") or []}
+    again = {x["what"]: x for x in plan.get("cancel") or []}
+    for k, v in sub.items():
+        if "inspect it" in v or "does not exist on this cluster" in v or v.startswith("not submitted"):
+            res["blockers"].append(f"{k}: {v}")
+            continue
+        if not ("will be submitted" in v if dry else "submitted job" in v):
+            continue
+        note = [f"failed: {why[k]}, marked as inspected"] if k in why else []
+        note += [f"job {again[k]['job']} never starts ({again[k]['reason']}): queued again"] if k in again else []
+        if dry:
+            how = v.split(": will be submitted")[0] if ": will be submitted" in v else ""
+            res["actions"].append(k + (f": {how}" if how else "") + (f" ({'; '.join(note)})" if note else ""))
+        else:
+            res["submitted"].append(f"restart {k}: {v}" + (f" ({'; '.join(note)})" if note else ""))
+    return res
+
+
 def api_run_all_temperatures(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
-    """Run MD / Run RETIS in every temperature of the series of the open project (the ▾ of Run MD / Run RETIS).
+    """Run MD / Run RETIS / Restart / Stop all in every (selected) temperature of the series of the open project (the ▾
+    of those buttons). ``what`` "restart" / "stop": ↻ Restart RETIS (_restart_member) / ■ Stop all (_stop_member) of
+    each temperature, with the rules of the single-project buttons.
 
     ``what``: "md" (Generate where never generated, then the MDs that have none), "retis" (that, then the runs not
     started, after the MDs of their states) or "retis+restart" (and Restart what stopped). Everything else is left
@@ -972,7 +1022,9 @@ def api_run_all_temperatures(body: Dict[str, Any], default_workdir: str, progres
         try:
             system = src if here else gen.normalize(TS._load(m["workdir"]))     # pylint: disable=protected-access
             system["workdir"] = m["workdir"]
-            ent.update(_run_all_member(system, m["workdir"], what, dry, progress, f"T = {m['T']:g}"))
+            one, label = {"stop": _stop_member, "restart": _restart_member}.get(what), f"T = {m['T']:g}"
+            ent.update(one(system, m["workdir"], dry, progress, label) if one
+                       else _run_all_member(system, m["workdir"], what, dry, progress, label))
         except Exception as err:  # pylint: disable=broad-except
             ent.update({"actions": ent.get("actions", []), "blockers": ent.get("blockers", []),
                         "submitted": ent.get("submitted", []), "error": str(err).split("\n")[0]})

@@ -462,8 +462,10 @@
     <div id="md-all-menu" class="menu runmenu" hidden><button data-what="md">Run MD in all temperatures (Generate where never generated)</button></div></span>
   <span class="split runall" id="split-retis"><button id="btn-submit" title="sbatch every generated run that has not started; a run waits for the MD jobs of its states and places its interfaces from their frames">Run RETIS</button><button id="btn-retis-all" class="tall" title="Run RETIS in every temperature of the series">▾</button>
     <div id="retis-all-menu" class="menu runmenu" hidden><button data-what="retis">Run RETIS in all temperatures (Generate where needed)</button><button data-what="retis+restart">… and restart what stopped</button></div></span>
-  <button id="btn-restart" title="restart what stopped, at once: every RETIS run with a restart.toml resumes where it stopped (not queued, running, finished or converged ones), every state MD that stopped before its end continues from its last frame, and queued jobs that can never start (they wait for a job that failed) are queued again. Failed jobs are marked as inspected. Runs that never started are left to Run RETIS. Shows the plan first.">↻ Restart RETIS</button>
-  <button id="btn-stopall" title="cancel every queued or running SLURM job of this project (state MDs and runs); runs resume from their last saved move with Restart or Run RETIS">■ Stop all</button>
+  <span class="split runall" id="split-restart"><button id="btn-restart" title="restart what stopped, at once: every RETIS run with a restart.toml resumes where it stopped (not queued, running, finished or converged ones), every state MD that stopped before its end continues from its last frame, and queued jobs that can never start (they wait for a job that failed) are queued again. Failed jobs are marked as inspected. Runs that never started are left to Run RETIS. Shows the plan first.">↻ Restart RETIS</button><button id="btn-restart-all" class="tall" title="Restart in every temperature of the series">▾</button>
+    <div id="restart-all-menu" class="menu runmenu" hidden><button data-what="restart">Restart in all temperatures…</button></div></span>
+  <span class="split runall" id="split-stopall"><button id="btn-stopall" title="cancel every queued or running SLURM job of this project (state MDs and runs); runs resume from their last saved move with Restart or Run RETIS">■ Stop all</button><button id="btn-stopall-all" class="tall" title="Stop all in every temperature of the series">▾</button>
+    <div id="stopall-all-menu" class="menu runmenu" hidden><button data-what="stop">Stop all in all temperatures…</button></div></span>
   <button id="btn-outsource" title="move the RETIS runs of this project (transitions/ and transitions_failed/) to another storage area, e.g. project space; they stay reachable through symlinks, the project folder stays where it is">Outsource runs…</button>
   <button id="btn-status" title="open the status window: the MD of every state, the progress of every run, its setup and its rate (looks again at the cluster now; the page also does that every minute while a job runs)">Status</button>
   <span id="busy" class="hint"></span>
@@ -2494,9 +2496,11 @@ async function tempsDialog() {
     inp.onkeydown = ev => { if (ev.key === "Enter") add.onclick(); };
     if (t.members.length > 1) dlg.append(el("h3", {}, "Settings"), el("div", { class: "row" }, el("button", { onclick: () => applySettingsToTemps() }, "Apply settings to all temperatures"),
       el("span", { class: "hint" }, "the RETIS settings and the engine of the open project (T = " + ((t.members.find(m => m.open) || {}).T ?? "?") + ") into every other temperature; each keeps its own temperature, drawing and interfaces")));
-    if (t.members.length > 1) { const wsel = el("select", {}, el("option", { value: "md" }, "Run MD"), el("option", { value: "retis", selected: "selected" }, "Run RETIS"), el("option", { value: "retis+restart" }, "Run RETIS and restart what stopped"));
-      dlg.append(el("h3", {}, "Run"), el("div", { class: "row" }, wsel, el("button", { class: "primary", onclick: () => { close(); runAllTemps(wsel.value); } }, "Run all temperatures…"),
-        el("span", { class: "hint" }, "in every temperature: Generate where never generated, then what its own button does; a plan comes first"))); }
+    if (t.members.length > 1) { const wsel = el("select", {}, el("option", { value: "md" }, "Run MD"), el("option", { value: "retis", selected: "selected" }, "Run RETIS"), el("option", { value: "retis+restart" }, "Run RETIS and restart what stopped"), el("option", { value: "restart" }, "Restart what stopped"), el("option", { value: "stop" }, "Stop all jobs"));
+      const wgo = el("button", { class: "primary", onclick: () => { close(); runAllTemps(wsel.value); } }, "Run all temperatures…");
+      wsel.onchange = () => { wgo.textContent = { restart: "Restart in all temperatures…", stop: "Stop in all temperatures…" }[wsel.value] || "Run all temperatures…"; };
+      dlg.append(el("h3", {}, "Run"), el("div", { class: "row" }, wsel, wgo,
+        el("span", { class: "hint" }, "in the temperatures you pick: what the project's own button does (Run: Generate first where never generated); a plan comes first"))); }
     dlg.append(tempPaletteChooser(() => { close(); tempsDialog(); }));
     dlg.append(el("h3", {}, "Add temperatures"), el("div", { class: "row" }, inp, add), el("div", { class: "hint" }, "Temperatures in the engine's unit (" + (t.T_unit || "") + "). Edits of the drawing later are not copied to existing temperatures."));
   }
@@ -2551,12 +2555,19 @@ function renderTempSel() {
   if (projColor() + pageColor() !== PROJ_APPLIED) draw();   // a temperature added or removed, another palette: the project colour follows
   const st = $("#settings-temps");   // the end of the settings panel: only in a series
   if (st) { st.innerHTML = ""; if (ms.length > 1) st.append(el("button", { style: "margin-top:8px", title: "write the RETIS settings and the engine of this project into the other " + (ms.length - 1) + " temperature(s) of the series (each keeps its temperature); shows what changes first", onclick: () => applySettingsToTemps() }, "Apply settings to all temperatures")); }
-  ["#btn-md-all", "#btn-retis-all"].forEach(q => { const b = $(q); if (b) b.classList.toggle("off", ms.length < 2); });   // the ▾ only in a series
+  ["#btn-md-all", "#btn-retis-all", "#btn-restart-all", "#btn-stopall-all"].forEach(q => { const b = $(q); if (b) b.classList.toggle("off", ms.length < 2); });   // the ▾ only in a series
 }
-// ▾ of Run MD / Run RETIS (in a series): the same for every selected temperature (server: api_run_all_temperatures);
+// ▾ of Run MD / Run RETIS / Restart / Stop all (in a series): the same for every selected temperature (server: api_run_all_temperatures);
 // a plan first, shown in the temperature selection dialog, then the run as a background job, then the report
-const RUN_ALL_LABEL = { md: "Run MD in all temperatures", retis: "Run RETIS in all temperatures", "retis+restart": "Run RETIS in all temperatures and restart what stopped" };
-["md", "retis"].forEach(k => { const b = $("#btn-" + k + "-all"), m = $("#" + k + "-all-menu"); if (!b || !m) return;
+const RUN_ALL_LABEL = { md: "Run MD in all temperatures", retis: "Run RETIS in all temperatures", "retis+restart": "Run RETIS in all temperatures and restart what stopped",
+  restart: "Restart in all temperatures", stop: "Stop all in all temperatures" };
+const RUN_ALL_VERB = { restart: "Restart in", stop: "Stop jobs in" };
+function runAllNote(what) {
+  if (what === "stop") return "■ Stop all of each temperature: its queued and running jobs (state MDs and runs) are cancelled; linked runs with the stop command of their linked_runs.toml, linked runs without one are left to their own scripts. Runs resume from their last saved move with Restart or Run RETIS.";
+  if (what === "restart") return "↻ Restart RETIS of each temperature: runs with a restart.toml resume where they stopped, state MDs that stopped early continue from their last frame, failed jobs are marked as inspected. Queued, running, finished and converged runs and runs that never started are left alone.";
+  return "Each temperature as its own buttons would do: Generate only where it was never generated, then the state MDs that have none" + (what === "md" ? "" : ", then the runs that have not started (after the MD of their states)") + (what === "retis+restart" ? ", then Restart what stopped" : "") + ". Queued, running, finished and converged jobs are left alone.";
+}
+["md", "retis", "restart", "stopall"].forEach(k => { const b = $("#btn-" + k + "-all"), m = $("#" + k + "-all-menu"); if (!b || !m) return;
   b.onclick = ev => { ev.stopPropagation(); document.querySelectorAll(".runmenu").forEach(x => { if (x !== m) x.hidden = true; }); m.hidden = !m.hidden; if (!m.hidden) placeMenu(m, b); };
   m.querySelectorAll("button").forEach(x => x.onclick = ev => { ev.stopPropagation(); m.hidden = true; runAllTemps(x.dataset.what); }); });
 document.addEventListener("click", () => document.querySelectorAll(".runmenu").forEach(x => { x.hidden = true; }));
@@ -2585,23 +2596,23 @@ function tempSelectDialog(o) {
 async function runAllTemps(what) {
   if (!needName()) return;
   sync(); if (SAVE_DIR && saveSnap() !== LAST_SAVED) await autoSaveNow();
-  let plan; busy(true, "planning: " + RUN_ALL_LABEL[what]);
-  try { plan = await runJob("/api/run_all_temperatures", { system: sys, what, dry: true }, "planning"); } catch (e) { busy(false); log(RUN_ALL_LABEL[what] + ": " + e.message.split("\n")[0], "bad"); return; }
+  const label = RUN_ALL_LABEL[what], one = what === "stop" || what === "restart", held = what === "stop" ? "left alone" : "held back";
+  let plan; busy(true, "planning: " + label);
+  try { plan = await runJob("/api/run_all_temperatures", { system: sys, what, dry: true }, "planning"); } catch (e) { busy(false); log(label + ": " + e.message.split("\n")[0], "bad"); return; }
   busy(false);
-  const rows = plan.members.map(m => { const blocked = !!m.error || (m.blockers.length > 0 && !m.actions.length), has = m.actions.length > 0;
-    return { m, enabled: has && !m.error, checked: has && !blocked,
-      text: m.error ? "error: " + m.error : blocked ? "blocked: " + m.blockers.join("; ") : (has ? m.actions.join(", ") : "nothing to do") + (m.blockers.length ? " (held back: " + m.blockers.join("; ") + ")" : ""),
+  const rows = plan.members.map(m => { const n = m.actions.length, has = n > 0, blocked = !!m.error || (what !== "stop" && m.blockers.length > 0 && !has);
+    const summary = what === "stop" ? n + " job" + (n === 1 ? "" : "s") + " to stop" : n + " to resume";
+    return { m, enabled: has && !m.error, checked: has && !blocked, details: one ? m.actions : [],
+      text: m.error ? "error: " + m.error : blocked ? "blocked: " + m.blockers.join("; ") : (has ? (one ? summary : m.actions.join(", ")) : "nothing to do") + (m.blockers.length ? " (" + held + ": " + m.blockers.join("; ") + ")" : ""),
       cls: blocked ? "bad" : has ? "" : "hint" }; });
-  const chosen = await tempSelectDialog({ title: RUN_ALL_LABEL[what] + "?", rows, verb: "Run in",
-    note: "Each temperature as its own buttons would do: Generate only where it was never generated, then the state MDs that have none" + (what === "md" ? "" : ", then the runs that have not started (after the MD of their states)") + (what === "retis+restart" ? ", then Restart what stopped" : "") + ". Queued, running, finished and converged jobs are left alone." });
+  const chosen = await tempSelectDialog({ title: label + "?", rows, verb: RUN_ALL_VERB[what] || "Run in", note: runAllNote(what) });
   if (!chosen || !chosen.length) return;
-  let r; busy(true, RUN_ALL_LABEL[what]);
-  try { r = await runJob("/api/run_all_temperatures", { system: sys, what, dry: false, members: chosen }, RUN_ALL_LABEL[what]); } catch (e) { busy(false); log(RUN_ALL_LABEL[what] + ": " + e.message.split("\n")[0], "bad"); return; }
+  let r; busy(true, label);
+  try { r = await runJob("/api/run_all_temperatures", { system: sys, what, dry: false, members: chosen }, label); } catch (e) { busy(false); log(label + ": " + e.message.split("\n")[0], "bad"); return; }
   busy(false);
-  log(RUN_ALL_LABEL[what] + ":\n" + r.members.map(m => "T = " + m.T + ": " + (m.error ? "ERROR " + m.error : (m.submitted.length ? m.submitted.join("; ") : "nothing submitted") + (m.blockers.length ? " — held back: " + m.blockers.join("; ") : ""))).join("\n"), r.members.some(m => m.error) ? "bad" : "ok");
+  log(label + ":\n" + r.members.map(m => "T = " + m.T + ": " + (m.error ? "ERROR " + m.error : (m.submitted.length ? m.submitted.join("; ") : what === "stop" ? "nothing stopped" : "nothing submitted") + (m.blockers.length ? " — " + held + ": " + m.blockers.join("; ") : ""))).join("\n"), r.members.some(m => m.error) ? "bad" : "ok");
   await refreshAll();
 }
-
 // the settings (RETIS / infinit, SLURM) and the engine of the open project into every other temperature of the series
 // (server: api_apply_settings_temperatures): a dry run lists the changes, a confirm writes them. The runs are not touched.
 async function applySettingsToTemps() {

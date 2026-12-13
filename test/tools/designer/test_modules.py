@@ -589,6 +589,129 @@ def test_apply_settings_selected_temperatures_only(tmp_path):
 
 
 
+def _runall_series(tmp_path):
+    import json as _json
+
+    from infretis.tools.designer import temperature as TS
+    from infretis.tools.designer.ops import candidates, choose
+    from infretis.tools.designer.xyz import parse_xyz
+
+    xa = "3\nstate A\nH 0 0 0\nH 0.74 0 0\nH 5 0 0\n"
+    xb = "3\nstate B\nH 0 0 0\nH 3.0 0 0\nH 5 0 0\n"
+    c, cr = candidates(parse_xyz(xa), parse_xyz(xb)), candidates(parse_xyz(xb), parse_xyz(xa))
+    base = tmp_path / "proj"
+    base.mkdir()
+    sysd = {"name": "proj", "workdir": str(base), "engine": {"class": "turtlemd", "settings": {"temperature": 1.0}, "files": {}},
+            "settings": {"workers": 1, "steps_per_iter": [10, 20], "auto_probe": "no"},
+            "states": [{"id": "s1", "name": "bound", "x": 0, "y": 0, "xyz": xa, "natoms": 3},
+                       {"id": "s2", "name": "free", "x": 1, "y": 0, "xyz": xb, "natoms": 3}],
+            "transitions": [{"id": "t1", "from": "s1", "targets": ["s2"], "op": choose(c), "candidates": c, "probe": {}},
+                            {"id": "t2", "from": "s2", "targets": ["s1"], "op": choose(cr), "candidates": cr, "probe": {}}]}
+    (base / "system.json").write_text(_json.dumps(sysd))
+    cold, warm = [m["workdir"] for m in TS.add_members(str(base), [0.8, 1.2])]
+    return str(base), cold, warm
+
+
+def test_stop_all_temperatures(tmp_path, monkeypatch):
+    import subprocess as _sp
+
+    from infretis.tools.designer import generate as G
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+
+    base, cold, warm = _runall_series(tmp_path)
+    for d in (os.path.join(base, "md", "bound"), os.path.join(base, "transitions", "bound_to_free"),
+              os.path.join(cold, "transitions", "free_to_bound"), os.path.join(warm, "md", "free")):
+        os.makedirs(d)
+    jobs = {os.path.join(base, "md", "bound"): 11, os.path.join(base, "transitions", "bound_to_free"): 12,
+            os.path.join(cold, "transitions", "free_to_bound"): 21, os.path.join(warm, "md", "free"): 31}
+    linked = hasattr(S, "_stop_linked")     # linked runs (linked_runs.toml): stopped by their own stop command
+    stopfile = tmp_path / "stopped.txt"
+    if linked:
+        os.makedirs(os.path.join(warm, "transitions"), exist_ok=True)
+        for wd, name in ((cold, "prod_a"), (warm, "prod_b")):
+            target = tmp_path / "production" / name
+            target.mkdir(parents=True)
+            os.symlink(str(target), os.path.join(wd, "transitions", name))
+        with open(os.path.join(cold, "linked_runs.toml"), "w", encoding="utf-8") as fh:
+            fh.write(f'stop = "echo {{job}} >> {stopfile}"\n')
+        jobs[os.path.join(cold, "transitions", "prod_a")] = 22
+        jobs[os.path.join(warm, "transitions", "prod_b")] = 32     # no linked_runs.toml in T1.2: left alone
+    real = {os.path.realpath(k): v for k, v in jobs.items()}
+    gone = set()
+    monkeypatch.setattr(G, "job_active", lambda folder: (lambda j: {"job": j, "state": "RUNNING"} if j and j not in gone else None)(
+        real.get(os.path.realpath(str(folder))) or jobs.get(str(folder))))
+    cancelled = []
+    run0 = _sp.run
+
+    def fake_run(cmd, *a, **k):
+        if isinstance(cmd, list) and cmd and cmd[0] == "scancel":
+            if "31" in cmd:
+                return _sp.CompletedProcess(cmd, 1, "", "scancel: error: slurm down")
+            cancelled.extend(int(x) for x in cmd[1:])
+            gone.update(int(x) for x in cmd[1:])
+            return _sp.CompletedProcess(cmd, 0, "", "")
+        return run0(cmd, *a, **k)
+
+    monkeypatch.setattr(_sp, "run", fake_run)
+    open_sys = TS._load(base)
+    plan = S.api_run_all_temperatures({"system": open_sys, "what": "stop", "dry": True}, base)
+    by_T = {m["T"]: m for m in plan["members"]}
+    assert [m["T"] for m in plan["members"]] == [0.8, 1.0, 1.2] and cancelled == []
+    assert by_T[1.0]["actions"] == ["MD bound: job 11 (running)", "bound_to_free: job 12 (running)"]
+    assert by_T[0.8]["actions"][0] == "free_to_bound: job 21 (running)"
+    if linked:
+        assert by_T[0.8]["actions"][1:] == ["prod_a: job 22 (running)"]
+        assert by_T[1.2]["actions"] == ["MD free: job 31 (running)"] and "prod_b" in by_T[1.2]["blockers"][0]
+    # only the selected temperatures; the linked run by its stop command, never scancel
+    r = S.api_run_all_temperatures({"system": open_sys, "what": "stop", "members": [cold]}, base)
+    assert [m["T"] for m in r["members"]] == [0.8] and cancelled == [21] and not r["members"][0]["error"]
+    if linked:
+        assert stopfile.read_text().split() == ["22"] and "22" in r["members"][0]["submitted"][0]
+    # an error in one temperature does not stop the others
+    r = S.api_run_all_temperatures({"system": open_sys, "what": "stop", "members": [base, warm]}, base)
+    by_T = {m["T"]: m for m in r["members"]}
+    assert "slurm down" in by_T[1.2]["error"] and sorted(cancelled) == [11, 12, 21] and not by_T[1.0]["error"]
+    assert 32 not in cancelled
+
+
+def test_restart_all_temperatures(tmp_path, monkeypatch):
+    from infretis.tools.designer import generate as G
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+
+    base, cold, warm = _runall_series(tmp_path)
+    G.generate(TS._load(base), base)
+    G.generate(TS._load(cold), cold)
+    for wd in (base, cold):
+        for run in ("bound_to_free", "free_to_bound"):
+            open(os.path.join(wd, "transitions", run, "restart.toml"), "w").close()
+    calls = []
+    submitted = {}
+
+    def sbatch(script, cwd, extra=None):
+        calls.append(os.path.relpath(cwd, str(tmp_path)))
+        submitted[os.path.realpath(cwd)] = 200 + len(calls)
+        return 200 + len(calls), f"submitted job {200 + len(calls)}"
+
+    running = {os.path.realpath(os.path.join(base, "transitions", "free_to_bound")): 9}   # queued: left alone
+    monkeypatch.setattr(S, "_sbatch", sbatch)
+    monkeypatch.setattr(S, "_never_starts", lambda job: "")
+    monkeypatch.setattr(G, "job_active", lambda folder: (lambda j: {"job": j, "state": "PENDING"} if j else None)(
+        running.get(os.path.realpath(str(folder))) or submitted.get(os.path.realpath(str(folder)))))
+    open_sys = TS._load(base)
+    plan = S.api_run_all_temperatures({"system": open_sys, "what": "restart", "dry": True}, base)
+    by_T = {m["T"]: m for m in plan["members"]}
+    assert by_T[0.8]["actions"] == ["bound_to_free", "free_to_bound"]
+    assert by_T[1.0]["actions"] == ["bound_to_free"]
+    assert by_T[1.2]["actions"] == [] and not by_T[1.2]["error"] and calls == []
+    r = S.api_run_all_temperatures({"system": open_sys, "what": "restart", "members": [base]}, base)
+    assert [m["T"] for m in r["members"]] == [1.0]
+    assert r["members"][0]["submitted"] and r["members"][0]["submitted"][-1].startswith("restart bound_to_free: submitted job")
+    assert "proj/transitions/bound_to_free" in calls and not any("T0.8" in c for c in calls)
+    assert "proj/transitions/free_to_bound" not in calls
+
+
 def test_temperature_kelvin_units(tmp_path):
     from infretis.tools.designer import temperature as TS
 
