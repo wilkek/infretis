@@ -364,6 +364,16 @@ def select_shoot(
             for new_path in new_paths:
                 new_path.status = "NEP"
 
+    # run_md and treat_output accept a move on status "ACC": a rejected move
+    # must never carry it (an "ACC" with accept False put an incomplete
+    # [0^-] path of a failed zero swap into the active set)
+    if not accept and status == "ACC":
+        logger.error("Move rejected but reported as ACC: status set to ERR")
+        status = "ERR"
+        for new_path in new_paths:
+            if new_path.status == "ACC":
+                new_path.status = "ERR"
+
     logger.info(f"Move was {accept} with status {status}\n")
     return accept, new_paths, status
 
@@ -855,6 +865,16 @@ def check_kick(
     return True
 
 
+def _failed_status(segment: InfPath, default: str) -> str:
+    """Status of a trial whose propagation did not succeed: refused by the
+    order parameter's guard (UNP), an engine failure (ERR), or else
+    `default` (e.g. too long)."""
+    rejected_by = getattr(segment, "rejected_by", None)
+    if rejected_by:
+        return "ERR" if "LAMMPS" in rejected_by else "UNP"
+    return default
+
+
 def retis_swap_zero(
     picked: Dict[int, Any],
     engines: Dict[int, List[EngineBase]],
@@ -985,8 +1005,12 @@ def retis_swap_zero(
         path0.status = "0-L"
     else:
         path0.status = "ACC"
-    # if propagation did not succeeed for some reason, reject the swap
+    # if propagation did not succeed for some reason, reject the swap, with
+    # a status that says so: the caller accepts on status "ACC", and a
+    # propagation stopped early (order-parameter guard, engine failure) can
+    # leave path0 looking complete
     if not success:
+        path0.status = _failed_status(path_tmp, "BTL")
         return False, [path0, path_old0], path0.status
 
     # 2. Generate path for [0^+] from [0^-]:
@@ -1040,6 +1064,9 @@ def retis_swap_zero(
         path1.status = "ACC"
     logger.info("Done with swap zero!")
     if not success:
+        # the [0^+] MD stopped early: path1 may still be 3+ points long
+        # ("ACC" above) and path0 may be anything; reject both
+        path1.status = _failed_status(path_tmp, "FTL")
         return False, [path0, path1], path1.status
 
     # Final checks:
