@@ -2134,13 +2134,49 @@ async function inspect(target) {
   sync(); try { const r = await api("/api/inspect", { system: sys, ...target }); log("job " + r.job + " marked as inspected: the Run button takes it again", "ok"); } catch (e) { log(e.message, "bad"); }
   await refreshAll(); if (PAGE === "md") renderMdPage(true); else if (PAGE === "retis") renderRetisPage(false);
 }
+// faults with a fix, found when a failed run is inspected (FAULTS.md): broken active paths (repair.py). One check
+// per run and failed job; a repair forgets it.
+const PATHCHECK = {};
+function pathCheck(run, job) {
+  const key = run + "|" + job;
+  if (!PATHCHECK[key]) PATHCHECK[key] = api("/api/check_paths", { system: sys, run }).catch(e => ({ problems: [], error: e.message }));
+  return PATHCHECK[key];
+}
+function problemList(c) { return c.problems.map(p => "  " + p.ensemble + "  path " + p.path + ": " + p.problem).join("\n"); }
+async function repairPaths(run, c, markInspected) {
+  if (!confirm(run + ": " + c.message + "\n\n" + problemList(c) + "\n\nRepair? Each gets a copy of a valid path of the nearest ensemble ([0⁻]: three stored frames, replaced by its first accepted move). restart.toml is backed up (noted in adjustments.log)" + (markInspected ? "; the failed job counts as inspected" : "") + ". Then ▶ Restart.")) return;
+  sync();
+  try {
+    const r = await api("/api/check_paths", { system: sys, run, fix: true });
+    Object.keys(PATHCHECK).filter(k => k.startsWith(run + "|")).forEach(k => delete PATHCHECK[k]);
+    if (markInspected) await api("/api/inspect", { system: sys, run });
+    log(run + ": " + r.message + (r.notes && r.notes.length ? "\n" + r.notes.join("\n") : "") + (r.backup ? "\nbackup: " + r.backup : "") + "\nnext: ▶ Restart", r.remaining && r.remaining.length ? "bad" : "ok");
+  } catch (e) { log(e.message, "bad"); }
+  await refreshAll(); renderRetisPage(false);
+}
 function failBox(f, logName, tail, target, what) {
   const box = el("div", { class: "failbox" + (f.inspected ? " seen" : "") });
   box.append(el("div", {}, el("b", { class: f.inspected ? "" : "bad" }, f.inspected ? "Failed (inspected): " : "Failed: "), `job ${f.job} ${String(f.state).toLowerCase()}` + (f.reason ? " — " + f.reason : "")));
   if (f.note) box.append(el("div", { class: "hint" }, f.note));
   if (tail) box.append(el("div", { class: "hint", style: "margin-top:4px" }, "end of " + logName + ":"), el("pre", { class: "log" }, tail));
-  if (!f.inspected) box.append(el("div", { class: "row" }, el("button", { onclick: () => inspect(target) }, "Inspected: allow " + what + " again"), el("span", { class: "hint" }, what + " stays red and cannot be pressed until then")));
-  else box.append(el("div", { class: "hint" }, what + " submits it again."));
+  const actions = el("div", { class: "row" });
+  if (!f.inspected) actions.append(el("button", { onclick: () => inspect(target) }, "Inspected: allow " + what + " again"), el("span", { class: "hint" }, what + " stays red until then" + (target.run ? " (or ▾ Regenerate: apply the current settings)" : "")));
+  else actions.append(el("span", { class: "hint" }, what + " submits it again."));
+  box.append(actions);
+  if (target.run) {
+    const checking = el("span", { class: "hint" }, " · checking the active paths…");
+    actions.append(checking);
+    pathCheck(target.run, f.job).then(c => {
+      checking.remove();
+      if (!c || !c.problems || !c.problems.length) return;
+      const n = c.problems.length;
+      const fix = el("button", { class: "primary", onclick: () => repairPaths(target.run, c, !f.inspected) }, "Fix available: repair " + n + " broken active path" + (n > 1 ? "s" : ""));
+      fix.title = "replace them as a restart would (a copy of a valid path of the nearest ensemble), restart.toml backed up" + (f.inspected ? "" : "; marks the failure as inspected");
+      const only = f.inspected ? null : el("button", { onclick: () => inspect(target), title: "only mark the failure as inspected (a Restart repairs the paths by itself too)" }, "Inspected, no fix");
+      box.insertBefore(el("pre", { class: "log" }, "found while inspecting: " + c.message + "\n" + problemList(c)), actions);
+      actions.replaceChildren(...[fix, only, el("span", { class: "hint" }, "then ▶ Restart")].filter(Boolean));
+    });
+  }
   return box;
 }
 // the SLURM input of a run / state MD: the #SBATCH lines of its job script, editable while no job is queued or running
