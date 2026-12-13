@@ -327,6 +327,13 @@
   header > input[type=text] { flex:1 1 150px; min-width:110px; width:auto; }
   #workdir-info { width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #save-state { width:120px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #workdir-info:empty { display:none; }   /* only a new drawing has something to say here */
+  header > .hactions { flex:1 1 100%; display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-start; gap:10px; }
+  header > .hactions > * { flex:none; }
+  header > .wdshow { flex:1 1 100px; min-width:100px; display:flex; overflow:hidden; white-space:nowrap; padding:6px 9px; border:1px dashed var(--line); border-radius:8px; font-size:13px; color:var(--muted); cursor:default; }
+  .wdshow .wd-head { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; } .wdshow .wd-tail { flex:none; color:var(--ink); }
+  .wdshow:empty::before, .wdshow.none .wd-head::before { content:"no project folder yet"; font-style:italic; }
+  header .wdbtn { padding:5px 7px; }
   #tsel { width:150px; visibility:hidden; } #tsel.on { visibility:visible; }
   #btn-restart-server.stale { background:linear-gradient(180deg, #fbbf24, #f59e0b); border-color:#d97706; color:#111; }
   #btn-outsource { min-width:158px; }
@@ -562,14 +569,17 @@
   <button id="btn-temps" title="temperature series: the same rate network at several temperatures (each temperature is a project of its own), Arrhenius fits on the Rates page">🌡 Temperatures…</button>
   <select id="tsel" title="switch to another temperature of this series"></select>
   <button id="btn-colors" title="project colours: the colour of every state box, a new random palette (picked when a project is set up, so projects are not confused)"><span class="pdot"></span></button>
-  <input type="text" id="sysname" placeholder="project name (new or existing folder)" size="30" title="name of the project: it becomes a new folder (the production work directory) inside the folder the designer was started in">
-  <input type="text" id="workdir" placeholder="work directory" size="30" title="where system.json and the run directories go; follows the project name, or type any folder">
+  <input type="text" id="sysname" placeholder="project name" size="30" title="the name of the project (shown here; saved in its system.json). Renaming changes the name only, never the folder (⧉ Copy to… makes a copy elsewhere). A new drawing: its first name (Enter) makes its folder inside the folder the designer was started in">
+  <input type="hidden" id="workdir">
+  <span id="workdir-show" class="wdshow" title="the project folder"><span class="wd-head"></span><span class="wd-tail"></span></span>
+  <button id="btn-wd-copy" class="wdbtn" title="copy the path of the project folder">📋</button>
+  <button id="btn-wd-reveal" class="wdbtn" title="show the project folder in 'Files on the server'">📂</button>
   <span id="workdir-info" class="hint"></span>
-  <button id="btn-load" title="load system.json from the work directory">Load</button>
+  <button id="btn-copyto" title="copy this project into another folder: its system.json (drawing, settings, engine and its files); not its MDs and runs. Then open the copy or stay here.">⧉ Copy to…</button>
   <button id="btn-restart-server" title="restart the designer server with the newest code (as infretissimo encore); the SLURM jobs of the runs go on, the page reloads by itself">⟳ Server</button>
   <button id="btn-theme" title="colour theme: auto / light / dark">◐</button>
   <span id="save-state" class="hint" title="everything is saved by itself as system.json in the project folder, about a second after a change (Ctrl+S: at once)"></span>
-  <span style="flex:1"></span>
+  <div class="hactions">   <!-- the action buttons: always the second row of the header, from its left edge -->
   <button id="btn-auto" title="pick an order parameter for every arrow without one">Detect all order parameters</button>
   <span class="split"><button id="btn-generate" class="primary" title="write the folders: md/<state>/ (an MD job per state) and one run directory per arrow">Generate runs</button><button id="btn-regen" class="primary" title="Regenerate: apply updated settings to runs that have started, start runs anew, or write the state MDs anew">▾</button>
     <div id="regen-menu" class="menu" hidden>
@@ -587,6 +597,7 @@
     <div id="stopall-all-menu" class="menu runmenu" hidden><button data-what="stop">Stop all in all temperatures…</button></div></span>
   <button id="btn-outsource" title="move the RETIS runs of this project (transitions/ and transitions_failed/) to another storage area, e.g. project space; they stay reachable through symlinks, the project folder stays where it is">Outsource runs…</button>
   <button id="btn-status" title="open the status window: the MD of every state, the progress of every run, its setup and its rate (looks again at the cluster now; the page also does that every minute while a job runs)">Status</button>
+  </div>
   <span id="busy" class="hint"></span>
 </header>
 <div id="space-warn" class="infobox" hidden></div>
@@ -1443,7 +1454,7 @@ async function openProject(dir) {
   const name = dir.replace(/\/+$/, "").split("/").pop(); projectParent = dir.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
   $("#sysname").value = name; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo();
   const r = await api("/api/system?workdir=" + encodeURIComponent(dir));
-  if (r.system) { await $("#btn-load").onclick(); $("#sysname").value = name; sys.name = name; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo(); markSaved(dir); }   // the folder names the project, whatever name its system.json carries
+  if (r.system) { await loadProjectFrom(dir); const nm = String(sys.display_name || "").trim() || name; $("#sysname").value = nm; sys.name = nm; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo(); markSaved(dir); }   // the folder names the project, unless it was renamed (display_name)
   else { rollPalette(true); SAVE_DIR = dir; LAST_SAVED = null; log("project folder " + dir + ": everything is saved there by itself", "ok"); await autoRead(dir, false); renderEngineForm(); renderTomlInfo(); renderSteps(); }
   listFiles(dir); rememberHere();
 }
@@ -1465,7 +1476,29 @@ async function filesFromDrop(dt) { if (dt.files && dt.files.length) return [...d
 function slug(n) { return n.trim().replace(/[^\w.-]+/g, "_"); }
 let autoWorkdir = null, wdTimer = null, projectParent = null;   // projectParent: where a project name makes its folder (the start folder, or the parent of a folder opened by double-click)
 $("#sysname").addEventListener("input", projectFolder);
-$("#workdir").addEventListener("input", workdirInfo);
+// the project folder (#workdir: a hidden field the code reads and sets) is shown, not edited: a display with the path
+// (ellipsis in the middle, the full path in the tooltip), 📋 copies it, 📂 shows it in 'Files on the server'.
+// Opening a project: the explorer (double-click) or Home; a copy elsewhere: ⧉ Copy to….
+function showWorkdir() {
+  const v = $("#workdir").value || "", box = $("#workdir-show"); if (!box) return;
+  const p = v.replace(/\/+$/, ""), cut = p.lastIndexOf("/");
+  box.querySelector(".wd-head").textContent = cut > 0 ? p.slice(0, cut) : p; box.querySelector(".wd-tail").textContent = cut > 0 ? p.slice(cut) : "";
+  let saved = false; try { saved = !!SAVE_DIR && SAVE_DIR === v; } catch (e) { /* before the save code is set up */ }
+  box.classList.toggle("none", !p);
+  box.title = p ? p + (saved ? "\nthe project folder: everything is saved here by itself" : "\nnot saved yet: the folder the project name makes (Enter)") : "no project folder yet";
+}
+(() => { const w = $("#workdir"), d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+  Object.defineProperty(w, "value", { configurable: true, get() { return d.get.call(this); }, set(v) { d.set.call(this, v); showWorkdir(); } }); })();
+$("#btn-wd-copy").onclick = async () => {
+  const p = $("#workdir").value; if (!p) return;
+  try { await navigator.clipboard.writeText(p); log("copied: " + p, "ok"); }
+  catch (e) { const t = el("textarea", {}, p); document.body.append(t); t.select(); try { document.execCommand("copy"); log("copied: " + p, "ok"); } catch (e2) { log(p, "ok"); } t.remove(); }
+};
+$("#btn-wd-reveal").onclick = () => {
+  const p = SAVE_DIR || $("#workdir").value; if (!p) return;
+  if (document.body.classList.contains("fold-left") && $("#fold-left")) $("#fold-left").click();
+  listFiles(p);
+};
 // ---------- path inputs: folder completion like VS Code's "Open Folder" quick input (server: /api/complete_path).
 // Typing lists the folder part of the path, filtered by its last part; ↑/↓ select, Tab or → complete (the selected
 // entry, else the common prefix of the entries; a folder gets its "/" and is listed at once), Enter accepts, Esc
@@ -1593,12 +1626,13 @@ document.addEventListener("focusin", ev => { const t = ev.target;
   if (t && t.tagName === "INPUT" && (t.type || "text") === "text" && !t.dataset.pathc && (t.dataset.path !== undefined || /^[/~]/.test(t.placeholder || ""))) { pathInput(t); pathQuery(t, true, true); } });
 window.addEventListener("resize", pathPlace);
 document.addEventListener("scroll", pathPlace, true);
-pathInput($("#workdir"), { hint: false });   // its hint is the line under the header (workdirInfo)
 function workdirInfo() {
   clearTimeout(wdTimer);
   wdTimer = setTimeout(async () => {
     const wd = $("#workdir").value; const info = $("#workdir-info"); if (!wd) { info.textContent = ""; return; }
-    try { const r = await api("/api/files?dir=" + encodeURIComponent(wd)); info.textContent = wd === BASE ? "give a project name: it becomes a folder here (new, or an existing one to write into)" : (wd === SAVE_DIR ? "the project folder: everything is saved here by itself" : !r.exists ? "new folder: press Enter to make it, with everything as drawn (a copy of what is open)" : r.files.some(f => f.name === "system.json") ? "existing project: Load opens it; Enter writes this drawing over it (asks first)" : "existing folder: press Enter to save the project into it"); }
+    showWorkdir();
+    if (SAVE_DIR && wd === SAVE_DIR) { info.textContent = ""; return; }   // an open project: nothing to say (the folder display has it in its tooltip)
+    try { const r = await api("/api/files?dir=" + encodeURIComponent(wd)); info.textContent = wd === BASE ? "give a project name: it makes its folder here" : (r.files || []).some(f => f.name === "system.json") ? "holds a project: pick another name" : !r.exists ? "new folder: Enter makes it, with what is drawn" : "existing folder without a project: Enter saves the project into it"; }
     catch (e) { info.textContent = ""; }
   }, 250);
 }
@@ -1847,7 +1881,6 @@ function hopsRow(t) {
   return box;
 }
 async function saveQuiet() { return autoSaveNow(); }
-async function saveQuietOld() { if (!($("#sysname").value.trim() || ($("#workdir").value && $("#workdir").value !== BASE))) return; sync(); try { await api("/api/system", { system: sys }); } catch (e) { log(e.message, "bad"); } }
 function renderEditor() {
   const box = $("#inspector"); box.innerHTML = "";
   if (multi.length > 1) {
@@ -1968,8 +2001,8 @@ function renderEditor() {
 // ---------- header actions
 // ---------- autosave: system.json is written by itself about a second after every change (drawing, settings,
 // engine, order parameters). SAVE_DIR is the project folder it goes to: set when a project is opened or when a
-// typed project name / folder is committed (Enter or leaving the field), never while typing. A folder that
-// already holds another project's system.json is only written after a yes.
+// new drawing gets its first name (Enter or leaving the field), never while typing; a renamed project stays in its
+// folder. A folder that holds another project's system.json is never written into (refused, no override).
 let SAVE_DIR = null, LAST_SAVED = null, PENDING_SNAP = null, SAVING = false;
 function saveSnap() { const c = JSON.parse(JSON.stringify(sys)); delete c.name; delete c.workdir; return JSON.stringify(c); }
 function saveStateText(text, cls) { const s = $("#save-state"); if (s) { s.textContent = text; s.className = "hint " + (cls || ""); } }
@@ -1993,20 +2026,25 @@ setInterval(() => {   // save once a change has settled (the same state at two c
   if (snap !== PENDING_SNAP) { PENDING_SNAP = snap; saveStateText("changed…"); return; }
   autoSaveNow();
 }, 700);
-// a typed project name or folder becomes the save folder when it is committed (Enter, leaving the field, Ctrl+S)
+// the project name, committed (Enter, leaving the field, Ctrl+S). A saved project: a rename, the name only (shown
+// here, saved as display_name in the same folder; never another folder). A new drawing: its first name makes its
+// folder (<start folder>/<name>), refused when that folder holds a project already.
 async function commitProjectName(now) {
+  if (SAVE_DIR) {
+    const v = $("#sysname").value.trim(), folder = SAVE_DIR.replace(/\/+$/, "").split("/").pop();
+    if (v && v !== folder) sys.display_name = v; else delete sys.display_name;
+    sys.name = v || folder; if (!v) $("#sysname").value = folder;
+    if (now) await autoSaveNow();
+    return;
+  }
   const wd = $("#workdir").value.trim();
   if (!wd || (wd === BASE && !$("#sysname").value.trim())) { if (now) needName(); return; }   // the start folder itself only by name
-  if (wd !== SAVE_DIR) {
-    let fresh = true;
-    try {
-      const r = await api("/api/system?workdir=" + encodeURIComponent(wd));
-      fresh = !r.system;
-      if (r.system && !confirm(wd + " already holds a project (system.json). Write this drawing over it?")) { log("not saved into " + wd + ": it holds another project", "warn"); return; }
-    } catch (e) { /* a new folder */ }
-    if (fresh && (SAVE_DIR || !sys.palette)) rollPalette(true);   // a new project, or a copy into a new folder: colours of its own
-    sync(); SAVE_DIR = wd; LAST_SAVED = null; await autoSaveNow(); listFiles(filesDir); workdirInfo(); rememberHere(); log("project folder " + wd + ": everything is saved there by itself", "ok");
-  } else if (now) await autoSaveNow();
+  try {
+    const r = await api("/api/system?workdir=" + encodeURIComponent(wd));
+    if (r.system) { log(wd + " holds a project: pick another folder (another project name), or open that project from the explorer or Home", "bad"); saveStateText("not saved: the folder holds a project", "bad"); return; }
+  } catch (e) { /* a new folder */ }
+  if (!sys.palette) rollPalette(true);   // a new project: colours of its own
+  sync(); SAVE_DIR = wd; LAST_SAVED = null; await autoSaveNow(); listFiles(filesDir); workdirInfo(); rememberHere(); log("project folder " + wd + ": everything is saved there by itself", "ok");
 }
 $("#sysname").addEventListener("change", () => commitProjectName(false));
 // restart the server in place (newest code); unsaved changes are saved first, then the page waits and reloads
@@ -2022,7 +2060,6 @@ $("#btn-restart-server").onclick = async () => {
   }
   busy(false); log("the server did not come back within a minute: infretissimo status / log", "bad");
 };
-$("#workdir").addEventListener("change", () => commitProjectName(false));
 // the server keeps the code it loaded at its start: mark ⟳ Server once infretis / inftools changed since (F7)
 let STALE_SEEN = "";
 async function checkCodeStale() {
@@ -2261,7 +2298,8 @@ $("#btn-md").onclick = async () => {
   } catch (e) { log(e.message, "bad"); }
   busy(false); await refreshAll(); renderInspector();
 };
-$("#btn-load").onclick = async () => { SAVE_DIR = null; busy(true, "loading"); try { const r = await api("/api/system?workdir=" + encodeURIComponent($("#workdir").value)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); STATUS_KNOWN = false; VIEW_X = 0; VIEW_Y = 0; markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("loaded " + r.workdir + " — type a new project name to continue in a new folder (everything is kept)", "ok"); workdirInfo(); await refreshAll(); if (PAGE === "rates") { renderRatesSide(); draw(); renderInspector(); fitZoom(false); } else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); };
+// read the system.json of a project folder into the page (openProject: the explorer, Home, the start)
+async function loadProjectFrom(dir) { SAVE_DIR = null; busy(true, "loading"); try { const r = await api("/api/system?workdir=" + encodeURIComponent(dir)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); STATUS_KNOWN = false; VIEW_X = 0; VIEW_Y = 0; markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("opened " + r.workdir + ": everything is saved there by itself (⧉ Copy to… makes a copy in another folder)", "ok"); workdirInfo(); await refreshAll(); if (PAGE === "rates") { renderRatesSide(); draw(); renderInspector(); fitZoom(false); } else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); }
 $("#btn-auto").onclick = async () => { sync(); busy(true, "detecting order parameters"); try { const r = await api("/api/auto", { system: sys }); sys = r.system; resetUndo(); log("order parameters chosen for " + r.chosen.length + " transitions", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); draw(); renderInspector(); };
 $("#btn-generate").onclick = async () => { if (!needName()) return; sync(); busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; markSaved(sys.workdir || $("#workdir").value); log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
 $("#btn-submit").onclick = async () => {
@@ -3622,6 +3660,64 @@ async function showHome(reason) {
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
 $("#btn-home").onclick = () => showHome();
+// ⧉ Copy to…: this project into another folder. Written there: its system.json, as autosave writes it (the drawing:
+// states with their structures, arrows, order parameters, interfaces; the RETIS / infinit / SLURM settings; the engine
+// with its files; the toml it was read from), with project colours of its own and not part of a temperature series.
+// Not copied: anything else in the project folder (md/ with the state MDs, transitions/ and transitions_failed/ with the
+// runs, also outsourced ones, plots/, logs). A folder that holds a project is refused; a missing one is made.
+function copyOf(target) {
+  const c = JSON.parse(JSON.stringify(sys)), old = palHue(); let h;
+  do { h = Math.floor(Math.random() * 360); } while (Math.abs(((h - old + 540) % 360) - 180) < 45);
+  c.palette = { hue: h }; (c.states || []).forEach(s => { delete s.color; }); delete c.page_color;   // colours of its own, as a new project
+  delete c.temperature_of; delete c.display_name; c.modules = (c.modules || []).filter(m => m !== "temperature");
+  c.workdir = target; c.name = target.replace(/\/+$/, "").split("/").pop();
+  return c;
+}
+async function copyProjectDialog() {
+  if (!SAVE_DIR) { log("give the project a name first (it is saved then); then it can be copied", "warn"); return; }
+  sync(); if (saveSnap() !== LAST_SAVED) await autoSaveNow();
+  const here = SAVE_DIR.replace(/\/+$/, ""), parent = here.split("/").slice(0, -1).join("/") || "/", nm = here.split("/").pop();
+  const ov = el("div", { id: "overlay" }), close = () => { ov.remove(); pathClose(); };
+  const dlg = el("div", { class: "dlg", style: "min-width:min(760px, 92vw)" });
+  const inp = el("input", { type: "text", size: 72, placeholder: parent + "/" + nm + "_copy" });
+  const info = el("div", { class: "hint" }), go = el("button", { class: "primary" }, "Copy");
+  const openIt = el("input", { type: "radio", name: "after", value: "open" }), stay = el("input", { type: "radio", name: "after", value: "stay" }); openIt.checked = true;
+  go.disabled = true;
+  let timer = null, seq = 0;
+  const target = () => inp.value.trim().replace(/(.)\/+$/, "$1");
+  const check = async () => {
+    const t = target(), my = ++seq;
+    if (!t) { info.className = "hint"; info.textContent = "type the folder the copy goes to"; go.disabled = true; return; }
+    if (!/^[/~]/.test(t)) { info.className = "bad"; info.textContent = "an absolute path please (starting with / or ~)"; go.disabled = true; return; }
+    let r, f; try { r = await api("/api/system?workdir=" + encodeURIComponent(t)); f = await api("/api/files?dir=" + encodeURIComponent(t)); } catch (e) { if (my === seq) { info.className = "bad"; info.textContent = e.message.split("\n")[0]; go.disabled = true; } return; }
+    if (my !== seq) return;
+    const real = (r && r.workdir) || t;
+    if (r && r.system) { info.className = "bad"; info.textContent = real + " holds a project: pick another folder"; go.disabled = true; return; }
+    if (real === here) { info.className = "bad"; info.textContent = "that is this project's folder"; go.disabled = true; return; }
+    const n = ((f && f.files) || []).length + ((f && f.dirs) || []).length;
+    info.className = "hint"; info.textContent = !f || !f.exists ? "new folder: it is made, with the copy's system.json in it" : n ? "existing folder without a project (" + n + " entries): the copy's system.json is written into it, the rest stays" : "empty folder: the copy's system.json goes into it";
+    go.disabled = false;
+  };
+  inp.addEventListener("input", () => { clearTimeout(timer); go.disabled = true; timer = setTimeout(check, 250); });
+  inp.addEventListener("change", () => { clearTimeout(timer); check(); });
+  go.onclick = async () => {
+    const t = target(); go.disabled = true;
+    let r; try { r = await api("/api/system?workdir=" + encodeURIComponent(t)); } catch (e) { r = {}; }
+    if (r && r.system) { info.className = "bad"; info.textContent = (r.workdir || t) + " holds a project: pick another folder"; return; }   // checked again right before writing
+    const dest = (r && r.workdir) || t, c = copyOf(dest);
+    try { await api("/api/system", { system: c }); } catch (e) { info.className = "bad"; info.textContent = "not copied: " + e.message.split("\n")[0]; go.disabled = false; return; }
+    close();
+    if (openIt.checked) { await openProject(dest); await refreshAll(); log("copied " + here + " to " + dest + " (system.json: drawing, settings, engine and its files; no MDs, no runs) and opened the copy: it is saved there by itself", "ok"); }
+    else { listFiles(filesDir); log("copied " + here + " to " + dest + " (system.json: drawing, settings, engine and its files; no MDs, no runs); still working in " + here, "ok"); }
+  };
+  dlg.append(el("h3", {}, "Copy this project to another folder"),
+    el("div", { class: "hint" }, "Copied: the project's system.json, i.e. the drawing (states with their structures, arrows, order parameters, interfaces), the RETIS / infinit / SLURM settings and the engine with its files. The copy gets project colours of its own and is a project of its own (not part of a temperature series). Not copied: the state MDs (md/), the RETIS runs (transitions/, transitions_failed/, also outsourced ones), plots and everything else in the folder."),
+    el("label", { class: "f" }, "Folder of the copy (Tab completes; a folder that holds a project is refused, a missing one is made)", pathInput(inp, { shortcuts: [{ label: "next to this project", path: parent + "/" + nm + "_copy", final: true }] })), info,
+    el("div", { class: "row" }, el("label", {}, openIt, " open the copy"), el("label", {}, stay, " stay here")),
+    el("div", { class: "row", style: "justify-content:flex-end; margin-top:10px" }, el("button", { onclick: close }, "Cancel"), go));
+  ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov); inp.focus(); check();
+}
+$("#btn-copyto").onclick = () => copyProjectDialog();
 // colour theme: auto (follows the system, prefers-color-scheme) / light / dark (VS Code's "Dark Modern"); per user in
 // this browser (localStorage designer.theme), not per project. The button in the header goes auto → light → dark.
 // <html data-theme> carries it (set early by the script in <head>, so the page never flashes light).
@@ -3643,8 +3739,10 @@ applyTheme(true);
 function applyStaff() { const on = localStorage.getItem("designer.staff") !== "off"; $("#svg").classList.toggle("staff", on); $("#tool-staff").classList.toggle("on", on); }
 $("#tool-staff").onclick = () => { localStorage.setItem("designer.staff", localStorage.getItem("designer.staff") === "off" ? "on" : "off"); applyStaff(); };
 applyStaff();
-// work directory = <start folder>/<project name>: a new folder, or an existing one that is written into (Load opens its system.json)
+// a new drawing: its folder follows the project name (<start folder>/<name>) until it is saved; a saved project keeps
+// its folder whatever the name
 function projectFolder() {
+  if (SAVE_DIR) { workdirInfo(); return; }
   const wd = $("#workdir").value, sl = slug($("#sysname").value), root = projectParent || BASE;
   if (BASE && (!wd || wd === BASE || wd === autoWorkdir)) {
     autoWorkdir = sl ? root + "/" + sl : root;
