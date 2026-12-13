@@ -1140,6 +1140,85 @@ def api_adjust_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]
     return {"changes": changes}
 
 
+def api_outsource_temperatures(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    """Outsource / bring back the RETIS runs of several temperatures of the series of the open project at once.
+
+    Each temperature is a project of its own with its own transitions/, so this is outsource.py per member, as the
+    single-project dialog does it. ``action``: "outsource" (``target``: one folder for the series; each member goes
+    to <target>/<base project name>/<member folder name>, so they never collide) or "bring_back". ``dry``: the plan
+    only (where the runs are now, the member's target, what would move with sizes, blockers such as queued or running
+    jobs of that temperature), nothing moves. ``members``: the chosen member folders (None: all). Per temperature,
+    cold to warm: location, target, actions, blockers, submitted (what moved) and an error, if one came up: an error in
+    one temperature does not stop the others. The moves run under SUBMIT_LOCK (no submits meanwhile).
+    """
+    from infretis.tools.designer import outsource as O
+    from infretis.tools.designer import prefs
+    from infretis.tools.designer import temperature as TS
+
+    progress = progress or (lambda text: None)
+    action = body.get("action") or "outsource"
+    if action not in ("outsource", "bring_back"):
+        raise ValueError(f"action: outsource or bring_back, not {action!r}")
+    dry = bool(body.get("dry"))
+    wd = _workdir(gen.normalize(body["system"]), default_workdir)
+    base = TS.base_of(wd)
+    ms = TS.members(base)
+    if len(ms) < 2:
+        raise ValueError("this project is not part of a temperature series (add temperatures first)")
+    target = str(body.get("target") or "").strip()
+    if action == "outsource":
+        if not target:
+            raise ValueError("enter the folder the runs of the temperatures should move to")
+        if not os.path.isabs(os.path.expanduser(target)):
+            raise ValueError("enter an absolute path (starting with / or ~)")
+        target = os.path.abspath(os.path.expanduser(target))
+        if O._within(target, base):   # pylint: disable=protected-access
+            raise ValueError("the folder lies inside the project: choose a folder on another storage area")
+    chosen = body.get("members")
+    chosen = None if chosen is None else {os.path.realpath(x) for x in chosen}
+    out, moved_any = [], False
+    for m in ms:
+        mwd = m["workdir"]
+        if chosen is not None and os.path.realpath(mwd) not in chosen:
+            continue
+        label = f"T = {m['T']:g}"
+        ent: Dict[str, Any] = {"T": m["T"], "workdir": mwd, "name": m["name"], "open": os.path.realpath(mwd) == os.path.realpath(wd),
+                               "location": "", "target": None, "actions": [], "blockers": [], "submitted": [], "error": None}
+        try:
+            st = O.status(mwd)
+            ent["location"] = f"outsourced to {st['target']}" if st["outsourced"] else "in the project"
+            if action == "outsource":
+                dest = os.path.join(target, os.path.basename(base.rstrip(os.sep)), os.path.basename(mwd.rstrip(os.sep)))
+                ent["target"] = dest
+                pl = O.plan(mwd, dest, jobs_fn=O.running_jobs)
+                ent["blockers"] = [p for p in pl["problems"] if not p.startswith("the RETIS runs are outsourced already")]
+                ent["actions"] = [f"{mv['dir']}/: " + ("created empty" if mv["create"] else
+                                  f"{O._gb(mv.get('bytes', 0))}, {mv.get('entries', 0)} entries") + f" -> {mv['dst']}"   # pylint: disable=protected-access
+                                  for mv in pl["moves"]]
+                if not dry and ent["actions"] and not ent["blockers"]:
+                    with SUBMIT_LOCK:
+                        r = O.outsource(mwd, dest, lambda s, label=label: progress(f"{label}: {s}"), jobs_fn=O.running_jobs)
+                    ent["submitted"] = [f"{x['dir']}/ ({x['how']}) -> {os.path.join(r['target'], x['dir'])}" for x in r["moved"]]
+                    moved_any = True
+            elif st["outsourced"]:
+                links = [d for d in O.RUN_DIRS if os.path.islink(os.path.join(mwd, d))]
+                jobs = O._project_jobs(mwd, O.running_jobs)   # pylint: disable=protected-access
+                if jobs:
+                    ent["blockers"].append(f"{len(jobs)} SLURM job(s) of this temperature still queued or running ("
+                                           + ", ".join(j["job"] for j in jobs[:5]) + "): stop them or wait")
+                ent["actions"] = [f"{d}/ <- {os.path.realpath(os.path.join(mwd, d))}" for d in links]
+                if not dry and ent["actions"] and not ent["blockers"]:
+                    with SUBMIT_LOCK:
+                        r = O.bring_back(mwd, lambda s, label=label: progress(f"{label}: {s}"), jobs_fn=O.running_jobs)
+                    ent["submitted"] = [f"{x['dir']}/ ({x['how']}) <- {x['from']}" for x in r["moved"]]
+        except Exception as err:  # pylint: disable=broad-except
+            ent["error"] = str(err).split("\n")[0]
+        out.append(ent)
+    if moved_any:
+        prefs.set_setting("outsource_parent", target)   # the next suggestion: this folder, not <target>/<base>
+    return {"action": action, "dry": dry, "target": target or None, "members": out}
+
+
 def api_outsource_status(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """Where the RETIS runs of the project live, the space warning and the suggested folder of the dialog."""
     from infretis.tools.designer import outsource as O
@@ -1147,6 +1226,8 @@ def api_outsource_status(body: Dict[str, Any], default_workdir: str) -> Dict[str
     wd = _workdir(gen.normalize(body["system"]), default_workdir)
     out = O.status(wd)
     out["suggestion"] = O.suggestion(wd)
+    from infretis.tools.designer import prefs   # pylint: disable=import-outside-toplevel
+    out["last_parent"] = prefs.setting("outsource_parent")
     out["is_project"] = os.path.isfile(os.path.join(wd, "system.json"))
     return out
 
@@ -1761,6 +1842,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_analyse_all(body, self.workdir, progress), "analyse all")})
             elif self.path == "/api/adjust_run":
                 self._json(HTTPStatus.OK, api_adjust_run(body, self.workdir))
+            elif self.path == "/api/outsource_temperatures":
+                if body.get("async"):
+                    self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_outsource_temperatures(body, self.workdir, progress), "outsource temperatures")})
+                else:
+                    self._json(HTTPStatus.OK, api_outsource_temperatures(body, self.workdir))
             elif self.path == "/api/outsource_status":
                 self._json(HTTPStatus.OK, api_outsource_status(body, self.workdir))
             elif self.path == "/api/outsource_plan":

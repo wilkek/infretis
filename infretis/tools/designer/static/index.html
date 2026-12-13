@@ -1449,7 +1449,7 @@ function pathKey(ev) {
   if (ev.key === "Enter") {   // accepts the selected entry; the input's own Enter (Open, ...) then goes on with it
     const e = PATHPOP.sel >= 0 ? PATHPOP.items[PATHPOP.sel] : null;
     pathClose();
-    if (e) { pathSet(inp, pathOf(e)); inp.dispatchEvent(new Event("change", { bubbles: true })); }
+    if (e) { ev.preventDefault(); pathSet(inp, pathOf(e)); inp.dispatchEvent(new Event("change", { bubbles: true })); }   // defaultPrevented: an Enter that only took an entry
   }
 }
 // make a text input a path input; returns it wrapped with its hint (exists / will be created / not writable / is a
@@ -2198,6 +2198,50 @@ async function refreshOutsource() {
     w.hidden = false;
   } else w.hidden = true;
 }
+// outsource / bring back several temperatures of the series at once (server: api_outsource_temperatures). Each
+// temperature is a project of its own (its own transitions/), so each can also go alone (the dialog above). One target
+// folder for the series: each temperature goes to <folder>/<project>/<temperature folder>; a plan per temperature in
+// the selection dialog (where the runs are, the member's target, what would move, blockers), then the moves as a
+// background job, reported per temperature.
+function askFolder(title, note, shortcuts) {
+  return new Promise(res => {
+    const ov = el("div", { id: "overlay" }), done = v => { ov.remove(); pathClose(); res(v); };
+    const inp = el("input", { type: "text", size: 72, placeholder: "/path/on/a/larger/storage/area" });
+    const go = el("button", { class: "primary", onclick: () => { const v = inp.value.trim(); if (!v) { inp.focus(); return; } done(v); } }, "Next: choose the temperatures…");
+    inp.addEventListener("keydown", ev => { if (ev.key === "Enter" && !ev.defaultPrevented) go.onclick(); });
+    const dlg = el("div", { class: "dlg", style: "min-width:min(760px, 92vw)" });
+    dlg.append(el("h3", {}, title), el("div", { class: "hint" }, note), el("label", { class: "f" }, "Folder (Tab completes; the empty field offers your project space)", pathInput(inp, { shortcuts })),
+      el("div", { class: "row", style: "justify-content:flex-end; margin-top:10px" }, el("button", { onclick: () => done(null) }, "Cancel"), go));
+    ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) done(null); }; document.body.append(ov); inp.focus();
+  });
+}
+async function outsourceTemps(action) {
+  if (!needName()) return;
+  sync(); if (SAVE_DIR && saveSnap() !== LAST_SAVED) await autoSaveNow();
+  const out = action === "outsource", label = out ? "Outsource temperatures" : "Bring back temperatures";
+  const proj = TEMPS && TEMPS.base ? String(TEMPS.base).replace(/\/+$/, "").split("/").pop() : "<project>";
+  let target = null;
+  if (out) {
+    let st = {}; try { st = await api("/api/outsource_status", { system: sys }); } catch (e) { /* no suggestion then */ }
+    target = await askFolder("Outsource the RETIS runs of several temperatures", "One folder for the series: the transitions/ and transitions_failed/ of each temperature go to <folder>/" + proj + "/<temperature folder> (symlinks stay), so they never collide. Next: the plan per temperature, to choose from.",
+      st.last_parent ? [{ label: "last outsource folder", path: st.last_parent, final: true }] : []);
+    if (!target) return;
+  }
+  let plan; busy(true, "planning: " + label);
+  try { plan = await runJob("/api/outsource_temperatures", { system: sys, action, target, dry: true }, "planning"); } catch (e) { busy(false); log(label + ": " + e.message.split("\n")[0], "bad"); return; }
+  busy(false);
+  const rows = plan.members.map(m => { const can = m.actions.length > 0 && !m.blockers.length && !m.error;
+    return { m, enabled: can, checked: can, cls: m.error || m.blockers.length ? "bad" : can ? "" : "hint", details: m.actions,
+      text: m.error ? "error: " + m.error : (m.location || "") + (out && m.target ? " → " + m.target : "") + (m.blockers.length ? " — blocked: " + m.blockers.join("; ") : can ? "" : out ? " (nothing to move)" : " (nothing to bring back)") }; });
+  const chosen = await tempSelectDialog({ title: out ? "Outsource the runs of these temperatures to " + plan.target + "?" : "Bring the runs of these temperatures back?", rows, verb: out ? "Outsource" : "Bring back",
+    note: out ? "Only the RETIS runs move (transitions/, transitions_failed/); each temperature keeps symlinks to them. Nothing moves in a temperature with queued or running jobs." : "The runs come back into the folder of each temperature, the symlinks go. Not while a job of that temperature is queued or running." });
+  if (!chosen || !chosen.length) return;
+  let r; busy(true, label);
+  try { r = await runJob("/api/outsource_temperatures", { system: sys, action, target, dry: false, members: chosen }, label); } catch (e) { busy(false); log(label + ": " + e.message.split("\n")[0], "bad"); return; }
+  busy(false);
+  log(label + ":\n" + r.members.map(m => "T = " + m.T + ": " + (m.error ? "ERROR " + m.error : m.submitted.length ? m.submitted.join("; ") : "nothing moved" + (m.blockers.length ? " — " + m.blockers.join("; ") : ""))).join("\n"), r.members.some(m => m.error) ? "bad" : "ok");
+  await refreshAll(); refreshOutsource();
+}
 async function outsourceDialog() {
   if (!needName()) return; sync();
   let st; try { st = await api("/api/outsource_status", { system: sys }); } catch (e) { log(e.message, "bad"); return; }
@@ -2206,6 +2250,9 @@ async function outsourceDialog() {
   const dlg = el("div", { class: "dlg", style: "min-width:min(760px, 92vw)" });
   dlg.append(el("h3", {}, "Outsource the RETIS runs"),
     el("div", { class: "hint" }, "Only the RETIS runs move: transitions/ and transitions_failed/ (runs put aside by 'Start anew' land there, so it moves along and such moves stay quick). The project folder, system.json, the states and the state MDs (md/) stay where they are. The runs stay reachable through symlinks in the project, so their paths do not change. Not while a job of the project is queued or running; the copy is checked before the original is deleted."));
+  const tms = (TEMPS && TEMPS.members) || [];
+  if (tms.length > 1) dlg.append(el("div", { class: "row" }, el("span", { class: "hint" }, "Temperature series: this dialog moves the runs of this temperature (T = " + ((tms.find(m => m.open) || {}).T ?? "?") + ") only."),
+    el("button", { onclick: () => { close(); outsourceTemps("outsource"); } }, "Outsource several temperatures…"), el("button", { onclick: () => { close(); outsourceTemps("bring_back"); } }, "Bring back several temperatures…")));
   if (st.outsourced) {
     const back = el("button", { onclick: async () => {
       if (!confirm("Bring the RETIS runs back from " + st.target + " into the project folder?")) return;
@@ -2641,6 +2688,8 @@ async function tempsDialog() {
       wsel.onchange = () => { wgo.textContent = { restart: "Restart in all temperatures…", stop: "Stop in all temperatures…" }[wsel.value] || "Run all temperatures…"; };
       dlg.append(el("h3", {}, "Run"), el("div", { class: "row" }, wsel, wgo,
         el("span", { class: "hint" }, "in the temperatures you pick: what the project's own button does (Run: Generate first where never generated); a plan comes first"))); }
+    if (t.members.length > 1) dlg.append(el("h3", {}, "Storage"), el("div", { class: "row" }, el("button", { onclick: () => { close(); outsourceTemps("outsource"); } }, "Outsource…"), el("button", { onclick: () => { close(); outsourceTemps("bring_back"); } }, "Bring back…"),
+      el("span", { class: "hint" }, "the RETIS runs of the temperatures you pick to another storage area (one folder for the series), or back")));
     dlg.append(tempPaletteChooser(() => { close(); tempsDialog(); }));
     dlg.append(el("h3", {}, "Add temperatures"), el("div", { class: "row" }, inp, add), el("div", { class: "hint" }, "Temperatures in the engine's unit (" + (t.T_unit || "") + "). Edits of the drawing later are not copied to existing temperatures."));
   }

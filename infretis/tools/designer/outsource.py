@@ -22,6 +22,7 @@ server's working directory is inside a moved folder, it changes into the new pla
 from __future__ import annotations
 
 import errno
+import glob
 import os
 import re
 import shutil
@@ -125,14 +126,18 @@ def running_jobs(path: str) -> List[Dict[str, str]]:
 
 
 def _project_jobs(project: str, jobs_fn) -> List[Dict[str, str]]:
-    """Jobs in the project and in the real places of its (possibly already outsourced) run folders."""
+    """Jobs in the project and in the real places of its (possibly already outsourced) run folders. Jobs inside the
+    projects nested in it (the temperatures/<T> members of a temperature series, projects of their own with their own
+    runs) are theirs: they do not hold up the runs of this one."""
     seen, out = set(), []
+    nested = [os.path.dirname(f) for f in glob.glob(os.path.join(_abs(project), "temperatures", "*", "system.json"))]
     places = [project] + [os.path.join(project, d) for d in RUN_DIRS if os.path.islink(os.path.join(project, d))]
     for p in places:
         for j in jobs_fn(p):
-            if j["job"] not in seen:
-                seen.add(j["job"])
-                out.append(j)
+            if j["job"] in seen or (p == project and j.get("workdir") and any(_within(j["workdir"], n) for n in nested)):
+                continue
+            seen.add(j["job"])
+            out.append(j)
     return out
 
 
@@ -154,11 +159,20 @@ def status(project: str) -> Dict[str, Any]:
 
 
 def suggestion(project: str) -> str:
-    """Pre-filled path of the dialog: ``<parent used last time>/<project name>``, '' the first time."""
+    """Suggested folder of the dialog: ``<parent used last time>/<project name>``, '' the first time. In a temperature
+    series ``<parent>/<base project name>/<member folder>`` (the layout of "several temperatures": no collisions)."""
     from . import prefs
 
     parent = prefs.setting("outsource_parent")
-    return os.path.join(parent, os.path.basename(_abs(project))) if parent else ""
+    if not parent:
+        return ""
+    project = _abs(project)
+    up = os.path.dirname(project)
+    if os.path.basename(up) == "temperatures" and os.path.isfile(os.path.join(os.path.dirname(up), "system.json")):
+        return os.path.join(parent, os.path.basename(os.path.dirname(up)), os.path.basename(project))
+    if glob.glob(os.path.join(project, "temperatures", "*", "system.json")):
+        return os.path.join(parent, os.path.basename(project), os.path.basename(project))
+    return os.path.join(parent, os.path.basename(project))
 
 
 # ------------------------------------------------------------------ plan

@@ -778,6 +778,66 @@ def test_complete_path_api_shortcuts(tmp_path, monkeypatch):
     assert [(e["name"], e["is_project"]) for e in r["entries"]] == [("proj", True)] and "shortcuts" not in r
 
 
+def test_outsource_temperatures(tmp_path, monkeypatch):
+    from infretis.tools.designer import outsource as O
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+
+    monkeypatch.setenv("INFRETISSIMO_PREFS", str(tmp_path / "prefs"))
+    base = _ts_project(tmp_path)
+    m09, m11 = [m["workdir"] for m in TS.add_members(base, [0.09, 0.11])]
+    for wd in (base, m09, m11):
+        os.makedirs(os.path.join(wd, "transitions", "A_to_B"))
+        with open(os.path.join(wd, "transitions", "A_to_B", "restart.toml"), "w", encoding="utf-8") as fh:
+            fh.write(wd)
+    busy = {"job": "77", "name": "x", "state": "RUNNING", "workdir": os.path.join(m11, "transitions", "A_to_B")}
+    # a job of T = 0.11 blocks that temperature only (the base project holds the members' folders: not its job)
+    monkeypatch.setattr(O, "running_jobs", lambda p: [busy] if O._within(busy["workdir"], p) else [])
+    space = tmp_path / "space"
+    open_sys = TS._load(base)
+    plan = S.api_outsource_temperatures({"system": open_sys, "action": "outsource", "target": str(space), "dry": True}, base)
+    by_T = {m["T"]: m for m in plan["members"]}
+    assert [m["T"] for m in plan["members"]] == [0.09, 0.1, 0.11]
+    assert by_T[0.09]["target"] == str(space / "proj" / "T0.09") and by_T[0.1]["target"] == str(space / "proj" / "proj")
+    assert by_T[0.1]["location"] == "in the project" and not by_T[0.1]["blockers"] and by_T[0.1]["actions"][0].startswith("transitions/: ")
+    assert any("SLURM job" in b for b in by_T[0.11]["blockers"])
+    assert not space.exists() and not os.path.islink(os.path.join(base, "transitions"))       # a dry plan moves nothing
+    # two of three; one error does not stop the other
+    real = O.outsource
+
+    def outsource(project, target, *a, **k):
+        if project == m09 and os.environ.get("FAIL_T009"):
+            raise RuntimeError("disk on fire")
+        return real(project, target, *a, **k)
+
+    monkeypatch.setattr(O, "outsource", outsource)
+    monkeypatch.setenv("FAIL_T009", "1")
+    r = S.api_outsource_temperatures({"system": open_sys, "action": "outsource", "target": str(space), "members": [base, m09]}, base)
+    by_T = {m["T"]: m for m in r["members"]}
+    assert "disk on fire" in by_T[0.09]["error"] and by_T[0.1]["submitted"] and not by_T[0.1]["error"]
+    monkeypatch.delenv("FAIL_T009")
+    r = S.api_outsource_temperatures({"system": open_sys, "action": "outsource", "target": str(space), "members": [m09]}, base)
+    assert r["members"][0]["submitted"] and not r["members"][0]["error"]
+    for wd, sub in ((base, "proj"), (m09, "T0.09")):
+        link = os.path.join(wd, "transitions")
+        assert os.path.islink(link) and os.path.realpath(link) == str(space / "proj" / sub / "transitions")
+        assert os.path.islink(os.path.join(wd, "transitions_failed"))
+        with open(os.path.join(link, "A_to_B", "restart.toml"), encoding="utf-8") as fh:
+            assert fh.read() == wd
+    assert not os.path.islink(os.path.join(m11, "transitions"))                                   # the third: untouched
+    assert O.suggestion(m11) == os.path.join(str(space), "proj", "T0.11")                       # the series layout
+    # bring back: the outsourced ones are offered; one of them comes back
+    plan = S.api_outsource_temperatures({"system": open_sys, "action": "bring_back", "dry": True}, base)
+    by_T = {m["T"]: m for m in plan["members"]}
+    assert by_T[0.09]["location"].startswith("outsourced to ") and by_T[0.09]["actions"] and not by_T[0.11]["actions"]
+    r = S.api_outsource_temperatures({"system": open_sys, "action": "bring_back", "members": [m09]}, base)
+    assert r["members"][0]["submitted"] and not r["members"][0]["error"]
+    assert not os.path.islink(os.path.join(m09, "transitions")) and os.path.isfile(os.path.join(m09, "transitions", "A_to_B", "restart.toml"))
+    assert os.path.islink(os.path.join(base, "transitions")) and not os.path.islink(os.path.join(m11, "transitions"))
+    with pytest.raises(ValueError):
+        S.api_outsource_temperatures({"system": open_sys, "action": "outsource", "target": os.path.join(base, "inside")}, base)
+
+
 def test_temperature_kelvin_units(tmp_path):
     from infretis.tools.designer import temperature as TS
 
