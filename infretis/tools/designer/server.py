@@ -1196,6 +1196,21 @@ def api_stop_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     return {"job": active["job"], "message": f"job {active['job']} ({active['state'].lower()}) cancelled"}
 
 
+def api_complete_path(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Folder completion of the path inputs (pathcomplete.py): ``path`` as typed, ``dirs_only`` (default true),
+    ``limit``, ``base`` (the open project: relative paths start there, else in the start folder) and ``shortcuts``
+    (also the shortcuts of an empty input: home, the open project, the start folder, project spaces, recent ones)."""
+    from infretis.tools.designer import pathcomplete as PC
+
+    base = str(body.get("base") or "")
+    base = base if base and os.path.isabs(base) and os.path.isdir(base) else default_workdir
+    out = PC.complete(str(body.get("path") or ""), base, dirs_only=body.get("dirs_only", True) is not False,
+                      limit=int(body.get("limit") or PC.LIMIT))
+    if body.get("shortcuts"):
+        out["shortcuts"] = PC.shortcuts(base if os.path.isfile(os.path.join(base, "system.json")) else "", default_workdir)
+    return out
+
+
 def api_stop_all(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """scancel every queued or running job of this project: the state MDs (md/*) and the runs (transitions/*).
 
@@ -1758,6 +1773,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, api_stop_run(body, self.workdir))
             elif self.path == "/api/regenerate":
                 self._json(HTTPStatus.OK, api_regenerate(body, self.workdir))
+            elif self.path == "/api/complete_path":
+                self._json(HTTPStatus.OK, api_complete_path(body, self.workdir))
             elif self.path == "/api/stop_all":
                 self._json(HTTPStatus.OK, api_stop_all(body, self.workdir))
             elif self.path == "/api/restart_all":

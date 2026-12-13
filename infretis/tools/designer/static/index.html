@@ -341,6 +341,18 @@
   .runmenu { position:fixed; z-index:70; min-width:320px; }
   .runmenu button { white-space:normal; }
   .tempsel tr.off td { opacity:.55; }
+  .pathpop { position:fixed; z-index:80; max-height:min(360px, 50vh); max-width:calc(100vw - 8px); overflow:auto; background:#fff; border:1px solid var(--line); border-radius:8px; box-shadow:0 8px 24px #0003; padding:3px 0; font-size:13px; }
+  .pathpop .pp-head { padding:3px 10px; color:var(--muted); font:11.5px ui-monospace, monospace; border-bottom:1px solid var(--line); margin-bottom:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pathpop .pp-item { display:flex; gap:8px; align-items:center; padding:2px 10px; cursor:pointer; white-space:nowrap; }
+  .pathpop .pp-item:hover { background:#f1f5f9; } .pathpop .pp-item.sel { background:#dbeafe; }
+  .pathpop .pp-name { font:12.5px ui-monospace, monospace; }
+  .pathpop .pp-badge { font-size:10.5px; padding:0 6px; border-radius:8px; background:#eef2f7; color:var(--muted); } .pathpop .pp-badge.proj { background:#dcfce7; color:#166534; }
+  .pathpop .pp-link { color:var(--muted); }
+  .pathpop .pp-chips { display:flex; flex-wrap:wrap; gap:4px; padding:4px 8px; border-bottom:1px solid var(--line); } .pathpop .pp-chip { font-size:11px; padding:1px 7px; border-radius:9px; border:1px solid var(--line); cursor:pointer; }
+  .pathpop .pp-more, .pathpop .pp-none, .pathpop .pp-err { padding:3px 10px; font-size:12px; }
+  .pathwrap { display:inline-flex; align-items:center; gap:6px; max-width:100%; }
+  .pathhint { display:inline-block; width:10em; font-size:11.5px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .pathhint.ok { color:#15803d; } .pathhint.bad { color:#b91c1c; } .pathhint.new { color:#a16207; }
   .tempsel .diffs { font:11.5px ui-monospace, monospace; white-space:pre-wrap; color:var(--muted); margin-top:2px; }
   .edge path { stroke-width:2.2; }
   .edge text { font-size:12.5px; paint-order:stroke; stroke:#fafbfd; stroke-width:4px; stroke-linejoin:round; }
@@ -1335,6 +1347,134 @@ function slug(n) { return n.trim().replace(/[^\w.-]+/g, "_"); }
 let autoWorkdir = null, wdTimer = null, projectParent = null;   // projectParent: where a project name makes its folder (the start folder, or the parent of a folder opened by double-click)
 $("#sysname").addEventListener("input", projectFolder);
 $("#workdir").addEventListener("input", workdirInfo);
+// ---------- path inputs: folder completion like VS Code's "Open Folder" quick input (server: /api/complete_path).
+// Typing lists the folder part of the path, filtered by its last part; ↑/↓ select, Tab or → complete (the selected
+// entry, else the common prefix of the entries; a folder gets its "/" and is listed at once), Enter accepts, Esc
+// closes; "/" after a folder descends, Backspace over a "/" goes up. Focus on an empty input: shortcuts (home, the
+// open project, the start folder, the project spaces, recent projects); with a path: the same as chips on top.
+// One popup for all inputs, fixed-positioned (no layout shift, also in dialogs); requests debounced, stale ones dropped.
+const PATHPOP = { inp: null, items: [], sel: -1, seq: 0, timer: null, res: null, quiet: false };
+function pathPopEl() { let p = $("#pathpop"); if (!p) { p = el("div", { id: "pathpop", class: "pathpop" }); p.hidden = true; document.body.append(p); } return p; }
+function pathBase() { return SAVE_DIR || ($("#workdir") && $("#workdir").value) || BASE || ""; }
+function pathClose() { clearTimeout(PATHPOP.timer); PATHPOP.seq++; const p = $("#pathpop"); if (p) p.hidden = true; PATHPOP.items = []; PATHPOP.sel = -1; PATHPOP.inp = null; }
+function pathOpen() { const p = $("#pathpop"); return !!p && !p.hidden; }
+// what was typed -> the folder part the server lists and the part that filters it (as pathcomplete.complete splits it)
+function pathSplit(path) { let t = path.trim(); if (t === "~" || /^\$\{?\w+\}?$/.test(t)) t += "/"; const k = t.lastIndexOf("/"); return k >= 0 ? [t.slice(0, k + 1), t.slice(k + 1)] : ["", t]; }
+// answers seen before, shown at once while the fresh one is fetched: the exact query, else the whole folder filtered here
+const PATHCACHE = new Map();
+function pathCacheKey(inp, path, sc) { return [pathBase(), inp.dataset.pathFiles ? "f" : "d", sc ? "s" : "", path].join("\u0000"); }
+function pathCached(inp, path, sc) {
+  const hit = PATHCACHE.get(pathCacheKey(inp, path, sc)); if (hit) return hit;
+  const [dir, pre] = pathSplit(path), whole = PATHCACHE.get(pathCacheKey(inp, dir, false));
+  if (!dir || !whole || whole.more || whole.partial || whole.error) return null;
+  const lo = pre.toLowerCase(), ents = whole.entries.filter(e => (!e.name.startsWith(".") || pre.startsWith(".")));
+  const first = ents.filter(e => e.name.toLowerCase().startsWith(lo)), then = lo ? ents.filter(e => !e.name.toLowerCase().startsWith(lo) && e.name.toLowerCase().includes(lo)) : [];
+  return Object.assign({}, whole, { prefix: pre, entries: first.concat(then), status: "", text: "", cached: true });
+}
+function pathQuery(inp, now, withShortcuts) {
+  clearTimeout(PATHPOP.timer);
+  const run = async () => {
+    const seq = ++PATHPOP.seq, path = inp.value, empty = !path.trim(), sc = empty || !!withShortcuts;
+    const quick = pathCached(inp, path, sc); if (quick) pathShow(inp, quick, empty);
+    let r; try { r = await api("/api/complete_path", { path, base: pathBase(), dirs_only: !inp.dataset.pathFiles, limit: 200, shortcuts: sc }); }
+    catch (e) { if (seq === PATHPOP.seq && !quick) pathClose(); return; }   // e.g. a server without completion yet: no popup
+    if (PATHCACHE.size > 300) PATHCACHE.clear();
+    PATHCACHE.set(pathCacheKey(inp, path, sc), r);
+    if (seq !== PATHPOP.seq || inp.value !== path) return;     // a newer request, or the input changed meanwhile: stale
+    const keep = quick && PATHPOP.inp === inp ? PATHPOP.sel : -1;
+    pathShow(inp, r, empty); if (keep >= 0 && keep < PATHPOP.items.length) { PATHPOP.sel = keep; pathMark(); }
+  };
+  if (now) return run();
+  // typing: what is known shows at once, the server is asked after a short pause
+  const quick = pathCached(inp, inp.value, !inp.value.trim()); if (quick) pathShow(inp, quick, !inp.value.trim());
+  PATHPOP.timer = setTimeout(run, 120);
+}
+function pathHint(inp, r) {
+  const h = inp._pathHint; if (!h || (r && r.cached)) return;
+  const st = r && inp.value.trim() ? r.status || "" : "";
+  h.textContent = st ? r.text : ""; h.title = st ? r.text : "";
+  h.className = "pathhint" + (st === "project" || st === "exists" ? " ok" : st === "new" ? " new" : st ? " bad" : "");
+}
+function pathShow(inp, r, empty) {
+  PATHPOP.inp = inp; PATHPOP.res = r; PATHPOP.sel = -1;
+  const scs = (inp._pathExtra || []).concat(r.shortcuts || []);
+  PATHPOP.items = empty ? scs.map(s => ({ shortcut: true, name: s.path, label: s.label, dir: true, final: !!s.final })) : (r.entries || []);
+  pathHint(inp, empty ? null : r);
+  const p = pathPopEl(); p.innerHTML = "";
+  if (!empty && (r.shortcuts || []).length) p.append(el("div", { class: "pp-chips" }, ...scs.map(s => { const c = el("span", { class: "pp-chip", title: s.path }, s.label); c.onmousedown = ev => { ev.preventDefault(); pathSet(inp, s.path.replace(/\/$/, "") + (s.final ? "" : "/")); pathQuery(inp, true); }; return c; })));
+  p.append(el("div", { class: "pp-head" }, empty ? "go to" : r.folder || ""));
+  if (r.error) p.append(el("div", { class: "pp-err bad" }, r.error));
+  PATHPOP.items.forEach((it, i) => {
+    const row = el("div", { class: "pp-item" }, el("span", { class: "pp-ic" }, it.dir ? "📁" : "📄"), el("span", { class: "pp-name" }, it.shortcut ? it.name : it.name + (it.dir ? "/" : "")),
+      it.shortcut ? el("span", { class: "pp-badge" }, it.label) : "", it.is_project ? el("span", { class: "pp-badge proj", title: "holds a system.json" }, "project") : "", it.link ? el("span", { class: "pp-link", title: "symbolic link" }, "↪") : "");
+    row.onmousedown = ev => { ev.preventDefault(); PATHPOP.sel = i; pathComplete(inp); };
+    p.append(row);
+  });
+  if (!empty && !PATHPOP.items.length && !r.error) p.append(el("div", { class: "pp-none hint" }, r.prefix ? "no matching folder: “" + r.prefix + "” would be a new one" : "no subfolders"));
+  if (r.more) p.append(el("div", { class: "pp-more hint" }, "… " + r.more + " more: type to narrow"));
+  if (r.partial) p.append(el("div", { class: "pp-more hint" }, "slow folder: the first entries only"));
+  if (!PATHPOP.items.length && !r.error && empty) { p.hidden = true; return; }
+  p.hidden = false; pathPlace();
+}
+// under its input (fixed: above dialogs, no layout shift); again when a dialog or the page scrolls
+function pathPlace() { const p = $("#pathpop"), inp = PATHPOP.inp; if (!p || p.hidden || !inp) return; const b = inp.getBoundingClientRect();
+  p.style.left = Math.max(4, Math.min(b.left, window.innerWidth - 300)) + "px"; p.style.top = (b.bottom + 2) + "px"; p.style.minWidth = Math.max(280, b.width) + "px"; }
+function pathMark() { const p = $("#pathpop"); if (!p) return; p.querySelectorAll(".pp-item").forEach((x, i) => x.classList.toggle("sel", i === PATHPOP.sel)); const s = p.querySelector(".pp-item.sel"); if (s && s.scrollIntoView) s.scrollIntoView({ block: "nearest" }); }
+function pathSet(inp, v) { inp.value = v; PATHPOP.quiet = true; inp.dispatchEvent(new Event("input", { bubbles: true })); PATHPOP.quiet = false; try { inp.setSelectionRange(v.length, v.length); } catch (e) { /* not a text input */ } }
+function pathOf(e) { const r = PATHPOP.res || {}; return e.shortcut ? e.name.replace(/\/$/, "") : (r.typed_dir || "") + e.name; }
+// Tab / →: the selected entry (a folder with its "/", listed at once), else the common prefix of the entries, else
+// the only entry; nothing to complete: the first entry is selected (the next Tab takes it)
+function pathComplete(inp) {
+  const it = PATHPOP.items, r = PATHPOP.res || {};
+  if (!it.length) return false;
+  const e = PATHPOP.sel >= 0 ? it[PATHPOP.sel] : it.length === 1 ? it[0] : null;
+  if (e) { pathSet(inp, pathOf(e) + (e.dir && !e.final ? "/" : "")); pathQuery(inp, true); return true; }
+  const pre = r.prefix || "", names = it.filter(x => x.name.toLowerCase().startsWith(pre.toLowerCase())).map(x => x.name);
+  let lcp = names.length === it.length ? names[0] : "";
+  names.forEach(n => { let k = 0; while (k < lcp.length && k < n.length && lcp[k].toLowerCase() === n[k].toLowerCase()) k++; lcp = lcp.slice(0, k); });
+  if (lcp.length > pre.length) { pathSet(inp, (r.typed_dir || "") + lcp); pathQuery(inp, true); return true; }
+  PATHPOP.sel = 0; pathMark(); return true;
+}
+function pathKey(ev) {
+  const inp = ev.currentTarget, open = PATHPOP.inp === inp && pathOpen();
+  if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+    ev.preventDefault();
+    if (!open) { pathQuery(inp, true); return; }
+    const n = PATHPOP.items.length; if (!n) return;
+    PATHPOP.sel = ev.key === "ArrowDown" ? (PATHPOP.sel + 1) % n : PATHPOP.sel <= 0 ? n - 1 : PATHPOP.sel - 1; pathMark(); return;
+  }
+  if (!open) return;
+  if ((ev.key === "Tab" && !ev.shiftKey) || (ev.key === "ArrowRight" && inp.selectionStart === inp.value.length)) { if (pathComplete(inp)) ev.preventDefault(); return; }
+  if (ev.key === "Escape") { pathClose(); ev.preventDefault(); ev.stopPropagation(); return; }
+  if (ev.key === "Enter") {   // accepts the selected entry; the input's own Enter (Open, ...) then goes on with it
+    const e = PATHPOP.sel >= 0 ? PATHPOP.items[PATHPOP.sel] : null;
+    pathClose();
+    if (e) { pathSet(inp, pathOf(e)); inp.dispatchEvent(new Event("change", { bubbles: true })); }
+  }
+}
+// make a text input a path input; returns it wrapped with its hint (exists / will be created / not writable / is a
+// project), unless o.hint === false. o.files: files too, not only folders; o.shortcuts:
+// [{label, path, final}] offered first (final: the path itself, e.g. the suggested outsource target; else a folder).
+function pathInput(inp, o = {}) {
+  if (!inp || inp.dataset.pathc) return inp;
+  inp.dataset.pathc = "1"; inp.setAttribute("autocomplete", "off"); inp.setAttribute("autocapitalize", "off"); inp.setAttribute("autocorrect", "off"); inp.spellcheck = false;   // no browser suggestions competing with the popup
+  inp._pathExtra = (o.shortcuts || []).filter(s => s && s.path);
+  if (o.files) inp.dataset.pathFiles = "1";
+  inp.addEventListener("keydown", pathKey, true);
+  inp.addEventListener("input", () => { if (!PATHPOP.quiet) pathQuery(inp); });
+  inp.addEventListener("focus", () => pathQuery(inp, true, true));
+  inp.addEventListener("blur", () => setTimeout(() => { if (PATHPOP.inp === inp && document.activeElement !== inp) pathClose(); }, 150));
+  if (o.hint === false) return inp;
+  const h = el("span", { class: "pathhint" }); inp._pathHint = h;
+  if (inp.parentNode) { inp.after(h); return inp; }
+  return el("span", { class: "pathwrap" }, inp, h);
+}
+// any other text input that asks for a path (data-path, or a placeholder that starts with / or ~) gets it on focus
+document.addEventListener("focusin", ev => { const t = ev.target;
+  if (t && t.tagName === "INPUT" && (t.type || "text") === "text" && !t.dataset.pathc && (t.dataset.path !== undefined || /^[/~]/.test(t.placeholder || ""))) { pathInput(t); pathQuery(t, true, true); } });
+window.addEventListener("resize", pathPlace);
+document.addEventListener("scroll", pathPlace, true);
+pathInput($("#workdir"), { hint: false });   // its hint is the line under the header (workdirInfo)
 function workdirInfo() {
   clearTimeout(wdTimer);
   wdTimer = setTimeout(async () => {
@@ -2078,7 +2218,7 @@ async function outsourceDialog() {
     dlg.append(el("div", { class: "row" }, el("button", { onclick: close }, "Close")));
     ov.append(dlg); ov.onclick = (e) => { if (e.target === ov) close(); }; document.body.append(ov); return;
   }
-  const inp = el("input", { type: "text", size: 72, value: st.suggestion || "", placeholder: "/path/on/a/larger/storage/area/" + (sys.name || "project") });
+  const inp = el("input", { type: "text", size: 72, value: "", placeholder: st.suggestion ? "e.g. " + st.suggestion : "/path/on/a/larger/storage/area/" + (sys.name || "project") });   // the suggestion is the first entry of the list, not a guess typed in
   const info = el("div", {}), go = el("button", { class: "primary" }, "Outsource");
   go.disabled = true;
   let timer = null, last = null;
@@ -2105,7 +2245,7 @@ async function outsourceDialog() {
     catch (e) { log(e.message, "bad"); }
     busy(false); await refreshAll();
   };
-  dlg.append(el("label", { class: "f" }, "Move the runs to this folder (absolute path; ~ allowed; created if missing)", inp), info,
+  dlg.append(el("label", { class: "f" }, "Move the runs to this folder (absolute path; ~ allowed; created if missing; Tab completes, the empty field offers your project space)", pathInput(inp, { shortcuts: [{ label: "suggested", path: st.suggestion, final: true }] })), info,
     el("div", { class: "row" }, go, el("button", { onclick: close }, "Cancel")));
   ov.append(dlg); ov.onclick = (e) => { if (e.target === ov) close(); }; document.body.append(ov);
   inp.focus(); check();
@@ -3304,13 +3444,13 @@ async function showHome(reason) {
   const nm = el("input", { type: "text", size: 26, placeholder: "project name" }), fd = el("input", { type: "text", size: 52, value: h.base });
   const make = el("button", { class: "primary", onclick: () => { const n = nm.value.trim(); if (!n) { nm.focus(); return; } close(); newProject(n, fd.value.trim() || h.base); } }, "Create");
   nm.onkeydown = ev => { if (ev.key === "Enter") make.onclick(); };
-  dlg.append(el("h3", {}, "New project"), el("div", { class: "row" }, nm, el("span", { class: "hint" }, "in"), fd, make),
+  dlg.append(el("h3", {}, "New project"), el("div", { class: "row" }, nm, el("span", { class: "hint" }, "in"), pathInput(fd), make),
     el("div", { class: "hint" }, "Its folder is <folder>/<name>; it is made at once, and everything is saved there by itself."));
   // open any folder
   const op = el("input", { type: "text", size: 72, placeholder: "/path/to/a/project/folder" });
   const go = el("button", { onclick: async () => { const p = op.value.trim(); if (!p) { op.focus(); return; } close(); await openRecent(p); } }, "Open");
   op.onkeydown = ev => { if (ev.key === "Enter") go.onclick(); };
-  dlg.append(el("h3", {}, "Open a folder"), el("div", { class: "row" }, op, go), el("div", { class: "hint" }, "Or double-click a folder in the file browser on the left."));
+  dlg.append(el("h3", {}, "Open a folder"), el("div", { class: "row" }, pathInput(op), go), el("div", { class: "hint" }, "Or double-click a folder in the file browser on the left."));
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
 $("#btn-home").onclick = () => showHome();

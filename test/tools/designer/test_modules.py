@@ -712,6 +712,72 @@ def test_restart_all_temperatures(tmp_path, monkeypatch):
     assert "proj/transitions/free_to_bound" not in calls
 
 
+def test_complete_path(tmp_path, monkeypatch):
+    from infretis.tools.designer import pathcomplete as PC
+
+    a = tmp_path / "a"
+    for d in ("Alpha", "alps", "beta", ".hidden", "run2", "run10", "xal"):
+        (a / d).mkdir(parents=True)
+    (a / "alps" / "system.json").write_text("{}")
+    (a / "file.txt").write_text("x")
+    (a / "falcon.txt").write_text("x")
+    os.symlink(str(a / "Alpha"), str(a / "al_link"))
+    r = PC.complete(str(a) + "/al", str(tmp_path))
+    names = [e["name"] for e in r["entries"]]
+    assert names == ["al_link", "Alpha", "alps", "xal"]                   # prefix matches (any case) first, then substring
+    assert r["folder"] == str(a) and r["typed_dir"] == str(a) + "/" and r["prefix"] == "al" and not r["error"]
+    by = {e["name"]: e for e in r["entries"]}
+    assert by["alps"]["is_project"] and not by["Alpha"]["is_project"] and by["al_link"]["link"] and by["al_link"]["dir"]
+    assert [e["name"] for e in PC.complete(str(a) + "/f", str(tmp_path))["entries"]] == []            # folders only
+    assert [e["name"] for e in PC.complete(str(a) + "/f", str(tmp_path), dirs_only=False)["entries"]] == ["falcon.txt", "file.txt"]
+    assert ".hidden" not in [e["name"] for e in PC.complete(str(a) + "/", str(tmp_path))["entries"]]
+    assert [e["name"] for e in PC.complete(str(a) + "/.", str(tmp_path))["entries"]] == [".hidden"]
+    assert [e["name"] for e in PC.complete(str(a) + "/run", str(tmp_path))["entries"]] == ["run2", "run10"]   # natural order
+    capped = PC.complete(str(a) + "/", str(tmp_path), limit=3)
+    assert len(capped["entries"]) == 3 and capped["more"] == 4
+    # ~ and $VARS, relative paths from the base
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("DEMO_SPACE", str(a))
+    r = PC.complete("~/a/be", "/nonexistent")
+    assert r["folder"] == str(a) and [e["name"] for e in r["entries"]] == ["beta"] and r["typed_dir"] == "~/a/"
+    assert [e["name"] for e in PC.complete("~", "/")["entries"]] == ["a"] and PC.complete("~", "/")["typed_dir"] == "~/"
+    assert [e["name"] for e in PC.complete("$DEMO_SPACE/be", "/")["entries"]] == ["beta"]
+    assert [e["name"] for e in PC.complete("a/xa", str(tmp_path))["entries"]] == ["xal"]
+    # a folder that does not exist; the status of the whole path
+    r = PC.complete(str(tmp_path / "nope" / "x"), str(tmp_path))
+    assert r["entries"] == [] and "no such folder" in r["error"] and r["status"] == "new" and r["text"] == "will be created"
+    assert PC.complete(str(a / "alps"), str(tmp_path))["status"] == "project"
+    assert PC.complete(str(a / "beta"), str(tmp_path))["text"] == "exists"
+    assert PC.complete(str(a / "file.txt"), str(tmp_path))["status"] == "file"
+
+
+def test_complete_path_api_shortcuts(tmp_path, monkeypatch):
+    import getpass
+
+    from infretis.tools.designer import pathcomplete as PC
+    from infretis.tools.designer import server as S
+
+    monkeypatch.setenv("INFRETISSIMO_PREFS", str(tmp_path / "prefs"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for v in PC.PROJECT_VARS:
+        monkeypatch.delenv(v, raising=False)
+    (tmp_path / "home").mkdir()
+    roots = tmp_path / "projroot"
+    (roots / f"phys-{getpass.getuser()}").mkdir(parents=True)
+    (roots / "someone-else").mkdir()
+    monkeypatch.setattr(PC, "PROJECT_ROOTS", (str(roots),))
+    start = tmp_path / "start"
+    (start / "proj").mkdir(parents=True)
+    (start / "proj" / "system.json").write_text("{}")
+    r = S.api_complete_path({"path": "", "base": str(start / "proj"), "shortcuts": True}, str(start))
+    sc = {s["label"]: s["path"] for s in r["shortcuts"]}
+    assert sc["~ home"] == str(tmp_path / "home") and sc["open project"] == str(start / "proj") and sc["start folder"] == str(start)
+    assert sc["project space"] == str(roots / f"phys-{getpass.getuser()}") and "someone-else" not in str(r["shortcuts"])
+    assert [e["name"] for e in r["entries"]] == []                    # empty path: the open project's folder, no subfolders
+    r = S.api_complete_path({"path": "pr", "base": "/does/not/exist"}, str(start))      # relative: from the start folder
+    assert [(e["name"], e["is_project"]) for e in r["entries"]] == [("proj", True)] and "shortcuts" not in r
+
+
 def test_temperature_kelvin_units(tmp_path):
     from infretis.tools.designer import temperature as TS
 
