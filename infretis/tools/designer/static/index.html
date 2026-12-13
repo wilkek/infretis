@@ -2752,6 +2752,19 @@ function troubleCards(v, pg, t) {
     await refreshAll(); renderRetisPage(false);
   } }, label);
   const regenSettings = regen("settings", "Regenerate: apply the current settings"), regenAnew = regen("anew", "Regenerate from scratch");
+  // active paths that do not start and end in a state (an MD cut short, a failed zero swap): replaced as a restart would
+  const checkPaths = el("button", { onclick: async () => {
+    try {
+      sync(); const c = await api("/api/check_paths", { system: sys, run: v.name });
+      if (!c.problems.length) { log(v.name + ": " + c.message, "ok"); return; }
+      const list = c.problems.map(p => "  " + p.ensemble + "  path " + p.path + ": " + p.problem).join("\n");
+      if (!confirm(v.name + ": " + c.message + "\n\n" + list + "\n\nRepair? Each gets a copy of a valid path of the nearest ensemble ([0⁻]: three stored frames, replaced by its first accepted move). restart.toml is backed up; a Restart would do the same by itself.")) { log(v.name + ": " + c.message + "\n" + list, "warn"); return; }
+      const r = await api("/api/check_paths", { system: sys, run: v.name, fix: true });
+      log(v.name + ": " + r.message + (r.notes && r.notes.length ? "\n" + r.notes.join("\n") : "") + (r.backup ? "\nbackup: " + r.backup : ""), r.remaining && r.remaining.length ? "bad" : "ok");
+    } catch (e) { log(e.message, "bad"); }
+    await refreshAll(); renderRetisPage(false);
+  } }, "Check & repair paths");
+  checkPaths.title = "check that every active path starts and ends in a state, and replace the broken ones (only while the run is stopped)";
   // stop while it runs (scancel; infretis resumes from restart.toml), restart when it is stopped (Run RETIS for this run only)
   const stop = el("button", { class: "running", onclick: async () => {
     if (!confirm("Stop " + v.name + "?\nIts SLURM job is cancelled; Restart (or Run RETIS) resumes it from the last saved move.")) return;
@@ -2770,7 +2783,8 @@ function troubleCards(v, pg, t) {
   const failedNow = runFailed(v) && !v.failure.inspected;
   restart.disabled = !!v.finished;
   restart.title = failedNow ? "the last job failed (" + (v.failure.reason || v.failure.state) + "): Restart resumes it where it stopped and marks the failure as inspected" : v.finished ? "finished: all infinit rounds are done (Regenerate from scratch to run it again)" : v.started ? "sbatch run.sh of this run (resumes where it stopped)" : "sbatch run.sh of this run (it places its interfaces from the state MDs first)";
-  [rin, min, protocol, x10, apply, anew, regenSettings, regenAnew].forEach(b => { b.disabled = busyRun; });
+  [rin, min, protocol, x10, apply, anew, regenSettings, regenAnew, checkPaths].forEach(b => { b.disabled = busyRun; });
+  if (!v.started) checkPaths.disabled = true;
   regenSettings.title = "write this run again with the project's current settings; a started run keeps its paths and progress (rounds still to come, maxlength, pL, skip, run.sh ...)";
   regenAnew.title = "move this run to transitions_failed/ and write it anew with the current settings: it starts from zero";
   row.append(card("Adjust this run",
@@ -2780,6 +2794,7 @@ function troubleCards(v, pg, t) {
     el("label", { class: "f" }, "maxlength (phase points per path)", min), el("div", { class: "row" }, x10),
     el("div", { class: "row" }, apply, anew),
     el("div", { class: "row" }, regenSettings, regenAnew),
+    el("div", { class: "row" }, checkPaths),
     el("h4", {}, "λ_B and λ cap"), lambdaEditor(v, t, pg.setup || {}),
     el("div", { class: "hint" }, "λ_B and the cap can change while the run goes on (also while its job runs): infinit applies them at the end of the current round. λ_A, the interfaces in between and the order parameter are fixed while the run exists: 'Start this run anew' puts it aside and unlocks its arrow.")));
   return row;

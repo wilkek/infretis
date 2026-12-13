@@ -1011,6 +1011,20 @@ def api_run_anew(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
         return {"moved_to": pages.run_anew(workdir, body["run"])}
 
 
+def api_check_paths(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Check paths (RETIS sheet): the broken active paths of a run; with fix, replace them as a restart would
+    (repair.py; refused while the run has a queued or running job)."""
+    from infretis.tools.designer import repair
+
+    system = gen.normalize(body["system"])
+    tdir = os.path.join(_workdir(system, default_workdir), "transitions", body["run"])
+    if not body.get("fix"):
+        return repair.check(tdir)
+    gen.refuse_linked(tdir, "repair")
+    with SUBMIT_LOCK:
+        return repair.repair(tdir)
+
+
 def api_inspect(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """Mark the failed job of an MD folder (state) or run as inspected: its Run button may be pressed again."""
     from infretis.tools.designer import pages
@@ -1376,6 +1390,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, api_run_lambda(body, self.workdir))
             elif self.path == "/api/inspect":
                 self._json(HTTPStatus.OK, api_inspect(body, self.workdir))
+            elif self.path == "/api/check_paths":
+                self._json(HTTPStatus.OK, api_check_paths(body, self.workdir))
             elif self.path == "/api/md_file":
                 self._json(HTTPStatus.OK, api_md_file(body, self.workdir))
             elif self.path == "/api/submit":
