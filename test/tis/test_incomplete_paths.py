@@ -140,3 +140,38 @@ def test_start_releases_unused_stored_paths(tmp_path):
     release_unused_paths(config)
     if best not in config["current"]["active"]:
         assert get_store(load).has_path(best)
+
+
+def test_restart_rebuilds_minus_from_stored_frames(tmp_path):
+    """b7n13b9 mono7_to_free: [0^-] and [0^+] both broken (a failed zero swap). [0^+] gets a copy of the
+    nearest valid path, [0^-] a 3-frame path [p1 rev, p0 rev, p1] of stored frames (no other [0^-] source)."""
+    load, store = _store(tmp_path)
+    minus = store.load(0)
+    minus.phasepoints = minus.phasepoints[:1] + [pp for pp in minus.phasepoints if pp.order[0] < INTF[0]][:1]
+    minus.path_number = 9
+    store.store(minus, cycle=1)
+    plus = store.load(1)
+    plus.phasepoints = [pp for pp in plus.phasepoints[:3]]
+    plus.path_number = 10
+    store.store(plus, cycle=1)
+    active = [9, 10, 2, 3, 4, 5, 6, 7]
+    config = _config(load, active)
+    ens = ensembles()
+    paths = [get_store(load).load(pn) for pn in active]
+    for pn, p in zip(active, paths):
+        p.path_number = pn
+    assert path_end_problem(paths[0], ens[0]) and path_end_problem(paths[1], ens[1])
+    paths = repair_active_paths(config, paths, ens)
+    assert all(path_end_problem(p, ens[i]) is None for i, p in enumerate(paths))
+    cur = config["current"]["active"]
+    assert cur[1] == 20 and cur[0] == 21 and config["current"]["traj_num"] == 22
+    st = get_store(load)
+    new = st.load(21)
+    src = st.load(2)          # [0^+] was repaired with a copy of ensemble 002's path: the nearest valid source
+    assert [pp.order[0] for pp in new.phasepoints] == pytest.approx(
+        [src.phasepoints[1].order[0], src.phasepoints[0].order[0], src.phasepoints[1].order[0]])
+    assert [pp.config for pp in new.phasepoints] == [src.phasepoints[i].config for i in (1, 0, 1)]
+    flips = [bool(pp.vel_rev) for pp in new.phasepoints]
+    base = [bool(src.phasepoints[i].vel_rev) for i in (1, 0, 1)]
+    assert flips == [not base[0], not base[1], base[2]]
+    assert not st.has_path(9) and not st.has_path(10)

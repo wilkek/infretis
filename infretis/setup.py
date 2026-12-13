@@ -35,6 +35,13 @@ def repair_active_paths(config: dict, paths: list, ensembles: dict) -> list:
     is valid there (the nearest ensemble's), under a new path number (an
     alias of it in the packed store, a symlink otherwise), as infinit does
     between rounds; the incomplete path is released and never counted.
+
+    [0^-] (ensemble 000) can take a path only from itself: when its own
+    path is broken there is no other active path to copy. With the packed
+    store it then gets a short path made of stored frames instead (see
+    :py:func:`minus_path_from`), which the first accepted move in [0^-]
+    replaces. Ensembles 001 and up are repaired first, so a broken [0^+]
+    path does not block this.
     """
     from infretis.classes.packedstore import get_store, storage_mode
     from infretis.classes.path import load_path
@@ -51,7 +58,9 @@ def repair_active_paths(config: dict, paths: list, ensembles: dict) -> list:
     load_dir = config["simulation"]["load_dir"]
     packed = storage_mode(config) == "packed"
     store = get_store(load_dir) if packed else None
-    for i, problem in bad.items():
+    # [0^-] last: it may need a repaired [0^+] path (see minus_path_from)
+    for i in sorted(bad, key=lambda k: (k == 0, k)):
+        problem = bad[i]
         ens = ensembles[i]
         left, middle, right = ens["interfaces"]
         start_cond = ens["start_cond"]
@@ -65,6 +74,33 @@ def repair_active_paths(config: dict, paths: list, ensembles: dict) -> list:
             if i >= 1 and cand.ordermax[0] <= middle:
                 continue  # does not cross the ensemble's interface
             cands.append((abs(j - i), j))
+        if not cands and i == 0 and packed:
+            sources = [
+                (j, cand)
+                for j, cand in enumerate(paths)
+                if j >= 1 and j not in bad
+            ]
+            new_pn = int(cur["traj_num"])
+            new_path = minus_path_from(
+                sources, ens, store, new_pn, int(cur.get("cstep", 0))
+            )
+            if new_path is not None:
+                cur["traj_num"] = new_pn + 1
+                new_path.maxlen = old.maxlen
+                logger.warning(
+                    "Active path %s of ensemble 000 %s, and no other path is "
+                    "valid in [0^-]: it continues with path %s, 3 stored "
+                    "frames of active path %s (see minus_path_from); the "
+                    "first accepted [0^-] move replaces it.",
+                    old.path_number, problem, new_pn, new_path.source_pn,
+                )
+                paths[i] = new_path
+                cur["active"][i] = new_pn
+                cur.get("frac", {}).pop(str(old.path_number), None)
+                if int(old.path_number) not in [int(a) for a in cur["active"]]:
+                    store.release(load_dir, int(old.path_number))
+                del bad[i]
+                continue
         if not cands:
             raise RuntimeError(
                 f"Active path {old.path_number} of ensemble {i:03d} {problem}, "
@@ -98,7 +134,52 @@ def repair_active_paths(config: dict, paths: list, ensembles: dict) -> list:
         cur.get("frac", {}).pop(str(old.path_number), None)
         if packed and int(old.path_number) not in [int(a) for a in cur["active"]]:
             store.release(load_dir, int(old.path_number))
+        del bad[i]  # repaired: a valid source for the ensembles after it
     return paths
+
+
+def minus_path_from(sources: list, ens0: dict, store, new_pn: int, cycle: int):
+    """A [0^-] path made of stored frames of a path of another ensemble.
+
+    Every path of ensemble 001 and up starts in A: its first frame p0 lies
+    below lambda_A, its second p1 at or above it. [p1 reversed, p0 reversed,
+    p1] starts and ends at lambda_A and visits A in between: an accepted
+    [0^-] path by its ends, 3 frames long, stored under ``new_pn`` without
+    copying frames (they stay in their chunks). It is a stopgap, not an MD
+    trajectory: the velocities flip at p0. The first accepted move in
+    [0^-] replaces it (a shooting move from p0 draws new velocities; a zero
+    swap propagates from the first frame of the [0^+] path).
+
+    ``sources`` are (ensemble index, path) of valid active paths, nearest
+    ensemble first. Returns the stored path (``source_pn`` set), or None
+    when none fits (no frames, lambda_-1 above p0, ...).
+    """
+    from infretis.classes.path import Path
+    from infretis.core.tis import path_end_problem
+
+    left, _, right = ens0["interfaces"]
+    for _, src in sorted(sources, key=lambda x: x[0]):
+        if src.length < 2:
+            continue
+        p0, p1 = src.phasepoints[0], src.phasepoints[1]
+        if not (left < p0.order[0] < right <= p1.order[0]):
+            continue
+        new = Path(maxlen=max(3, src.maxlen or 3))
+        for point, flip in ((p1, True), (p0, True), (p1, False)):
+            frame = point.copy()
+            if flip:
+                frame.vel_rev = not bool(point.vel_rev)
+            new.append(frame)
+        if path_end_problem(new, ens0):
+            continue
+        new.path_number = new_pn
+        new.status = "ACC"
+        stored = store.store(new, cycle, status="ACC")
+        stored.path_number = new_pn
+        stored.status = "ACC"
+        stored.source_pn = src.path_number
+        return stored
+    return None
 
 
 def release_unused_paths(config: dict) -> int:
