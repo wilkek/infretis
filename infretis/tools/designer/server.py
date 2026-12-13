@@ -738,6 +738,38 @@ def restart_self(delay: float = 0.5) -> None:
     threading.Thread(target=_go, daemon=True).start()
 
 
+SERVER_STARTED = time.time()
+
+
+def api_code_stale() -> Dict[str, Any]:
+    """Code files of infretis / inftools this server has loaded and that changed after it started (F7 of FAULTS.md).
+
+    The server keeps the code it loaded at its start: submit, repair and checks of a newer commit only act after
+    ⟳ Server. The page asks every minute and marks the button.
+    """
+    import importlib
+
+    roots = []
+    for pkg in ("infretis", "inftools"):   # inftools is a namespace package: its __path__, no __file__
+        try:
+            mod = importlib.import_module(pkg)
+        except ImportError:
+            continue
+        roots += [os.path.dirname(os.path.abspath(d)) + os.sep for d in list(getattr(mod, "__path__", []) or [])]
+    roots = tuple(roots)
+    stale = []
+    for name, mod in list(sys.modules.items()):
+        path = getattr(mod, "__file__", None) or ""
+        if not path.startswith(roots):
+            continue
+        try:
+            if os.path.getmtime(path) > SERVER_STARTED:
+                stale.append(name)
+        except OSError:
+            pass
+    return {"stale": sorted(stale), "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(SERVER_STARTED))}
+
+
 def api_restart_server() -> Dict[str, Any]:
     with JOBS_LOCK:
         running = [j.get("label") for j in JOBS.values() if not j.get("done")]
@@ -1356,6 +1388,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, api_temperature_series(body, self.workdir))
             elif self.path == "/api/restart_server":
                 self._json(HTTPStatus.OK, api_restart_server())
+            elif self.path == "/api/code_stale":
+                self._json(HTTPStatus.OK, api_code_stale())
             elif self.path == "/api/arrhenius_plot":
                 self._json(HTTPStatus.OK, api_arrhenius_plot(body, self.workdir))
             elif self.path == "/api/home":

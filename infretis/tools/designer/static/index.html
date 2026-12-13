@@ -1564,6 +1564,17 @@ $("#btn-restart-server").onclick = async () => {
   busy(false); log("the server did not come back within a minute: infretissimo status / log", "bad");
 };
 $("#workdir").addEventListener("change", () => commitProjectName(false));
+// the server keeps the code it loaded at its start: mark ⟳ Server once infretis / inftools changed since (F7)
+let STALE_SEEN = "";
+async function checkCodeStale() {
+  let r; try { r = await api("/api/code_stale", {}); } catch (e) { return; }
+  const b = $("#btn-restart-server"), n = (r.stale || []).length;
+  b.style.background = n ? "#f59e0b" : ""; b.style.color = n ? "#000" : "";
+  b.textContent = n ? "⟳ Server (new code)" : "⟳ Server";
+  b.dataset.stale = n ? "the server started " + r.started + "; changed since: " + r.stale.slice(0, 8).join(", ") + (n > 8 ? " …" : "") : "";
+  if (n && b.dataset.stale !== STALE_SEEN) { STALE_SEEN = b.dataset.stale; log("the code changed since the server started (" + r.started + "): Stop, Restart, Check & repair and Generate still use the old code until ⟳ Server (" + r.stale.slice(0, 4).join(", ") + (n > 4 ? " …" : "") + ")", "warn"); }
+}
+checkCodeStale(); setInterval(() => { if (!document.hidden) checkCodeStale(); }, 60000);
 // ---------- λ statistics of the state MD (per run: its order parameter on the MD of each of its states)
 let MDSTATS = {};          // run name -> {transition, keys: {a, b0, ...: {state_id, trace, hist, p5..p95}}, interfaces, proposed}
 const MDCOL = ["#2563eb", "#dc2626", "#16a34a", "#9333ea", "#ea580c", "#0891b2"];
