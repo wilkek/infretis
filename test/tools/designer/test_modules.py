@@ -426,6 +426,46 @@ def test_temperature_palette_reaches_every_member(tmp_path):
     assert back["temperature_palette"] == "viridis"
 
 
+def test_home_colours_and_series_grouping(tmp_path):
+    import json as _json
+
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+
+    base = _ts_project(tmp_path)
+    sysd = TS._load(base)
+    sysd.update({"palette": {"hue": 211}, "page_color": "#f0f4ff", "temperature_palette": "viridis"})
+    with open(os.path.join(base, "system.json"), "w", encoding="utf-8") as fh:
+        _json.dump(sysd, fh)
+    f = S._project_facts(base, [])
+    assert f["palette"] == {"hue": 211} and f["page_color"] == "#f0f4ff" and f["temperature_palette"] == "viridis"
+    made = TS.add_members(base, [0.12, 0.09])
+    assert S._project_facts(made[0]["workdir"], [])["temperature_of"] == base
+    single = tmp_path / "single"
+    single.mkdir()
+    (single / "system.json").write_text(_json.dumps({"states": [], "transitions": [], "engine": {"class": "ase"}}))
+    (single / "transitions" / "a_to_b").mkdir(parents=True)
+    (single / "transitions" / "a_to_b" / "infretis.toml").write_text("")
+    (tmp_path / "proj" / "temperatures" / "T0.12" / "transitions" / "x").mkdir(parents=True)
+    (tmp_path / "proj" / "temperatures" / "T0.12" / "transitions" / "x" / "infretis.toml").write_text("")
+    rec = [{"path": made[0]["workdir"], "exists": True, "seen": 30, "page": "md"},   # newest: T = 0.12
+           {"path": str(single), "exists": True, "seen": 20},
+           {"path": base, "exists": True, "seen": 10},
+           {"path": str(tmp_path / "gone"), "exists": False, "seen": 5}]
+    for r in rec:
+        if r["exists"]:
+            r.update(S._project_facts(r["path"], []))
+    out = S.group_series(rec, [])
+    assert [r["path"] for r in out] == [base, str(single), str(tmp_path / "gone")]   # no member twice
+    ser = out[0]
+    assert ser["series"] and ser["last"] == made[0]["workdir"] and ser["seen"] == 30 and ser["page"] == "md"
+    assert [m["T"] for m in ser["members"]] == [0.09, 0.1, 0.12]
+    assert ser["temperature_palette"] == "viridis" and ser["palette"] == {"hue": 211} and ser["T_unit"] == ""
+    assert ser["runs"] == 1 and [m["runs"] for m in ser["members"]] == [0, 0, 1]
+    assert [m["seen"] for m in ser["members"]] == [None, 10, 30]
+    assert "series" not in out[1] and out[1]["runs"] == 1
+
+
 def test_temperature_kelvin_units(tmp_path):
     from infretis.tools.designer import temperature as TS
 

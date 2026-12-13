@@ -611,6 +611,9 @@ def _project_facts(path: str, jobs: List[str]) -> Dict[str, Any]:
         if eng.get("class") == "lammps" and str((eng.get("settings") or {}).get("atom_style", "")) == "oxdna":
             out["engine"] = "oxDNA (LAMMPS)"
         out["modules"] = list(sysd.get("modules") or [])
+        for key in ("palette", "page_color", "temperature_palette", "temperature_of"):   # colours on the landing page
+            if sysd.get(key) not in (None, ""):
+                out[key] = sysd[key]
     except (OSError, ValueError):
         pass
     tdir = os.path.join(path, "transitions")
@@ -622,6 +625,52 @@ def _project_facts(path: str, jobs: List[str]) -> Dict[str, Any]:
     real = os.path.realpath(path)
     roots = [real] + ([os.path.realpath(tdir)] if out["outsourced"] else [])
     out["jobs"] = sum(any(w == r or w.startswith(r + os.sep) for r in roots) for w in jobs)
+    return out
+
+
+def group_series(rec: List[Dict[str, Any]], jobs: List[str]) -> List[Dict[str, Any]]:
+    """Recent projects with the members of a temperature series folded into one entry per series.
+
+    The entry (``series``: True) stands where its newest visited member stood and carries the base project's facts
+    and colours, ``path`` = the base, ``last`` = the member visited last, ``members`` = every temperature of the
+    series (cold to warm: T, workdir, name, base, seen, page, runs, jobs) and ``runs`` / ``jobs`` summed over them,
+    ``T_unit`` "K" or "". A member never shows twice; projects outside a series stay as they are. Cheap: system.json
+    files and folder listings only.
+    """
+    from infretis.tools.designer import temperature as TS
+
+    by_path = {os.path.realpath(x["path"]): x for x in rec}
+    out: List[Dict[str, Any]] = []
+    done = set()
+    for r in rec:
+        if not r.get("exists"):
+            out.append(r)
+            continue
+        try:
+            base = TS.base_of(r["path"])
+            ms = TS.members(base)
+            kel = TS.kelvin(TS._load(base))         # pylint: disable=protected-access
+        except (OSError, ValueError):
+            out.append(r)
+            continue
+        if len(ms) < 2:
+            out.append(r)
+            continue
+        key = os.path.realpath(base)
+        if key in done:
+            continue
+        done.add(key)
+        members = []
+        for m in ms:
+            x = by_path.get(os.path.realpath(m["workdir"]))
+            f = x if x is not None and "runs" in x else _project_facts(m["workdir"], jobs)
+            members.append({"T": m["T"], "workdir": m["workdir"], "name": m["name"], "base": m["base"],
+                            "seen": (x or {}).get("seen"), "page": (x or {}).get("page"),
+                            "runs": f.get("runs", 0), "jobs": f.get("jobs", 0)})
+        bf = by_path.get(key) if "runs" in (by_path.get(key) or {}) else _project_facts(base, jobs)
+        out.append({**bf, "path": base, "exists": True, "series": True, "members": members, "last": r["path"],
+                    "seen": r.get("seen"), "page": r.get("page"), "T_unit": "K" if kel else "",
+                    "runs": sum(m["runs"] for m in members), "jobs": sum(m["jobs"] for m in members)})
     return out
 
 
@@ -641,7 +690,7 @@ def api_home(default_workdir: str) -> Dict[str, Any]:
         else:
             r["name"] = os.path.basename(r["path"].rstrip("/"))
         rec.append(r)
-    return {"recent": rec, "base": default_workdir}
+    return {"recent": group_series(rec, jobs), "base": default_workdir}
 
 
 def api_start(body: Dict[str, Any]) -> Dict[str, Any]:

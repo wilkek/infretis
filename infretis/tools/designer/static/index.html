@@ -288,8 +288,17 @@
   /* project colours (system.json "palette", a state's own "color"): a light tint, a rim and a stripe on the left in
      the colour of the state; the bar on top keeps the MD status (green done, amber running, red failed, yellow no
      structure), a selected box keeps the accent rim */
-  .state rect:not(.bar) { fill:var(--sc-fill, #fff); stroke:var(--sc-line, #cbd5e1); stroke-width:1.5; }
-  .state.md-failed rect:not(.bar) { stroke-width:2.5; }
+  .state rect:not(.bar) { fill:var(--sc-fill, #fff); stroke:var(--sc-line, #cbd5e1); stroke-width:1.6; }
+  .state text.sub { fill:#475569; }
+  .state rect.bar { stroke:#fff; stroke-width:1; }   /* the status bar stays apart from a rim of the same hue */
+  .state.md-failed rect:not(.bar) { stroke:var(--bad); stroke-width:2.5; fill:#fff1f1; }
+  .state.selected rect:not(.bar), .state.multi rect:not(.bar) { stroke:var(--accent); stroke-width:3; }
+  /* Home: the colour of each recent project (its state boxes); a temperature series as a cold -> warm pill with a chip per temperature */
+  .hblob { display:inline-block; width:14px; height:14px; border-radius:50%; margin-right:7px; vertical-align:-2px; box-shadow:0 0 0 1px rgba(15,23,42,.18); }
+  .hpill { display:inline-block; width:34px; height:12px; border-radius:6px; margin-right:7px; vertical-align:-1px; box-shadow:0 0 0 1px rgba(15,23,42,.18); }
+  .hchips { display:flex; gap:4px; flex-wrap:wrap; margin-top:5px; }
+  .hchip { padding:1px 8px; font-size:11.5px; border-radius:999px; display:inline-flex; align-items:center; }
+  .hchip.last { border-color:var(--accent); font-weight:600; }
   .state.drop rect:not(.bar) { fill:#dbeafe; stroke:var(--accent); stroke-width:2.5; }
   .state line.stripe { stroke:var(--sc, #a5b4fc); stroke-width:5; stroke-linecap:round; pointer-events:none; }
   header { border-bottom:3px solid var(--proj, var(--line)); }
@@ -1003,7 +1012,7 @@ function draw() {
     const g = document.createElementNS(svgNS, "g");
     g.setAttribute("class", "state" + (s.xyz ? "" : " noxyz") + (mdClass(s) ? " md-" + mdClass(s) : "") + (selected && selected.type === "state" && selected.id === s.id ? " selected" : "") + (multi.includes(s.id) ? " multi" : "") + (connectFrom && connectFrom.id === s.id ? " selected" : ""));
     g.setAttribute("data-id", s.id);
-    const sc = stateColor(s); g.setAttribute("style", `--sc:${sc};--sc-line:${mixHex(sc, "#ffffff", 0.45)};--sc-fill:${mixHex(sc, "#ffffff", 0.91)}`);
+    const sc = stateColor(s); g.setAttribute("style", `--sc:${sc};--sc-line:${sc};--sc-fill:${mixHex(sc, "#ffffff", BOX_TINT)}`);
     const bw = boxW(s);
     g.setAttribute("transform", `translate(${s.x - bw / 2},${s.y - 34})`);
     const r = document.createElementNS(svgNS, "rect"); r.setAttribute("width", bw); r.setAttribute("height", 68); r.setAttribute("rx", 14);
@@ -1036,12 +1045,14 @@ function draw() {
 // written for that.
 function hashHue(str) { let h = 2166136261; for (const ch of String(str)) { h ^= ch.codePointAt(0); h = Math.imul(h, 16777619); } return (h >>> 0) % 360; }
 function projKey() { return String(sys.temperature_of || SAVE_DIR || sys.workdir || sys.name || "").replace(/\/+$/, "").split("/").pop(); }
-function palHue() { const p = sys.palette; return p && p.hue !== null && p.hue !== undefined && p.hue !== "" && Number.isFinite(+p.hue) ? ((Math.round(+p.hue) % 360) + 360) % 360 : hashHue(projKey()); }
+function hueOf(p, key) { return p && p.hue !== null && p.hue !== undefined && p.hue !== "" && Number.isFinite(+p.hue) ? ((Math.round(+p.hue) % 360) + 360) % 360 : hashHue(key); }
+function palHue() { return hueOf(sys.palette, projKey()); }
 function hslHex(h, s, l) { s /= 100; l /= 100; const a = s * Math.min(l, 1 - l), f = n => { const k = (n + h / 30) % 12; return l - a * Math.max(-1, Math.min(k - 3, 9 - k, 1)); }; return "#" + [f(0), f(8), f(4)].map(x => Math.round(255 * x).toString(16).padStart(2, "0")).join(""); }
 function hexRgb(c) { const m = /^#?([0-9a-f]{6})$/i.exec(String(c || "").trim()); if (!m) return null; const v = parseInt(m[1], 16); return [v >> 16, (v >> 8) & 255, v & 255]; }
 function hexHue(c) { const r = hexRgb(c); if (!r) return 0; const [R, G, B] = r.map(x => x / 255), mx = Math.max(R, G, B), d = mx - Math.min(R, G, B); if (!d) return 0; const h = mx === R ? ((G - B) / d + 6) % 6 : mx === G ? (B - R) / d + 2 : (R - G) / d + 4; return Math.round(h * 60) % 360; }
 function mixHex(c, w, t) { const a = hexRgb(c), b = hexRgb(w); if (!a || !b) return c; return "#" + a.map((x, i) => Math.round(x + (b[i] - x) * t).toString(16).padStart(2, "0")).join(""); }
-const PAGE_TINT = 0.92;   // white share of the page background: 0.92 = 8 % of the project colour on white (tune here)
+// colour strengths (white share; tune here): pages 8 %, canvas 3 % of the project colour, box fill 18 % of the box colour
+const PAGE_TINT = 0.92, CANVAS_TINT = 0.97, BOX_TINT = 0.82;
 // the colour of this project's temperature when it belongs to a series (TEMPS), else null
 function seriesColor() {
   try {
@@ -1055,7 +1066,7 @@ function pageColor() { return hexRgb(sys.page_color) ? sys.page_color : mixHex(p
 function stateColor(s) { return hexRgb(s && s.color) ? s.color : projColor(); }
 // the colours as CSS variables: the dot, the header line, the page colour and still lighter versions of it (canvas,
 // side panels, dialogs)
-const PROJ_TINTS = { "--proj-bg": 0, "--proj-canvas": 0.4, "--proj-side": 0.55, "--proj-side2": 0.2, "--proj-dlg": 0.7 };
+const PROJ_TINTS = { "--proj-bg": 0, "--proj-canvas": 1 - (1 - CANVAS_TINT) / (1 - PAGE_TINT), "--proj-side": 0.55, "--proj-side2": 0.2, "--proj-dlg": 0.7 };
 let PROJ_APPLIED = "";
 function applyProjColor() {
   const c = projColor(), pg = pageColor(), st = document.documentElement.style; st.setProperty("--proj", c);
@@ -1110,6 +1121,20 @@ function colorsDialog() {
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
 $("#btn-colors").onclick = () => colorsDialog();
+// Home: the project colour of a recent project (r from /api/home: palette, temperature_of, path), the same rule as projColor()
+function projColorOf(r) { const p = r.palette; return p && hexRgb(p.color) ? p.color : hslHex(hueOf(p, String(r.temperature_of || r.path || "").replace(/\/+$/, "").split("/").pop()), 62, 47); }
+function homePal(r) { return TEMP_PALETTES[r.temperature_palette] ? r.temperature_palette : "blue-red"; }
+function palGrad(name, deg) { return "linear-gradient(" + deg + "deg," + TEMP_PALETTES[name].stops.join(",") + ")"; }
+function homeEdge(r) { return "padding-left:13px; background:" + (r.series ? palGrad(homePal(r), 180) : "linear-gradient(" + projColorOf(r) + "," + projColorOf(r) + ")") + " left / 4px 100% no-repeat"; }
+function homeBlob(r) { return r.series ? el("span", { class: "hpill", style: "background:" + palGrad(homePal(r), 90), title: "temperature series, " + TEMP_PALETTES[homePal(r)].label + " from cold to warm" }) : el("span", { class: "hblob", style: "background:" + projColorOf(r), title: "project colour (its state boxes)" }); }
+// one chip per temperature of a series, cold to warm, in its colour: a click opens that temperature
+function homeChips(r, close) {
+  if (!r.series) return "";
+  const ms = (r.members || []).slice().sort((a, b) => a.T - b.T), cols = tempColors(ms.map(m => m.T), homePal(r));
+  return el("div", { class: "hchips" }, ...ms.map(m => el("button", { class: "hchip" + (m.workdir === r.last ? " last" : ""), "data-workdir": m.workdir,
+    title: "open T = " + m.T + (r.T_unit ? " " + r.T_unit : "") + (m.base ? " (the project itself)" : "") + ": " + m.workdir + " · " + (m.runs || 0) + " runs" + (m.jobs ? " · " + m.jobs + " jobs" : "") + (m.seen ? " · opened " + ago(m.seen) : ""),
+    onclick: async ev => { ev.stopPropagation(); close(); await openRecent(m.workdir); } }, el("span", { class: "tchip", style: "background:" + cols.get(+m.T) }), String(m.T) + (r.T_unit === "K" ? " K" : ""))));
+}
 // the status texts of the header have a fixed width (CSS): their full text goes into the tooltip
 ["#workdir-info", "#save-state", "#busy"].forEach(q => { const e = $(q); if (!e) return; const base = e.title || "";
   new MutationObserver(() => { e.title = e.textContent + (base ? (e.textContent ? "\n\n" : "") + base : ""); }).observe(e, { childList: true, characterData: true, subtree: true }); });
@@ -3129,10 +3154,10 @@ async function showHome(reason) {
   else {
     const tb = el("table", {});
     h.recent.forEach(r => {
-      const facts = r.exists ? [r.engine, r.states != null ? r.states + " states" : "", r.runs ? r.runs + " runs" : "no runs yet", r.jobs ? r.jobs + " job" + (r.jobs > 1 ? "s" : "") + " queued / running" : "", r.outsourced ? "runs outsourced" : ""].filter(Boolean).join(" · ") : "folder gone (moved or deleted)";
-      const open = el("button", { class: "primary", onclick: async () => { close(); await openRecent(r.path); } }, "Open");
+      const facts = r.exists ? [r.engine, r.states != null ? r.states + " states" : "", r.series ? (r.members || []).length + " temperatures" : "", r.runs ? r.runs + " runs" + (r.series ? " (all temperatures)" : "") : "no runs yet", r.jobs ? r.jobs + " job" + (r.jobs > 1 ? "s" : "") + " queued / running" : "", r.outsourced ? "runs outsourced" : ""].filter(Boolean).join(" · ") : "folder gone (moved or deleted)";
+      const open = el("button", { class: "primary", onclick: async () => { close(); await openRecent(r.last || r.path); } }, "Open");
       const forget = el("button", { title: "remove it from this list (the folder is not touched)", onclick: async () => { await api("/api/forget", { project: r.path }); close(); showHome(); } }, "Forget");
-      tb.append(el("tr", {}, el("td", {}, el("b", {}, r.name), el("div", { class: "hint" }, r.path)), el("td", { class: r.exists ? (r.jobs ? "ok" : "") : "bad" }, facts),
+      tb.append(el("tr", {}, el("td", { style: r.exists ? homeEdge(r) : "" }, r.exists ? homeBlob(r) : "", el("b", {}, r.name), r.series ? el("span", { class: "hint" }, "  temperature series") : "", el("div", { class: "hint" }, r.path), r.exists ? homeChips(r, close) : ""), el("td", { class: r.exists ? (r.jobs ? "ok" : "") : "bad" }, facts),
         el("td", { class: "hint" }, r.seen ? ago(r.seen) + (r.page ? " · " + (HOME_PAGE_NAME[r.page] || r.page) + " page" : "") : ""), el("td", {}, r.exists ? open : forget)));
     });
     dlg.append(tb);
