@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <title>InfRETISsimo — compose your rate network</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%22-16%20-23%2032%2046%22%3E%3Cg%20fill%3D%22none%22%20stroke%3D%22%235b21b6%22%20stroke-width%3D%223.2%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20transform%3D%22rotate%28-60%29%22%20d%3D%22M0%2C0%20C5%2C-7.5%2013.5%2C-7.5%2013.5%2C0%20C13.5%2C7.5%205%2C7.5%200%2C0%20C-5%2C-7.5%20-13.5%2C-7.5%20-13.5%2C0%20C-13.5%2C7.5%20-5%2C7.5%200%2C0%22/%3E%3Cpath%20d%3D%22M4.5%2C-21%20C2%2C-9%20-1%2C7%20-2.5%2C16%20C-3.2%2C20.5%20-8.5%2C20.5%20-8%2C16.5%22/%3E%3C/g%3E%3Ccircle%20cx%3D%22-7.2%22%20cy%3D%2216.8%22%20r%3D%222.6%22%20fill%3D%22%235b21b6%22/%3E%3C/svg%3E">
+<script>/* the colour theme before the first paint (applyTheme keeps it up to date) */ try { (function () { var m = localStorage.getItem("designer.theme") || "auto"; var d = m === "dark" || (m === "auto" && !!window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); document.documentElement.setAttribute("data-theme", d ? "dark" : "light"); })(); } catch (e) { /* light */ }</script>
 <style>
   :root { --bg:#f6f7f9; --panel:#fff; --line:#d7dbe0; --ink:#1f2328; --muted:#6b7280; --accent:#2563eb; --ok:#15803d; --warn:#b45309; --bad:#b91c1c; }
   * { box-sizing:border-box; }
@@ -333,6 +334,7 @@
   #busy { position:absolute; right:16px; top:100%; margin-top:1px; max-width:60vw; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
           background:#fffbeb; color:#92400e; border:1px solid #fde68a; border-top:none; border-radius:0 0 8px 8px; padding:2px 10px; font-size:12px; pointer-events:none; }
   #busy:empty { display:none; }
+  #btn-theme { width:2.7em; padding-left:0; padding-right:0; text-align:center; }   /* the same width for ◐ ☀ ☾ */
   #tool-detect { min-width:9.5em; }   /* its count changes: the width does not */
   /* Run MD / Run RETIS: a ▾ for all temperatures, only in a series (else invisible, its slot kept: the header stays) */
   .split.runall > button:first-child { border-radius:8px 0 0 8px; }
@@ -447,6 +449,110 @@
   aside.rates-side .calc { font-size:12px; color:var(--muted); margin:4px 0 2px; line-height:1.45; }
   aside.rates-side .calc b { color:var(--ink); font-weight:600; }
   aside.rates-side button.preset { font-size:12px; padding:2px 8px; }
+  /* ---------- dark theme: VS Code's "Dark Modern" (html[data-theme=dark], set by applyTheme: auto / light / dark).
+     The variables carry most of it; below, every surface that has a light colour written into it gets its dark one.
+     Editor #1f1f1f (canvas, pages), side bar / panels #181818 (header, steps, side panels, cards), widgets #202020 /
+     #252526 (dialogs, menus, popups), inputs #313131 / #3c3c3c, accent #0078d4 (links and accent text #4daafc). */
+  html[data-theme=dark] { color-scheme:dark; --bg:#1f1f1f; --panel:#181818; --line:#2b2b2b; --ink:#cccccc; --muted:#9d9d9d;
+    --accent:#0078d4; --accent2:#b180d7; --accent-soft:#04395e; --accent-text:#4daafc; --ok:#2ea043; --warn:#cca700; --bad:#f85149;
+    --input:#313131; --input-line:#3c3c3c; --hover:#2a2d2e; --sel:#04395e; --widget:#202020; --widget2:#252526; --card:#181818;
+    --shadow-sm:0 1px 2px rgba(0,0,0,.45); --shadow:0 8px 24px rgba(0,0,0,.55); }
+  html[data-theme=dark] ::selection { background:#264f78; }
+  html[data-theme=dark] * { scrollbar-color:#424242 transparent; }
+  html[data-theme=dark] footer { background:#181818; color:var(--ink); }
+  html[data-theme=dark] .subtabs { background:linear-gradient(180deg, #181818, #1b1b1b); }
+  html[data-theme=dark] .subtabs .tab { background:#252526; color:var(--muted); }
+  html[data-theme=dark] .subtabs .tab:hover { background:var(--hover); }
+  html[data-theme=dark] .subtabs .tab.on { background:var(--card); color:var(--accent-text); }
+  html[data-theme=dark] nav#steps .step:hover, html[data-theme=dark] nav#steps .pgroup .step:hover { background:var(--hover); }
+  html[data-theme=dark] nav#steps .step.page { background:var(--accent-soft); color:#ffffff; }
+  html[data-theme=dark] nav#steps .step.current .n, html[data-theme=dark] nav#steps .pgroup.on .plabel, html[data-theme=dark] nav#steps .plabel:hover { color:var(--accent-text); }
+  html[data-theme=dark] nav#steps .pgroup { background:#1f1f1f; } html[data-theme=dark] nav#steps .pgroup.on .plabel { border-right-color:#3c3c3c; }
+  html[data-theme=dark] nav#steps .step.done .n { color:#ffffff; }
+  /* buttons, inputs, selects */
+  html[data-theme=dark] button { background:#313131; color:var(--ink); border-color:#3c3c3c; }
+  html[data-theme=dark] button:hover:not(:disabled) { background:#3c3c3c; border-color:#4a4a4a; }
+  html[data-theme=dark] button.primary { background:#0078d4; border-color:#0078d4; color:#ffffff; }
+  html[data-theme=dark] button.primary:hover:not(:disabled) { background:#026ec1; border-color:#026ec1; }
+  html[data-theme=dark] button.done { background:#238636; border-color:#2ea043; color:#ffffff; }
+  html[data-theme=dark] button.running { background:#cca700; border-color:#cca700; color:#1f1f1f; }
+  html[data-theme=dark] button.failed { background:#da3633; border-color:#f85149; color:#ffffff; }
+  html[data-theme=dark] #btn-restart-server.stale { background:#cca700; border-color:#cca700; color:#1f1f1f; }
+  html[data-theme=dark] .split > #btn-regen { border-left-color:#ffffff40; }
+  html[data-theme=dark] .menu, html[data-theme=dark] .runmenu, html[data-theme=dark] #regen-menu { background:var(--widget2); border-color:#454545; box-shadow:0 4px 16px #000a; }
+  html[data-theme=dark] .menu button { background:transparent; } html[data-theme=dark] .menu button:hover:not(:disabled) { background:var(--sel); }
+  html[data-theme=dark] input[type=text], html[data-theme=dark] input[type=number], html[data-theme=dark] select, html[data-theme=dark] textarea,
+  html[data-theme=dark] aside textarea, html[data-theme=dark] aside select, html[data-theme=dark] aside input[type=text], html[data-theme=dark] aside input[type=number] { background:var(--input); color:var(--ink); border-color:var(--input-line); }
+  html[data-theme=dark] input::placeholder, html[data-theme=dark] textarea::placeholder { color:#8b8b8b; }
+  html[data-theme=dark] header input[type=text]:focus, html[data-theme=dark] label.f input:focus, html[data-theme=dark] label.f select:focus, html[data-theme=dark] label.f textarea:focus { border-color:#0078d4; box-shadow:0 0 0 1px #0078d4; }
+  html[data-theme=dark] input.invalid { border-color:var(--bad); background:#3b1d1d; }
+  html[data-theme=dark] input[type=file]::file-selector-button { background:#313131; color:var(--ink); border-color:#3c3c3c; }
+  html[data-theme=dark] input[type=file]::file-selector-button:hover { background:#3c3c3c; }
+  html[data-theme=dark] .colrow input[type=color], html[data-theme=dark] label.f input[type=color] { background:#313131; border-color:#3c3c3c; }
+  html[data-theme=dark] kbd { background:#313131; border-color:#454545; color:var(--ink); }
+  /* panels, cards, dialogs, tables, notes */
+  html[data-theme=dark] .card, html[data-theme=dark] .tpal, html[data-theme=dark] .lockbox { background:var(--card); }
+  html[data-theme=dark] .card h4 { border-bottom-color:#2b2b2b; }
+  html[data-theme=dark] #files-list { background:#1f1f1f; } html[data-theme=dark] #files-list div { border-bottom-color:#252526; }
+  html[data-theme=dark] #files-list div:hover { background:var(--hover); } html[data-theme=dark] #files-list div.dir { color:var(--accent-text); }
+  html[data-theme=dark] tr.chosen td, html[data-theme=dark] tr[style*="background:#eef2ff"] { background:var(--sel) !important; }
+  html[data-theme=dark] img[style*="#e5e7eb"] { border-color:#3c3c3c !important; }
+  html[data-theme=dark] .pill, html[data-theme=dark] .hchip { background:#313131; }
+  html[data-theme=dark] .next { background:#0b2a45; border-color:#1d4f7a; }
+  html[data-theme=dark] .failbox { background:#3b1d1d; border-color:#6e2b2b; } html[data-theme=dark] .failbox.seen { background:#252526; border-color:#3c3c3c; }
+  html[data-theme=dark] .infobox { background:#352e10; border-color:#5c4d12; border-left-color:#cca700; }
+  html[data-theme=dark] .lbcheck { background:#252526; } html[data-theme=dark] .lbcheck.ok { background:#16301f; } html[data-theme=dark] .lbcheck.warn { background:#352e10; } html[data-theme=dark] .lbcheck.bad { background:#3b1d1d; }
+  html[data-theme=dark] .hintmark { color:var(--warn); }
+  html[data-theme=dark] .pbar, html[data-theme=dark] .dot.off { background:#3c3c3c; } html[data-theme=dark] .dot { box-shadow:0 0 0 2px #181818; }
+  html[data-theme=dark] .mddrop { background:linear-gradient(180deg, #202430, #1d2029); border-color:#3a4160; color:var(--muted); }
+  html[data-theme=dark] .mddrop.dropping, html[data-theme=dark] label.f.dropping { background:var(--sel); color:var(--ink); }
+  html[data-theme=dark] pre.log { background:#181818; color:#cccccc; border:1px solid #2b2b2b; }
+  html[data-theme=dark] code { background:#2b2b2b; color:#d7ba7d; border-radius:3px; padding:0 3px; }
+  html[data-theme=dark] #overlay { background:rgba(0,0,0,.55); }
+  html[data-theme=dark] #output { background:rgba(0,0,0,.45); }
+  html[data-theme=dark] #busy { background:#352e10; color:#e2c08d; border-color:#5c4d12; }
+  html[data-theme=dark] .legend, html[data-theme=dark] .legend-clip, html[data-theme=dark] .fold, html[data-theme=dark] .zoombar { background:rgba(37,37,38,.94); color:var(--muted); }
+  html[data-theme=dark] .legend::after { background:#252526; }
+  html[data-theme=dark] .fold:hover:not(:disabled) { background:#313131; color:var(--accent-text); }
+  html[data-theme=dark] .toolbar { background:rgba(37,37,38,.9); }
+  html[data-theme=dark] .toolbar button.active { background:var(--sel); border-color:#0078d4; color:#ffffff; }
+  html[data-theme=dark] .pathpop { background:var(--widget2); border-color:#454545; box-shadow:0 8px 24px #000b; }
+  html[data-theme=dark] .pathpop .pp-item:hover { background:var(--hover); } html[data-theme=dark] .pathpop .pp-item.sel { background:var(--sel); color:#ffffff; }
+  html[data-theme=dark] .pathpop .pp-badge { background:#313131; } html[data-theme=dark] .pathpop .pp-badge.proj { background:#16301f; color:#7ee787; }
+  html[data-theme=dark] .pathhint.ok { color:#3fb950; } html[data-theme=dark] .pathhint.bad { color:var(--bad); } html[data-theme=dark] .pathhint.new { color:var(--warn); }
+  /* the drawing and the plots (SVG): canvas, boxes, arrows, labels; the colours that the plot code writes as attributes */
+  html[data-theme=dark] svg { background:radial-gradient(circle, rgba(255,255,255,.06) 1px, transparent 1.2px) 0 0/22px 22px, #1f1f1f; }
+  html[data-theme=dark] svg#svg { background:radial-gradient(circle, rgba(255,255,255,.07) 1px, transparent 1.2px) 0 0/22px 22px, var(--proj-canvas, #1f1f1f); }
+  html[data-theme=dark] svg#svg.staff { background: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20width%3D%22480%22%20height%3D%2296%22%3E%3Cg%20stroke%3D%22%23ffffff%22%20stroke-opacity%3D%220.09%22%20stroke-width%3D%221%22%3E%3Cline%20x1%3D%220%22%20x2%3D%22480%22%20y1%3D%2224.5%22%20y2%3D%2224.5%22/%3E%3Cline%20x1%3D%220%22%20x2%3D%22480%22%20y1%3D%2234.5%22%20y2%3D%2234.5%22/%3E%3Cline%20x1%3D%220%22%20x2%3D%22480%22%20y1%3D%2244.5%22%20y2%3D%2244.5%22/%3E%3Cline%20x1%3D%220%22%20x2%3D%22480%22%20y1%3D%2254.5%22%20y2%3D%2254.5%22/%3E%3Cline%20x1%3D%220%22%20x2%3D%22480%22%20y1%3D%2264.5%22%20y2%3D%2264.5%22/%3E%3Cline%20x1%3D%220.5%22%20x2%3D%220.5%22%20y1%3D%2224%22%20y2%3D%2264%22/%3E%3C/g%3E%3C/svg%3E") 0 0/480px 96px; }
+  html[data-theme=dark] svg.plot, html[data-theme=dark] svg.mdplot { background:var(--card); border-color:#2b2b2b; }
+  html[data-theme=dark] header svg, html[data-theme=dark] .legend svg, html[data-theme=dark] button svg { background:none; }
+  html[data-theme=dark] .state rect { filter:drop-shadow(0 3px 6px rgba(0,0,0,.5)); }
+  html[data-theme=dark] .state rect:not(.bar) { fill:var(--sc-fill, #2a2a2a); stroke:var(--sc-line, #5a5a5a); }
+  html[data-theme=dark] .state rect.bar { stroke:#1f1f1f; } html[data-theme=dark] .state rect.bar.trk { fill:#3c3c3c !important; }
+  html[data-theme=dark] .state text.sub { fill:#a8a8a8; }
+  html[data-theme=dark] .state.md-failed rect:not(.bar) { fill:#3b1d1d; }
+  html[data-theme=dark] .state.multi rect:not(.bar), html[data-theme=dark] .state.drop rect:not(.bar) { fill:#0b2a45; }
+  html[data-theme=dark] .edge path:not(.hit) { stroke:#a0a0a0; } html[data-theme=dark] .edge.selected path:not(.hit) { stroke:var(--accent-text); }
+  html[data-theme=dark] .edge.run-running path:not(.hit) { stroke:#cca700; } html[data-theme=dark] .edge.run-finished path:not(.hit) { stroke:var(--ok); }
+  html[data-theme=dark] .edge text { fill:#b8b8b8; stroke:var(--proj-canvas, #1f1f1f); } html[data-theme=dark] .edge text.tag { fill:#d4d4d4; }
+  html[data-theme=dark] .edge text.caption, html[data-theme=dark] svg text.caption { fill:#a8a8a8; } html[data-theme=dark] .edge text.barrier { fill:#c586c0; }
+  html[data-theme=dark] .edge text.rate.off { fill:#8b8b8b; }
+  html[data-theme=dark] .edge rect.lbox { fill:#252526; stroke:#454545; }
+  html[data-theme=dark] .edge circle.fork { fill:#a0a0a0; stroke:#1f1f1f; }
+  html[data-theme=dark] path[fill="#334155"], html[data-theme=dark] circle[fill="#334155"] { fill:#a0a0a0; }
+  html[data-theme=dark] path[stroke="#334155"], html[data-theme=dark] circle[stroke="#334155"] { stroke:#a0a0a0; }
+  html[data-theme=dark] circle[fill="#fff"] { fill:#d4d4d4; } html[data-theme=dark] circle[fill="#111827"] { fill:#1f1f1f; }
+  html[data-theme=dark] svg line[stroke="#eef0f3"] { stroke:#2b2b2b; }
+  html[data-theme=dark] svg line[stroke="#9ca3af"] { stroke:#6e6e6e; }
+  html[data-theme=dark] svg rect[stroke="#d1d5db"], html[data-theme=dark] svg rect[stroke="#e5e7eb"] { stroke:#3c3c3c; }
+  html[data-theme=dark] svg rect[fill="#f8fafc"] { fill:#202020; }
+  html[data-theme=dark] svg line[stroke="#111827"], html[data-theme=dark] svg line[stroke="#0f172a"] { stroke:#cccccc; }
+  html[data-theme=dark] svg polyline[stroke="#d1d5db"], html[data-theme=dark] svg path[stroke="#d1d5db"] { stroke:#4a4a4a; }
+  html[data-theme=dark] svg line[stroke="#fff"] { stroke:#cccccc; }
+  html[data-theme=dark] text.placeholder { fill:#8b8b8b; }
+  html[data-theme=dark] header svg.tagline .staff line { stroke:#5a5a5a; } html[data-theme=dark] header svg.tagline .staff line.edge { stroke:#8b8b8b; }
+  html[data-theme=dark] nav#steps .todo-text { color:#ffffff; border-color:#1d4f7a; }
+  html[data-theme=dark] aside h3 { color:#a8a8a8; }
 </style>
 </head>
 <body>
@@ -461,6 +567,7 @@
   <span id="workdir-info" class="hint"></span>
   <button id="btn-load" title="load system.json from the work directory">Load</button>
   <button id="btn-restart-server" title="restart the designer server with the newest code (as infretissimo encore); the SLURM jobs of the runs go on, the page reloads by itself">⟳ Server</button>
+  <button id="btn-theme" title="colour theme: auto / light / dark">◐</button>
   <span id="save-state" class="hint" title="everything is saved by itself as system.json in the project folder, about a second after a change (Ctrl+S: at once)"></span>
   <span style="flex:1"></span>
   <button id="btn-auto" title="pick an order parameter for every arrow without one">Detect all order parameters</button>
@@ -1040,7 +1147,7 @@ function draw() {
     const g = document.createElementNS(svgNS, "g");
     g.setAttribute("class", "state" + (s.xyz ? "" : " noxyz") + (mdClass(s) ? " md-" + mdClass(s) : "") + (selected && selected.type === "state" && selected.id === s.id ? " selected" : "") + (multi.includes(s.id) ? " multi" : "") + (connectFrom && connectFrom.id === s.id ? " selected" : ""));
     g.setAttribute("data-id", s.id);
-    const sc = stateColor(s); g.setAttribute("style", `--sc:${mixHex(sc, "#ffffff", STRIPE_TINT)};--sc-line:${mixHex(sc, "#ffffff", RIM_TINT)};--sc-fill:${mixHex(sc, "#ffffff", BOX_TINT)}`);
+    const sc = stateColor(s); const bt = boxTints(sc); g.setAttribute("style", `--sc:${bt.stripe};--sc-line:${bt.line};--sc-fill:${bt.fill}`);
     const bw = boxW(s);
     g.setAttribute("transform", `translate(${s.x - bw / 2},${s.y - 34})`);
     const r = document.createElementNS(svgNS, "rect"); r.setAttribute("width", bw); r.setAttribute("height", 68); r.setAttribute("rx", 14);
@@ -1082,6 +1189,12 @@ function mixHex(c, w, t) { const a = hexRgb(c), b = hexRgb(w); if (!a || !b) ret
 // colour strengths (white share; tune here): pages 8 %, canvas 3 % of the project colour; of the box colour: box fill
 // 11 %, rim 60 %, stripe 85 %
 const PAGE_TINT = 0.92, CANVAS_TINT = 0.97, BOX_TINT = 0.89, RIM_TINT = 0.4, STRIPE_TINT = 0.15;
+// the dark theme: the project colour mixed into the dark background (share of the background): pages 9 %, canvas
+// 4.5 %, box fill 16 % (boxes stay visible), rim and stripe a lighter shade of the box colour (readable on dark)
+const DARK_BASE = "#1f1f1f", PAGE_TINT_DARK = 0.91, CANVAS_TINT_DARK = 0.955, BOX_TINT_DARK = 0.84, RIM_TINT_DARK = 0.3, STRIPE_TINT_DARK = 0.12;
+function isDark() { return typeof document !== "undefined" && document.documentElement.dataset.theme === "dark"; }
+function boxTints(sc) { return isDark() ? { stripe: mixHex(sc, "#ffffff", STRIPE_TINT_DARK), line: mixHex(sc, "#ffffff", RIM_TINT_DARK), fill: mixHex(sc, DARK_BASE, BOX_TINT_DARK) }
+  : { stripe: mixHex(sc, "#ffffff", STRIPE_TINT), line: mixHex(sc, "#ffffff", RIM_TINT), fill: mixHex(sc, "#ffffff", BOX_TINT) }; }
 // the colour of this project's temperature when it belongs to a series (TEMPS), else null
 function seriesColor() {
   try {
@@ -1091,15 +1204,20 @@ function seriesColor() {
   } catch (e) { return null; }   // the series code is not set up yet (first drawing)
 }
 function projColor() { const p = sys.palette; return p && hexRgb(p.color) ? p.color : seriesColor() || hslHex(palHue(), 62, 47); }
-function pageColor() { return hexRgb(sys.page_color) ? sys.page_color : mixHex(projColor(), "#ffffff", PAGE_TINT); }
+// (a page colour set by hand is one of the light theme; the dark theme mixes the project colour into its background)
+function pageColor() { if (isDark()) return mixHex(projColor(), DARK_BASE, PAGE_TINT_DARK); return hexRgb(sys.page_color) ? sys.page_color : mixHex(projColor(), "#ffffff", PAGE_TINT); }
 function stateColor(s) { return hexRgb(s && s.color) ? s.color : projColor(); }
 // the colours as CSS variables: the dot, the header line, the page colour and still lighter versions of it (canvas,
 // side panels, dialogs)
 const PROJ_TINTS = { "--proj-bg": 0, "--proj-canvas": 1 - (1 - CANVAS_TINT) / (1 - PAGE_TINT), "--proj-side": 0.55, "--proj-side2": 0.2, "--proj-dlg": 0.7 };
+// dark: [background, its share] per surface: pages and canvas on the editor colour, side panels on the side bar
+// colour, dialogs and the status window on the widget colour of Dark Modern
+const PROJ_TINTS_DARK = { "--proj-bg": [DARK_BASE, PAGE_TINT_DARK], "--proj-canvas": [DARK_BASE, CANVAS_TINT_DARK], "--proj-side": ["#181818", 0.95], "--proj-side2": ["#181818", 0.93], "--proj-dlg": ["#202020", 0.95] };
 let PROJ_APPLIED = "";
 function applyProjColor() {
   const c = projColor(), pg = pageColor(), st = document.documentElement.style; st.setProperty("--proj", c);
-  Object.entries(PROJ_TINTS).forEach(([k, t]) => st.setProperty(k, mixHex(pg, "#ffffff", t)));
+  if (isDark()) Object.entries(PROJ_TINTS_DARK).forEach(([k, [base, t]]) => st.setProperty(k, mixHex(c, base, t)));
+  else Object.entries(PROJ_TINTS).forEach(([k, t]) => st.setProperty(k, mixHex(pg, "#ffffff", t)));
   PROJ_APPLIED = c + pg;
 }
 // a new random palette, at least 45° away from the current hue; clear: the states' own colours go too
@@ -1140,6 +1258,7 @@ function colorsDialog() {
   const baseReset = el("button", { onclick: () => { if (sys.palette) delete sys.palette.color; applyProjColor(); draw(); fill(); renderInspector(); } }, "reset");
   const page = el("input", { type: "color", value: pageColor(), title: "the background of the pages (drawing, MD, RETIS, Rates, dialogs); by default a light version of the project colour" });
   page.oninput = () => { sys.page_color = page.value; applyProjColor(); fill(); };
+  if (isDark()) { page.disabled = true; page.title = "the page colour of the light theme; the dark theme mixes the project colour into its dark background"; }
   const pageReset = el("button", { title: "back to the light version of the project colour", onclick: () => { delete sys.page_color; applyProjColor(); fill(); } }, "reset");
   const roll = el("button", { class: "primary", title: "a new random project colour; the states' own colours are reset to it", onclick: () => { rollPalette(true); base.value = projColor(); draw(); fill(); renderInspector(); } }, "🎲 Re-roll");
   dlg.append(el("div", { class: "row", style: "justify-content:space-between" }, el("h2", {}, "Project colours"), el("button", { onclick: close }, "×")),
@@ -3503,6 +3622,23 @@ async function showHome(reason) {
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
 $("#btn-home").onclick = () => showHome();
+// colour theme: auto (follows the system, prefers-color-scheme) / light / dark (VS Code's "Dark Modern"); per user in
+// this browser (localStorage designer.theme), not per project. The button in the header goes auto → light → dark.
+// <html data-theme> carries it (set early by the script in <head>, so the page never flashes light).
+const THEMES = ["auto", "light", "dark"], THEME_ICON = { auto: "◐", light: "☀", dark: "☾" };
+function themeMode() { const m = localStorage.getItem("designer.theme"); return THEMES.includes(m) ? m : "auto"; }
+function systemDark() { try { return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); } catch (e) { return false; } }
+function applyTheme(first) {
+  const m = themeMode(), dark = m === "dark" || (m === "auto" && systemDark());
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  const b = $("#btn-theme");
+  if (b) { b.textContent = THEME_ICON[m]; b.title = "colour theme: " + m + (m === "auto" ? " (follows the system: now " + (dark ? "dark" : "light") + ")" : "") + " — click for " + THEMES[(THEMES.indexOf(m) + 1) % THEMES.length]; }
+  if (!first) { applyProjColor(); draw(); }   // the project tints are mixed into the background of the theme
+}
+$("#btn-theme").onclick = () => { localStorage.setItem("designer.theme", THEMES[(THEMES.indexOf(themeMode()) + 1) % THEMES.length]); applyTheme(); };
+try { const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)"), on = () => { if (themeMode() === "auto") applyTheme(); };
+  if (mq && mq.addEventListener) mq.addEventListener("change", on); else if (mq && mq.addListener) mq.addListener(on); } catch (e) { /* no matchMedia: light */ }
+applyTheme(true);
 // staff paper behind the drawing (default on; remembered in the browser)
 function applyStaff() { const on = localStorage.getItem("designer.staff") !== "off"; $("#svg").classList.toggle("staff", on); $("#tool-staff").classList.toggle("on", on); }
 $("#tool-staff").onclick = () => { localStorage.setItem("designer.staff", localStorage.getItem("designer.staff") === "off" ? "on" : "off"); applyStaff(); };
