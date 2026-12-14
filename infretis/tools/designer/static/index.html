@@ -746,6 +746,7 @@
   #files-list div.old { color:var(--muted); font-weight:500; }
   #files-list span.oldtag { font-size:10.5px; font-weight:600; color:#8a5a00; background:#fdf3d8; border-radius:6px; padding:0 5px; margin-left:6px; }
   #files-foot { display:flex; gap:6px; align-items:center; margin:4px 0 2px; }
+  #files-list button.olddel { flex:0 0 auto; font-size:11px; padding:0 6px; margin-left:4px; }
   #files-foot { flex-wrap:wrap; } #files-foot button { white-space:nowrap; font-size:12px; padding:3px 9px; }
   #olddlg td { padding:3px 6px; vertical-align:top; } #olddlg td.sz { text-align:right; white-space:nowrap; }
   html[data-theme=dark] #files-head { background:#1c2730; border-color:#34495a; }
@@ -1703,19 +1704,25 @@ async function listFiles(dir) {
     filesDir = r.dir; filesParent = r.parent; $("#files-up").disabled = !r.parent;
     { const parts = r.dir.split("/").filter(Boolean), fd = $("#files-dir"); fd.innerHTML = ""; fd.title = r.dir;   // …/parent/<b>folder</b>
       fd.append(el("span", { class: "par" }, (parts.length > 2 ? "…/" : "/") + (parts.length > 1 ? parts[parts.length - 2] + "/" : "")), el("b", {}, parts[parts.length - 1] || "/")); }
-    if (sys.workdir && r.dir === sys.workdir) refreshOldFiles();
+    if (sys.workdir && (r.dir === sys.workdir || r.dir.startsWith(sys.workdir + "/"))) await refreshOldFiles();   // old folders get 🗑
     const list = $("#files-list"); list.innerHTML = "";
     if (!r.exists) { list.append(el("div", { class: "hint" }, "this folder does not exist yet")); return; }
     r.dirs.forEach(n => {
       // single click opens the folder (after a short wait, so that a double-click is not swallowed by the redraw);
       // double-click or the button makes it the project folder
       const path = r.dir + "/" + n; let timer = null;
+      // a folder kept aside, or one that holds such folders (transitions_failed/, md_old/): marked old, with 🗑
+      const isOld = OLD_DIRS.has(n) || OLD_FILES.some(e => e.path === path);
+      const olds = isOld ? OLD_FILES.filter(e => e.path === path || e.path.startsWith(path + "/")) : [];
       const use = el("button", { class: "useproj", title: "use " + path + " as the project folder (loads its system.json)", onclick: ev => { ev.stopPropagation(); clearTimeout(timer); openProject(path); } }, "use as project");
       list.append(el("div", { class: "dir", title: "click: open the folder; double-click or 'use as project': make it the project folder",
         onclick: () => { clearTimeout(timer); timer = setTimeout(() => listFiles(path), 280); },
         ondblclick: ev => { ev.stopPropagation(); clearTimeout(timer); openProject(path); } }, el("span", { class: "ic" }, "\u{1F4C1}"), el("span", { class: "nm" }, n),
-        OLD_DIRS.has(n) ? el("span", { class: "oldtag", title: "kept aside when something was written anew: 🗑 Old files below deletes it" }, "old") : "", use));
-      if (OLD_DIRS.has(n)) list.lastChild.classList.add("old");
+        OLD_DIRS.has(n) ? el("span", { class: "oldtag", title: "kept aside when something was written anew" }, "old") : "",
+        olds.length ? el("span", { class: "sz" }, fmtSize(olds.reduce((a, e) => a + (e.bytes || 0), 0))) : "",
+        olds.length ? el("button", { class: "olddel", title: (olds.length > 1 ? "delete the " + olds.length + " old folders in " + n : "delete this old folder") + " (" + fmtSize(olds.reduce((a, e) => a + (e.bytes || 0), 0)) + ")",
+          onclick: ev => { ev.stopPropagation(); clearTimeout(timer); deleteOld(olds); } }, "🗑") : "", use));
+      if (isOld) list.lastChild.classList.add("old");
     });
     r.files.forEach(f => {
       const path = r.dir + "/" + f.name;
@@ -1738,6 +1745,18 @@ async function refreshOldFiles() {
   const tot = OLD_FILES.reduce((a, e) => a + (e.bytes || 0), 0);
   b.hidden = !OLD_FILES.length; b.textContent = "🗑 Old files (" + OLD_FILES.length + ", " + fmtSize(tot) + ")";
 }
+// delete old folders (entries of OLD_FILES) after a confirmation; the server deletes only folders on its own list
+async function deleteOld(entries) {
+  if (!entries.length) return false;
+  const tot = fmtSize(entries.reduce((a, e) => a + (e.bytes || 0), 0));
+  const what = entries.length === 1 ? entries[0].path : entries.length + " old folders (" + [...new Set(entries.map(e => e.name))].slice(0, 6).join(", ") + (entries.length > 6 ? " …" : "") + ")";
+  if (!confirm("Delete " + what + ", " + tot + "?\n\nGone for good (their old paths and frames). Runs and MDs in use are not touched.")) return false;
+  busy(true, "deleting " + entries.length + " old folder(s)");
+  try { const r = await api("/api/delete_old", { workdir: sys.workdir, paths: entries.map(e => e.path), dry: false });
+    log("deleted " + r.deleted.length + " old folder(s), " + fmtSize(r.bytes) + " freed" + (Object.keys(r.skipped).length ? "\nskipped: " + Object.entries(r.skipped).map(([p, w]) => p + " (" + w + ")").join(", ") : ""), "ok"); }
+  catch (e) { log(e.message, "bad"); }
+  busy(false); await refreshOldFiles(); listFiles(filesDir); return true;
+}
 $("#files-old").onclick = async () => {
   await refreshOldFiles(); if (!OLD_FILES.length) { log("no old folders in this project", "ok"); return; }
   const ov = el("div", { id: "overlay" }), close = () => ov.remove(), tb = el("table", { id: "olddlg" }), boxes = [];
@@ -1751,13 +1770,8 @@ $("#files-old").onclick = async () => {
   const total = el("b", {}), sum = () => { const ch = OLD_FILES.filter((e, i) => boxes[i].checked); total.textContent = ch.length + " of " + OLD_FILES.length + " checked, " + fmtSize(ch.reduce((a, e) => a + (e.bytes || 0), 0)); };
   boxes.forEach(b => { b.onchange = sum; }); sum();
   const go = el("button", { class: "primary", onclick: async () => {
-    const paths = boxes.filter(b => b.checked).map(b => b.dataset.path); if (!paths.length) { close(); return; }
-    if (!confirm("Delete " + total.textContent + "?\n\nThese folders are gone for good (their old paths and frames). Runs and MDs in use are not touched.")) return;
-    close(); busy(true, "deleting " + paths.length + " old folder(s)");
-    try { const r = await api("/api/delete_old", { workdir: sys.workdir, paths, dry: false });
-      log("deleted " + r.deleted.length + " old folder(s), " + fmtSize(r.bytes) + " freed" + (Object.keys(r.skipped).length ? "\nskipped: " + Object.entries(r.skipped).map(([p, w]) => p + " (" + w + ")").join(", ") : ""), "ok"); }
-    catch (e) { log(e.message, "bad"); }
-    busy(false); await refreshOldFiles(); listFiles(filesDir);
+    const chosen = OLD_FILES.filter((e, i) => boxes[i].checked); if (!chosen.length) { close(); return; }
+    ov.style.display = "none"; if (await deleteOld(chosen)) close(); else ov.style.display = "";
   } }, "Delete the checked");
   ov.append(el("div", { class: "dlg" }, el("h3", {}, "Old files"), el("div", { class: "hint" },
     "Folders kept aside when a run, a state MD or an MD piece was written anew (transitions_failed/, md_old/, md_partial_old/), in this project and its temperatures. Nothing reads them any more; they only keep the old paths for a look back."),

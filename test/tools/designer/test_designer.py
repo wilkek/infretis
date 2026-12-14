@@ -1493,3 +1493,25 @@ def test_failure_before_the_folder_was_written_anew_counts_as_inspected(tmp_path
     os.utime(run / "slurm-77.log", (now - 600, now - 600))     # the folder was written anew after the job
     f = G.failure(str(run))
     assert f["inspected"] and f["rewritten"]
+
+
+@pytest.mark.skipif(importlib.util.find_spec("turtlemd") is None, reason="turtlemd not installed")
+def test_generate_computes_the_order_parameters_on_the_md(tmp_path):
+    """Generate runs evaluates every run's order parameter on the frames of its finished state MDs: the MD page
+    shows them without a separate computation."""
+    from infretis.tools.designer import probe as PR
+
+    s = system(settings={"timestep": 0.0002, "subcycles": 2}, workdir=str(tmp_path))
+    s["settings"]["md_nsteps"] = 25
+    r = S.api_generate(s, str(tmp_path))
+    assert not [m for m in r["made"] if "λ on the state MDs" in m]       # no MD yet: nothing to evaluate
+    mdir = tmp_path / "md" / "bound"
+    cwd = os.getcwd()
+    try:
+        PR.main([str(mdir), str(mdir / "conf.xyz"), "25", str(mdir / "probe.json"), "0", "--keep"])
+    finally:
+        os.chdir(cwd)
+    r = S.api_generate(s, str(tmp_path))
+    assert any(m.startswith("λ on the state MDs (MD page)") for m in r["made"]), r["made"]
+    st = S.api_md_stats({"system": s}, str(tmp_path))                     # cached: no compute flag needed
+    assert st["bound_to_free"]["keys"]["a"]["frames_total"] == 25 and not st["bound_to_free"].get("needs_compute")

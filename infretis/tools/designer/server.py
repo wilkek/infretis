@@ -2013,7 +2013,25 @@ def api_generate(system: Dict[str, Any], default_workdir: str, progress=None) ->
     progress("writing the MD and run directories")
     made = gen.generate(system, wd)
     made += generate_inspects(system, wd)
+    made += generate_md_lambdas(system, wd, progress)
     return {"made": made, "system": system, "workdir": wd, "md": gen.md_status(system, wd)}
+
+
+def generate_md_lambdas(system: Dict[str, Any], wd: str, progress) -> List[str]:
+    """The order parameter of every run on every frame of its finished state MDs (md_stats.json in the run), so the
+    MD page shows them right after Generate; an MD done with them already is skipped. A failure here never stops
+    Generate: the MD page offers the computation again."""
+    if not any(v["done"] for v in gen.md_status(system, wd).values()):
+        return []
+    try:
+        progress("λ of every run on the frames of its state MDs")
+        r = api_md_stats({"system": system, "compute": True}, wd, progress)
+    except Exception as err:  # pylint: disable=broad-except
+        return [f"λ on the state MDs not computed ({err}): the MD page offers it"]
+    done = sorted(n for n, v in r.items() if isinstance(v, dict) and v.get("keys"))
+    bad = sorted(n for n, v in r.items() if isinstance(v, dict) and v.get("error"))
+    return ([f"λ on the state MDs (MD page): {len(done)} run(s)"] if done else []) + \
+        [f"{n}: λ on the state MDs failed (see the MD page)" for n in bad]
 
 
 def generate_inspects(system: Dict[str, Any], wd: str) -> List[str]:
