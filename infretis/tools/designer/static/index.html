@@ -412,10 +412,10 @@
   /* ⌂ Home: a house with a note for a door, a larger target than the other buttons
      (the ::after reaches into the gaps next to it); the RETISsimo logo leads home as well */
   #btn-home { position:relative; display:inline-flex; align-items:center; gap:7px; min-height:38px; padding:4px 15px 4px 10px; border:0; border-radius:999px;
-    background:linear-gradient(135deg, var(--logo-f1), var(--logo-f2) 65%, var(--logo-f3)); color:#fff; font-weight:700; letter-spacing:.01em;
+    background:linear-gradient(135deg, var(--logo-f1), var(--logo-f2) 35%, var(--logo-f3) 92%); color:#fff; font-weight:700; letter-spacing:.01em;
     box-shadow:0 2px 8px rgba(var(--logo-glow),.35), inset 0 1px 0 rgba(255,255,255,.25); transition:transform .12s, box-shadow .12s, filter .12s; }
   #btn-home::after { content:""; position:absolute; inset:-6px -5px; border-radius:999px; }
-  #btn-home:hover:not(:disabled) { background:linear-gradient(135deg, var(--logo-f1), var(--logo-f2) 65%, var(--logo-f3)); border:0; filter:brightness(1.1);
+  #btn-home:hover:not(:disabled) { background:linear-gradient(135deg, var(--logo-f1), var(--logo-f2) 35%, var(--logo-f3) 92%); border:0; filter:brightness(1.1);
     transform:translateY(-1px); box-shadow:0 5px 16px rgba(var(--logo-glow),.45), inset 0 1px 0 rgba(255,255,255,.3); }
   #btn-home:active:not(:disabled) { transform:translateY(0); filter:brightness(.97); }
   #btn-home svg { width:24px; height:24px; flex:none; background:none; border:0; fill:none; stroke:currentColor; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; overflow:visible; }
@@ -548,7 +548,7 @@
   nav#steps .pgroup.done .plabel .pnum { background:var(--ok); color:#fff; }
   nav#steps .pgroup.on, html[data-theme=dark] nav#steps .pgroup.on { border-color:transparent; background:var(--panel); box-shadow:0 0 0 2px var(--logo-f2), 0 6px 20px rgba(var(--logo-glow),.28); }
   nav#steps .pgroup.on .plabel, html[data-theme=dark] nav#steps .pgroup.on:not(.folded) .plabel { align-self:stretch; margin:-1px 4px -1px -1px; padding:0 15px 0 10px; border-right:none; border-radius:13px 0 0 13px;
-    background:linear-gradient(135deg, var(--logo-f1), var(--logo-f2) 70%, var(--logo-f3)); color:#fff; }
+    background:linear-gradient(135deg, var(--logo-f1), var(--logo-f2) 35%, var(--logo-f3) 92%); color:#fff; }
   nav#steps .pgroup.on .plabel .pnum { background:rgba(255,255,255,.24); color:#fff; }
   nav#steps .pgroup.on .plabel:hover, html[data-theme=dark] nav#steps .pgroup.on:not(.folded) .plabel:hover { color:#fff; }
   nav#steps .pgroup.folded.next { border-color:var(--accent); animation:nextBreath 2.6s ease-in-out infinite; }
@@ -877,8 +877,18 @@ async function runJob(path, body, label) {
 }
 let BUSY = false;
 function busy(on, text) { BUSY = !!on; $("#busy").textContent = on ? (text || "working...") : ""; document.querySelectorAll("header button").forEach(b => b.disabled = !!on); if (!on) updateRunButtons(); }
+// the project open in the page: PROJ_GEN counts the projects opened; a status answer for an earlier one is dropped,
+// and its pending read-only requests are cancelled (PROJ_ABORT), so they neither hold the browser's few connections
+// to the server nor overwrite the new project's status
+let PROJ_GEN = 0, PROJ_ABORT = new AbortController();
+const CANCELABLE = new Set(["/api/md", "/api/status", "/api/state_network", "/api/md_stats", "/api/cv_status", "/api/outsource_status", "/api/temperatures", "/api/cached_status"]);
+function forgetProject() { PROJ_GEN++; PROJ_ABORT.abort(); PROJ_ABORT = new AbortController(); }
 async function api(path, body) {
-  const res = await fetch(path, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+  const opt = body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {};
+  if (CANCELABLE.has(path.split("?")[0]) && !(body && body.compute)) opt.signal = PROJ_ABORT.signal;
+  let res;
+  try { res = await fetch(path, opt); }
+  catch (e) { if (e.name === "AbortError") { const err = new Error("cancelled: another project was opened"); err.aborted = true; throw err; } throw e; }
   const data = await res.json();
   if (!res.ok || data.error) { throw new Error(data.error + (data.trace ? "\n" + data.trace : "")); }
   return data;
@@ -2379,9 +2389,11 @@ async function loadMdStats(compute, filter) {
   try {
     sync(); if (!sys.transitions.length) { MDSTATS = {}; return; }
     const body = { system: sys, compute: !!compute, ...(filter || {}) };
+    const g = PROJ_GEN;
     const r = compute ? await runJob("/api/md_stats", body, "λ on the MD") : await api("/api/md_stats", body);
+    if (g !== PROJ_GEN) return;
     if (filter) Object.assign(MDSTATS, r); else MDSTATS = r;
-  } catch (e) { if (compute) log(e.message, "bad"); }
+  } catch (e) { if (compute && !e.aborted) log(e.message, "bad"); }
 }
 function svgEl(tag, attrs, text) { const e = document.createElementNS(svgNS, tag); Object.entries(attrs).forEach(([k, v]) => e.setAttribute(k, v)); if (text !== undefined) e.textContent = text; return e; }
 function axNum(v, lo, hi) { return fmt(Math.abs(v) < 1e-6 * (hi - lo) ? 0 : v); }
@@ -2515,11 +2527,15 @@ function mdText(m) {
   return m.generated ? "generated (md.sh), not run" : "not generated";
 }
 async function refreshMd() {
-  try { sync(); if (!sys.transitions.length) { MD = {}; } else { MD = await api("/api/md", { system: sys }); } } catch (e) { MD = {}; }
+  const g = PROJ_GEN; let md;
+  try { sync(); md = !sys.transitions.length ? {} : await api("/api/md", { system: sys }); } catch (e) { md = e.aborted ? null : {}; }
+  if (g !== PROJ_GEN || md === null) return;
+  MD = md;
   updateRunButtons();
   const mp = $("#md-prog");   // the MD sheet shows the progress without being drawn anew
   if (mp && PAGE === "md") { const m = Object.values(MD || {}).find(x => x.id === MD_TAB); if (m) { mp.innerHTML = ""; mp.append(progBar(m) || "", mdText(m) + " — " + m.dir); } }
   await loadMdStats(false);
+  if (g !== PROJ_GEN) return;
   renderSteps(); draw();
 }
 function mdLine(s) {
@@ -2629,7 +2645,14 @@ $("#btn-md").onclick = async () => {
 };
 // read the system.json of a project folder into the page (openProject: the explorer, Home, the start)
 // pre: the /api/system answer when the caller has it already (openProject); the drawing shows before the status is in
-async function loadProjectFrom(dir, pre = null) { SAVE_DIR = null; busy(true, "loading"); try { const r = pre || await api("/api/system?workdir=" + encodeURIComponent(dir)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); STATUS_KNOWN = false; VIEW_X = 0; VIEW_Y = 0; markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("opened " + r.workdir + ": everything is saved there by itself (⧉ Copy to… makes a copy in another folder)", "ok"); workdirInfo(); MD = {}; STATUS = null; RATES = {}; renderSteps(); draw(); fitIfOut(); busy(true, "loading the status of the MDs and runs"); await refreshAll(); if (PAGE === "rates") { renderRatesSide(); draw(); renderInspector(); fitZoom(false); } else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); }
+async function loadProjectFrom(dir, pre = null) { SAVE_DIR = null; forgetProject(); busy(true, "loading"); try { const r = pre || await api("/api/system?workdir=" + encodeURIComponent(dir)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); STATUS_KNOWN = false; VIEW_X = 0; VIEW_Y = 0; markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("opened " + r.workdir + ": everything is saved there by itself (⧉ Copy to… makes a copy in another folder)", "ok"); workdirInfo(); MD = {}; STATUS = null; RATES = {}; MDSTATS = {}; STATE_FE = null; STATUS_AT = null; const g = PROJ_GEN;
+      let c = {}; try { c = await api("/api/cached_status?workdir=" + encodeURIComponent(r.workdir)); } catch (e) { c = {}; }   // its last status, shown at once
+      if (g !== PROJ_GEN) return;
+      if (c.md) MD = c.md;
+      if (c.status) { STATUS = c.status; Object.entries(STATUS).forEach(([n, v]) => { v.name = n; RATES[v.transition] = v; }); }   // STATUS_KNOWN stays false: nothing can be deleted on it
+      const at = c.status_at || c.md_at; if (at) STATUS_AT = new Date(at * 1000);
+      updateRunButtons(); renderSteps(); draw(); fitIfOut();
+      busy(true, at ? "status of " + STATUS_AT.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) + " shown; loading the current one" : "loading the status of the MDs and runs"); await refreshAll(); if (g !== PROJ_GEN) return; if (PAGE === "rates") { renderRatesSide(); draw(); renderInspector(); fitZoom(false); } else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); }
 $("#btn-auto").onclick = async () => { sync(); busy(true, "detecting order parameters"); try { const r = await api("/api/auto", { system: sys }); sys = r.system; resetUndo(); log("order parameters chosen for " + r.chosen.length + " transitions", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); draw(); renderInspector(); };
 $("#btn-generate").onclick = async () => { if (!needName()) return; sync(); busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; markSaved(sys.workdir || $("#workdir").value); log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
 $("#btn-submit").onclick = async () => {
@@ -2663,7 +2686,7 @@ let STATUS = null;
 let STATUS_KNOWN = false;   // the run status of this project has arrived (until then nothing may be deleted: a started run would not look locked yet)
 let STATUS_AT = null;       // when the status was last looked up
 async function openStatus() {
-  $("#output").classList.add("open"); renderOutput();
+  $("#output").classList.add("open"); renderOutput(); loadTempStatus(true);   // the other temperatures: in the background
   if (BUSY) return;
   busy(true, "status"); try { await refreshAll(); const runs = Object.values(STATUS || {}), mds = Object.values(MD || {});
     const bad = runs.filter(v => v.slurm && /FAILED|CANCELLED|TIMEOUT|OUT_OF_MEM|NODE_FAIL/.test(v.slurm.state || "")).length + mds.filter(mdFailed).length;
@@ -2884,8 +2907,52 @@ function lbBox(v) {
     el("div", { class: "hint" }, "P(λ_B | λ) = P_cross(λ_B) / P_cross(λ) is the share of the paths crossing λ that go on to λ_B. " + (c.final ? "Checked on the P_cross the production interfaces were placed from (" + c.source + ")." : "Checked on the P_cross of the short infinit rounds so far; the final check, before production, uses the P_cross the production interfaces are placed from.") + " " + (c.auto ? "infinit runs the same check after every short round and moves λ_B one step further into B when it is not committed (the next low quantile of B's MD; only with ≥ 20 paths reaching λ_B, at most twice); λ_B and the cap can also be set by hand (Adjust this run)." : "λ_B moves only by hand here (Adjust this run): the automatic move is off or the production run has started.")
     + ((c.moves || []).length ? " Moved so far: " + c.moves.map(m => fmt(m[1]) + " → " + fmt(m[2]) + " after round " + (m[0] + 1)).join(", ") + "." : "")));
 }
+// the status window in a temperature series: the open temperature first (as before), then every other one in short
+// (its MD and runs), from its last status file at once (api_cached_status) and fresh when the window is opened
+let TEMP_STATUS = {};   // member folder -> {T, md, status, at, error}
+const tUnit = () => (TEMPS && TEMPS.T_unit === "K") ? " K" : "";
+async function loadTempStatus(fresh) {
+  const ms = ((TEMPS || {}).members || []).filter(m => !m.open);
+  if (!ms.length) { TEMP_STATUS = {}; return; }
+  const g = PROJ_GEN, enc = encodeURIComponent, redraw = () => { if (g === PROJ_GEN && $("#output").classList.contains("open")) renderOutput(); };
+  await Promise.all(ms.map(async m => {
+    if (!TEMP_STATUS[m.workdir] || !TEMP_STATUS[m.workdir].status) {
+      try { const c = await api("/api/cached_status?workdir=" + enc(m.workdir)); if (g !== PROJ_GEN) return;
+        TEMP_STATUS[m.workdir] = { T: m.T, md: c.md, status: c.status, at: c.status_at || c.md_at }; redraw(); } catch (e) { if (e.aborted) return; }
+    }
+    if (!fresh) return;
+    try {
+      const r = await api("/api/system?workdir=" + enc(m.workdir)); if (!r.system || g !== PROJ_GEN) return;
+      const ms2 = r.system; ms2.workdir = r.workdir;
+      const [md, st] = await Promise.all([ms2.transitions.length ? api("/api/md", { system: ms2 }) : {}, ms2.transitions.length ? api("/api/status", { system: ms2 }) : {}]);
+      if (g !== PROJ_GEN) return;
+      TEMP_STATUS[m.workdir] = { T: m.T, md, status: st, at: Date.now() / 1000 };
+    } catch (e) { if (e.aborted || g !== PROJ_GEN) return; TEMP_STATUS[m.workdir] = { ...(TEMP_STATUS[m.workdir] || {}), T: m.T, error: e.message.split("\n")[0] }; }
+    redraw();
+  }));
+}
+function tempStatusSection(m) {
+  const d = TEMP_STATUS[m.workdir] || {}, runs = Object.entries(d.status || {}).map(([n, v]) => ({ ...v, name: n })).sort((x, y) => x.name.localeCompare(y.name));
+  const mds = Object.values(d.md || {}), at = d.at ? new Date(d.at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) : null;
+  const facts = [mds.length ? mds.filter(x => x.done).length + " of " + mds.length + " MD done" : "", runs.filter(runActive).length + " runs running",
+    runs.filter(runFailed).length ? runs.filter(runFailed).length + " failed" : "", runs.filter(v => v.finished || runConverged(v)).length + " finished or converged"].filter(Boolean).join(" · ");
+  const sec = el("details", { class: "statsec", open: true }, el("summary", {}, el("h3", { style: "display:inline" }, "T = " + m.T + tUnit()),
+    el("span", { class: d.error ? "bad" : "hint" }, "  " + (d.status ? facts : "") + (d.error ? "  " + d.error : at ? "  (as of " + at + ")" : "  loading…")),
+    el("button", { style: "margin-left:10px", title: "open this temperature", onclick: ev => { ev.preventDefault(); $("#output").classList.remove("open"); TSERIES = null; openRecent(m.workdir); } }, "open")));
+  if (d.status && runs.length) {
+    const t = el("table", {}, el("tr", {}, ...["run", "phase", "infinit rounds", "accepted paths", "crossing probability so far"].map(x => el("th", {}, x))));
+    runs.forEach(v => { const bad = v.slurm && /FAILED|CANCELLED|TIMEOUT|OUT_OF_MEM|NODE_FAIL/.test(v.slurm.state || "");
+      t.append(el("tr", {}, el("td", {}, v.name), el("td", { class: bad || (v.failed_start && !jobActive(v)) ? "bad" : "" }, !v.exists ? "not generated" : !v.started ? (jobActive(v) ? "queued" : "generated, not started") : runPhase(v)),
+        el("td", { class: "num" }, v.started ? `${v.rounds_done}${v.rounds_total ? " of " + v.rounds_total : ""}` : ""), el("td", { class: "num" }, v.started ? String(v.accepted_paths ?? 0) : ""),
+        el("td", { class: "num" }, v.pcross_end !== undefined ? pcText(v, true) : ""))); });
+    sec.append(t);
+  } else if (d.status) sec.append(el("div", { class: "hint" }, "no runs generated yet"));
+  return sec;
+}
 function renderOutput() {
   const body = $("#output-body"); body.innerHTML = "";
+  const others = ((TEMPS || {}).members || []).filter(m => !m.open), here = ((TEMPS || {}).members || []).find(m => m.open);
+  if (others.length && here) body.append(el("h2", { style: "margin:4px 0 6px" }, "T = " + here.T + tUnit() + " (open)"));
   $("#status-when").textContent = STATUS_AT ? "updated " + STATUS_AT.toLocaleTimeString() + " — the page looks again every minute while a job runs" : "";
   if (!STATUS) { body.textContent = sys.transitions.length ? "loading…" : "no runs yet: draw states and arrows, then Generate runs"; return; }
   const runs = Object.values(STATUS).sort((x, y) => x.name.localeCompare(y.name));
@@ -2937,6 +3004,8 @@ function renderOutput() {
     } else line(v.from, v.to[0], r ? { pp: r.per_phase_point, pt: r.per_time, unit: r.time_unit } : null, "");
   });
   body.append(rt);
+  if (others.length) { body.append(el("h2", { style: "margin:18px 0 6px" }, "The other temperatures"));
+    others.slice().sort((x, y) => x.T - y.T).forEach(m => body.append(tempStatusSection(m))); }
   body.append(el("div", { class: "hint", style: "margin-top:8px" }, "Rates come from the analysis of each run (Analyse all runs, or Analyse this run on its RETIS page), or from a wham/runav_rate.txt run by hand, whichever is newer. A branching run gives one rate to any end state; it is split by the weighted share of the end states among its reactive paths (second column of order.txt). Rates per time use the engine's time step × subcycles."));
 }
 $("#output-close").onclick = () => $("#output").classList.remove("open");
@@ -2990,7 +3059,8 @@ function updateRunButtons() {
   else setRunButton(bs, "", false, runs.length ? "every run is finished (or does not occur)" : "press Generate runs first");
 }
 async function refreshStatus() {
-  try { sync(); if (!sys.transitions.length) { STATUS = {}; RATES = {}; } else { const r = await api("/api/status", { system: sys }); STATUS = r; RATES = {}; Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); } STATUS_KNOWN = true; } catch (e) { if (/no such|not found|No system/i.test(e.message)) STATUS_KNOWN = true; if (!/no such|not found|No system/i.test(e.message) && e.message !== STATUS_ERR) { STATUS_ERR = e.message; log("Status failed: " + e.message, "bad"); } }
+  const g = PROJ_GEN;
+  try { sync(); if (!sys.transitions.length) { STATUS = {}; RATES = {}; } else { const r = await api("/api/status", { system: sys }); if (g !== PROJ_GEN) return; STATUS = r; RATES = {}; Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); } STATUS_KNOWN = true; } catch (e) { if (g !== PROJ_GEN || e.aborted) return; if (/no such|not found|No system/i.test(e.message)) STATUS_KNOWN = true; if (!/no such|not found|No system/i.test(e.message) && e.message !== STATUS_ERR) { STATUS_ERR = e.message; log("Status failed: " + e.message, "bad"); } }
 }
 let STATUS_ERR = "";
 let LOCKED = null;
@@ -3006,7 +3076,9 @@ function shownChanged() {
   return false;
 }
 async function refreshAll() {
-  await Promise.all([refreshMd(), refreshStatus()]); STATUS_AT = new Date(); await refreshStateFE();   // MD and runs side by side
+  const g = PROJ_GEN;
+  await Promise.all([refreshMd(), refreshStatus()]); if (g !== PROJ_GEN) return;   // MD and runs side by side
+  STATUS_AT = new Date(); await refreshStateFE(); if (g !== PROJ_GEN) return;
   const lk = engineLocked(); if (lk !== LOCKED) { LOCKED = lk; renderEngineForm(); }
   updateRunButtons(); draw(); renderOutput(); renderInspector(); refreshOutsource(); refreshTemps();
   if (PAGE === "md") { if (shownChanged()) renderMdPage(); else renderMdTabs(); }
@@ -3410,7 +3482,9 @@ function tempSeriesCard() {
 let STATE_FE = null;
 async function refreshStateFE() {
   if (!sys.transitions.length || !Object.keys(STATUS || {}).length) { STATE_FE = null; return; }
-  try { STATE_FE = await api("/api/state_network", { system: sys, status: STATUS }); } catch (e) { STATE_FE = { error: e.message.split("\n")[0] }; }
+  const g = PROJ_GEN; let fe;
+  try { fe = await api("/api/state_network", { system: sys, status: STATUS }); } catch (e) { fe = { error: e.message.split("\n")[0] }; }
+  if (g === PROJ_GEN) STATE_FE = fe;
 }
 const fF = (x, e) => x === null || x === undefined ? "–" : (+x).toFixed(2) + (e ? " ± " + (+e).toFixed(2) : "");
 const fP = p => p === null || p === undefined ? "–" : p >= 0.001 ? (100 * p).toFixed(p >= 0.1 ? 1 : 2) + " %" : p.toExponential(1);
@@ -4672,7 +4746,7 @@ async function openRecent(path) {
 function newProject(name, folder) {
   SAVE_DIR = null; LAST_SAVED = null;
   sys = { name: "", workdir: "", engine: { class: "ase", settings: {}, files: {} }, settings: {}, states: [], transitions: [] };
-  rollPalette(true); resetUndo(); STATUS = {}; RATES = {}; STATUS_KNOWN = false; MD = {}; MDSTATS = {}; STATE_FE = null; RETIS_TAB = null; MD_TAB = null;
+  forgetProject(); rollPalette(true); resetUndo(); STATUS = {}; RATES = {}; STATUS_KNOWN = false; MD = {}; MDSTATS = {}; STATE_FE = null; RETIS_TAB = null; MD_TAB = null;
   projectParent = folder.replace(/\/+$/, "") || BASE; autoWorkdir = null; $("#workdir").value = projectParent; $("#sysname").value = name; sys.name = name;
   projectFolder(); listFiles(projectParent); renderEngineForm(); renderTomlInfo(); select(null); showPage("scheme"); draw(); renderInspector(); updateRunButtons(); renderSteps();
   log("new project " + name + " in " + $("#workdir").value + ": pick the engine, draw the states and arrows (saved there by itself)", "ok");

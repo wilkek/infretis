@@ -1913,6 +1913,42 @@ def api_system_save(system: Dict[str, Any], default_workdir: str) -> Dict[str, A
     return out
 
 
+STATUS_CACHE = os.path.join(".infretissimo", "last_status.json")   # in the project folder
+
+
+def status_cached(wd: str, key: str, payload: Any) -> Any:
+    """``payload`` (the answer of /api/status or /api/md) also into STATUS_CACHE of the project ``wd``, so the page
+    shows it at once when the project is opened again, while the current one loads (api_cached_status). Never
+    fails the request; a folder without system.json gets no cache."""
+    try:
+        if os.path.isfile(os.path.join(wd, "system.json")):
+            fname = os.path.join(wd, STATUS_CACHE)
+            try:
+                with open(fname, encoding="utf-8") as fh:
+                    data = json.load(fh)
+            except (OSError, ValueError):
+                data = {}
+            data[key], data[key + "_at"] = json_safe(payload), time.time()
+            os.makedirs(os.path.dirname(fname), exist_ok=True)
+            tmp = f"{fname}.{os.getpid()}.{threading.get_ident()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, fname)
+    except (OSError, TypeError, ValueError):
+        pass
+    return payload
+
+
+def api_cached_status(workdir: str) -> Dict[str, Any]:
+    """The last status and MD answers of the project (status_cached; {} when there are none): read at once."""
+    try:
+        with open(os.path.join(workdir, STATUS_CACHE), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def api_system_load(workdir: str) -> Dict[str, Any]:
     wd = os.path.abspath(os.path.expanduser(workdir))
     fname = os.path.join(wd, "system.json")
@@ -1992,7 +2028,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):   # the page cancelled it (another project opened)
+            pass
 
     def do_GET(self):
         path = self.path.split("?")[0]
@@ -2055,6 +2094,8 @@ class Handler(BaseHTTPRequestHandler):
                                  "workdir": os.path.abspath(self.workdir), "partitions": api_partitions()})
             elif path == "/api/system":
                 self._json(200, api_system_load(query.get("workdir") or self.workdir))
+            elif path == "/api/cached_status":
+                self._json(200, api_cached_status(query.get("workdir") or self.workdir))
             elif path == "/api/job":
                 self._json(200, api_job(query.get("id", "")))
             elif path == "/api/files":
@@ -2091,7 +2132,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json(200, api_probe(body, self.workdir))
             elif self.path == "/api/md":
-                self._json(HTTPStatus.OK, api_md(body["system"], self.workdir))
+                self._json(HTTPStatus.OK, status_cached(_workdir(gen.normalize(body["system"]), self.workdir), "md",
+                                                        api_md(body["system"], self.workdir)))
             elif self.path == "/api/submit_md":
                 self._json(HTTPStatus.OK, api_submit_md(body, self.workdir))
             elif self.path == "/api/md_stats":
@@ -2218,7 +2260,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, api_submit(body, self.workdir))
             elif self.path == "/api/status":
                 system = body["system"]
-                self._json(200, gen.status(system, _workdir(system, self.workdir)))
+                wd = _workdir(system, self.workdir)
+                self._json(200, status_cached(wd, "status", gen.status(system, wd)))
             else:
                 self._json(404, {"error": "not found"})
         except Exception as err:  # pylint: disable=broad-except
@@ -2304,7 +2347,10 @@ def _serve(workdir: str, port: int, host: str) -> int:
     import signal
 
     Handler.workdir = os.path.abspath(workdir)
-    server = ThreadingHTTPServer((host, port), Handler)
+    class _Server(ThreadingHTTPServer):
+        request_queue_size = 64   # a page asks several things at once; the default 5 refuses connections while they run
+
+    server = _Server((host, port), Handler)
     # stop on SIGTERM ('stop') as on Ctrl+C
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print(f"InfRETISsimo - compose your rate network: http://{host}:{port}/  (workdir {Handler.workdir})", flush=True)
