@@ -1317,7 +1317,39 @@ function celebrateConverged(runs) {
   const names = Object.entries(runs).filter(([n, v]) => fresh.includes(v.dir || n)).map(([n]) => n);
   log("✓ converged: " + names.join(", "), "ok"); playMotif("converged");
 }
-function updateSoundButton() { const b = $("#btn-sound"); if (b) { b.textContent = soundOn() ? "🔊" : "🔇"; b.title = "sounds: a note per page (do re mi fa so), a short tune when something is done, a fanfare when a run converges: " + (soundOn() ? "on" : "off"); } }
+// a run that failed: a crash (a burst of noise like a cymbal, a thump, a dissonant fall), once per failure; the runs
+// failed already when a project is first seen here are taken in silently, a run that fails again after a restart
+// crashes again
+function playCrash() {
+  if (!soundOn()) return;
+  try {
+    const out = audioOut(), t = AUDIO.currentTime + 0.03, r = AUDIO.sampleRate, n = Math.floor(1.6 * r);
+    const buf = AUDIO.createBuffer(1, n, r), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = Math.random() * 2 - 1;
+    const src = AUDIO.createBufferSource(), hp = AUDIO.createBiquadFilter(), g = AUDIO.createGain();
+    src.buffer = buf; hp.type = "highpass"; hp.frequency.value = 2500;
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.16, t + 0.004); g.gain.exponentialRampToValueAtTime(0.0001, t + 1.5);
+    src.connect(hp); hp.connect(g); g.connect(out); src.start(t); src.stop(t + 1.6);
+    const o = AUDIO.createOscillator(), og = AUDIO.createGain();
+    o.type = "sine"; o.frequency.setValueAtTime(130, t); o.frequency.exponentialRampToValueAtTime(38, t + 0.45);
+    og.gain.setValueAtTime(0.0001, t); og.gain.exponentialRampToValueAtTime(0.32, t + 0.01); og.gain.exponentialRampToValueAtTime(0.0001, t + 0.55);
+    o.connect(og); og.connect(out); o.start(t); o.stop(t + 0.6);
+    bell(NOTE(-6), 0.12, 0.8, 0.045); bell(NOTE(0), 0.12, 0.8, 0.04);          // a tritone ...
+    bell(NOTE(-13), 0.42, 1.3, 0.055); bell(NOTE(-7), 0.42, 1.3, 0.045);       // ... that falls a step lower
+  } catch (e) { /* no audio in this browser: silent */ }
+}
+function announceFailed(runs) {
+  const wd = SAVE_DIR || sys.workdir || ($("#workdir") || {}).value; if (!wd || !runs) return;
+  const key = "designer.failed." + wd; let known = null;
+  try { known = JSON.parse(localStorage.getItem(key) || "null"); } catch (e) { known = null; }
+  const failed = Object.entries(runs).filter(([, v]) => runFailed(v)).map(([n, v]) => (v.dir || n));
+  localStorage.setItem(key, JSON.stringify(failed));
+  if (!known) return;
+  const fresh = failed.filter(d => !known.includes(d)); if (!fresh.length) return;
+  const names = Object.entries(runs).filter(([n, v]) => fresh.includes(v.dir || n)).map(([n]) => n);
+  log("✗ failed: " + names.join(", "), "bad"); playCrash();
+}
+function updateSoundButton() { const b = $("#btn-sound"); if (b) { b.textContent = soundOn() ? "🔊" : "🔇"; b.title = "sounds: a note per page (do re mi fa so), a short tune when something is done, a fanfare when a run converges, a crash when one fails: " + (soundOn() ? "on" : "off"); } }
 $("#btn-sound").onclick = () => { localStorage.setItem("designer.sound", soundOn() ? "off" : "on"); updateSoundButton(); playNote(PAGE); };
 updateSoundButton();
 function showPage(p) {
@@ -3206,7 +3238,7 @@ $("#btn-outsource").onclick = () => outsourceDialog();
 $("#status-refresh").onclick = () => { sync(); openStatus(); };
 function applyStatus(r) {
   STATUS = r; RATES = {}; STATUS_KNOWN = true;
-  Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); celebrateConverged(r);
+  Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); celebrateConverged(r); announceFailed(r);
   updateRunButtons(); draw(); renderOutput(); renderInspector();
   if (PAGE === "rates" && !drag) fitIfOut();
   if (PAGE === "retis") renderRetisTabs();
@@ -3481,7 +3513,7 @@ function updateRunButtons() {
 }
 async function refreshStatus() {
   const g = PROJ_GEN;
-  try { sync(); if (!sys.transitions.length) { STATUS = {}; RATES = {}; } else { const r = await api("/api/status", { system: sys }); if (g !== PROJ_GEN) return; STATUS = r; RATES = {}; Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); celebrateConverged(r); } STATUS_KNOWN = true; } catch (e) { if (g !== PROJ_GEN || e.aborted) return; if (/no such|not found|No system/i.test(e.message)) STATUS_KNOWN = true; if (!/no such|not found|No system/i.test(e.message) && e.message !== STATUS_ERR) { STATUS_ERR = e.message; log("Status failed: " + e.message, "bad"); } }
+  try { sync(); if (!sys.transitions.length) { STATUS = {}; RATES = {}; } else { const r = await api("/api/status", { system: sys }); if (g !== PROJ_GEN) return; STATUS = r; RATES = {}; Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); celebrateConverged(r); announceFailed(r); } STATUS_KNOWN = true; } catch (e) { if (g !== PROJ_GEN || e.aborted) return; if (/no such|not found|No system/i.test(e.message)) STATUS_KNOWN = true; if (!/no such|not found|No system/i.test(e.message) && e.message !== STATUS_ERR) { STATUS_ERR = e.message; log("Status failed: " + e.message, "bad"); } }
 }
 let STATUS_ERR = "";
 let LOCKED = null;
