@@ -18,6 +18,8 @@ a run that stops between writing a row and saving restart.toml (a crash, a full 
 write_to_pathens until 2026-12-14) repeats that step when it restarts. Rows of paths that restart.toml still lists
 as active were written too early (the row is written again when the path leaves); of a path written more than once
 only the last row counts (the history the run went on with); a row cut off (no line end, too few columns) is removed.
+An active path the packed store lost (a step that was not saved, see infretis.setup.adopt_unsaved_paths) is not
+active: its rows stay, and rows of it that an earlier repair removed come back from that repair's backup.
 
 Command line: ``python -m infretis.tools.designer.repair RUN_DIR [--fix]``.
 """
@@ -230,6 +232,22 @@ def fix_data(tdir: str, stamp: str) -> List[str]:
     return notes
 
 
+def lost_active(tdir: str) -> set:
+    """Active paths of restart.toml that the packed store does not hold (lost by a step that was not saved, see
+    infretis.setup.adopt_unsaved_paths): they are not active anymore, their rows are their real last rows."""
+    try:
+        with open(os.path.join(tdir, "restart.toml"), "rb") as fh:
+            cfg = tomli.load(fh)
+        from infretis.classes.packedstore import path_on_disk, storage_mode
+
+        if storage_mode(cfg) != "packed":
+            return set()
+        with _in_dir(tdir):
+            return {int(x) for x in cfg["current"]["active"] if not path_on_disk(cfg, int(x))}
+    except Exception:  # pylint: disable=broad-except
+        return set()
+
+
 def check_rows(tdir: str) -> List[Dict[str, Any]]:
     """Rows of infretis_data*.txt that a restart makes wrong: [{file, line, path, problem}] (see the module doc)."""
     active: set = set()
@@ -238,6 +256,7 @@ def check_rows(tdir: str) -> List[Dict[str, Any]]:
             active = {int(x) for x in (tomli.load(fh).get("current") or {}).get("active") or []}
     except (OSError, tomli.TOMLDecodeError, ValueError, TypeError):
         pass
+    active -= lost_active(tdir)
     rows: List[Dict[str, Any]] = []
     for name in data_files(tdir):
         n = 0
@@ -294,10 +313,47 @@ def fix_rows(tdir: str, stamp: str) -> List[str]:
     return notes
 
 
+def restore_lost_rows(tdir: str) -> List[str]:
+    """Rows of lost active paths (lost_active) that an earlier repair removed as "still active": the last one comes
+    back from that repair's backup (<file>.before_repair_<stamp>), at the end of its file. Returns notes."""
+    import glob
+
+    lost = lost_active(tdir)
+    if not lost:
+        return []
+    have = set()
+    for name in data_files(tdir):
+        with open(os.path.join(tdir, name), encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                tok = line.split("\t")
+                if not line.startswith("#") and len(tok) > 1 and tok[1].strip().isdigit():
+                    have.add(int(tok[1]))
+    notes = []
+    for pn in sorted(lost - have):
+        found = None
+        for bak in sorted(glob.glob(os.path.join(tdir, "infretis_data*.txt.before_repair_*")), key=os.path.getmtime):
+            with open(bak, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    tok = line.split("\t")
+                    if not line.startswith("#") and len(tok) > 1 and tok[1].strip() == str(pn) and line.endswith("\n"):
+                        found = (bak, line)
+        if not found:
+            continue
+        bak, line = found
+        target = os.path.join(tdir, os.path.basename(bak).split(".before_repair_")[0])
+        if not os.path.isfile(target):
+            continue
+        with open(target, "a", encoding="utf-8") as fh:
+            fh.write(line)
+        notes.append(f"{os.path.basename(target)}: row of path {pn} restored from {os.path.basename(bak)} (the path "
+                     "was lost by a step that was not saved: it is no longer active, its row counts)")
+    return notes
+
+
 def fix_rows_at_start(tdir: str, log=print) -> List[str]:
     """fix_rows when the run (re)starts (place_interfaces, before infinit): noted in adjustments.log."""
     try:
-        notes = fix_rows(tdir, time.strftime("%Y%m%d_%H%M%S"))
+        notes = restore_lost_rows(tdir) + fix_rows(tdir, time.strftime("%Y%m%d_%H%M%S"))
     except OSError as exc:
         log(f"repair: the rows of infretis_data could not be checked ({exc})")
         return []

@@ -893,8 +893,19 @@ class REPEX_state:
 
         return total / num_loops
 
+    @staticmethod
+    def _named_in(cur):
+        """Path numbers (str) that a [current] section names: active and in flight."""
+        named = {str(pn) for pn in cur.get("active", []) or []}
+        for lock in cur.get("locked", []) or []:
+            named |= {str(pn) for pn in lock[1]}
+        return named
+
     def write_toml(self):
         """Toml writer."""
+        if getattr(self, "_saved_named", None) is None:
+            # what restart.toml on disk names until this write succeeds
+            self._saved_named = self._named_in(self.config.get("current", {}))
         self.config["current"]["active"] = self.live_paths()
         locked_ep = []
         for tup in self.locked:
@@ -917,6 +928,7 @@ class REPEX_state:
             os.replace("./restart.toml.tmp", "./restart.toml")
 
         self.space.run(write, "writing restart.toml")
+        self._saved_named = self._named_in(self.config["current"])
 
     def free_run_space(self):
         """Discard the run's own unused data when the storage is full.
@@ -934,6 +946,13 @@ class REPEX_state:
             busy = {str(pn) for pn in self.live_paths()} | {
                 str(pn) for pn in self.locked_paths()
             }
+            # and what the saved restart.toml still names: a step that failed
+            # before restart.toml was written (this very full disk) restarts
+            # from those paths (2026-12-14: released, the restart failed)
+            saved = getattr(self, "_saved_named", None)
+            busy |= saved if saved is not None else self._named_in(
+                self.config.get("current", {})
+            )
             released = []
             for pn_old, info in list(self.pn_olds.items()):
                 if pn_old in busy or self.pstore.is_link(load_dir, pn_old):

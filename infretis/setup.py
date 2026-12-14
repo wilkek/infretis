@@ -4,6 +4,7 @@ import logging
 import os
 from typing import Optional, Tuple
 
+import numpy as np
 import tomli
 
 from infretis.asyncrunner import aiorunner, future_list
@@ -327,6 +328,68 @@ def setup_runner(state: REPEX_state) -> Tuple[aiorunner, future_list]:
     return runner, futures
 
 
+def _valid_in_slot(order: "np.ndarray", slot: int, intf: list) -> bool:
+    """Is a path with this order (column 1) valid in ensemble slot ``slot``
+    (1: [0^+], 2: [1^+], ...)? It starts left of lambda_0 (in A), crosses the
+    slot's interface and ends in A or beyond the last interface (B)."""
+    lam = order[:, 1]
+    if slot < 1 or len(lam) < 2:
+        return False
+    return bool(lam[0] < intf[0] and lam.max() > intf[slot - 1]
+                and (lam[-1] < intf[0] or lam[-1] > intf[-1]))
+
+
+def adopt_unsaved_paths(config: dict) -> list:
+    """Active paths of restart.toml that the packed store lost, replaced by
+    the path the unsaved step had accepted in their place.
+
+    A step that stores its new path, then fails before restart.toml is
+    written (a full disk) leaves restart.toml naming the replaced path. When
+    that path is gone as well (released by the full-disk clean-up of
+    versions before 2026-12-15), the restart has an active path without data.
+    The store still holds the step's new path: a number at or above
+    [current] traj_num that no active path has. It takes the lost path's
+    place when it is valid in that ensemble; traj_num moves past it and the
+    moves in flight that named the lost path are dropped (picked anew).
+    Returns notes (also logged)."""
+    from infretis.classes.packedstore import get_store, storage_mode
+
+    cur = config["current"]
+    load_dir = config["simulation"].get("load_dir", "load")
+    if storage_mode(config) != "packed":
+        return []
+    active = [int(a) for a in cur["active"]]
+    lost = [(i, pn) for i, pn in enumerate(active) if not path_on_disk(config, pn)]
+    if not lost:
+        return []
+    store = get_store(load_dir)
+    traj_num = int(cur.get("traj_num", 0))
+    unsaved = sorted(pn for pn in store.live_paths() if pn >= traj_num and pn not in active)
+    intf = [float(x) for x in config["simulation"]["interfaces"]]
+    notes = []
+    for i, pn in lost:
+        for cand in unsaved:
+            try:
+                ok = _valid_in_slot(store.order_array(cand), i, intf)
+            except Exception:  # pylint: disable=broad-except
+                ok = False
+            if ok:
+                active[i] = cand
+                unsaved.remove(cand)
+                cur["traj_num"] = max(int(cur.get("traj_num", 0)), cand + 1)
+                notes.append(f"active path {pn} of ensemble {i:03d} is not in the store: "
+                             f"path {cand}, which the unsaved last step had accepted there, takes its place")
+                break
+    if notes:
+        cur["active"] = active
+        gone = {str(pn) for _, pn in lost}
+        cur["locked"] = [lk for lk in cur.get("locked", []) or [] if not gone & {str(x) for x in lk[1]}]
+        for note in notes:
+            logger.warning("Restart: %s", note)
+            print(" *** Restart: " + note)
+    return notes
+
+
 def setup_config(
     inp: str = "infretis.toml", re_inp: str = "restart.toml"
 ) -> Optional[dict]:
@@ -365,10 +428,16 @@ def setup_config(
         # set 'restarted_from'
         curr["restarted_from"] = config["current"]["cstep"]
 
-        # check active paths:
+        # check active paths: one lost by a step that was not saved (a full
+        # disk) is taken over by the path that step had accepted instead
+        adopt_unsaved_paths(config)
         for act in config["current"]["active"]:
             if not path_on_disk(config, act):
-                logger.info("Path %s not found in storage, exit.", act)
+                msg = (f"Path {act} not found in storage, exit (an active path of "
+                       f"{re_inp} that the store does not hold; no unsaved path "
+                       "to take its place)")
+                logger.info(msg)
+                print(" *** " + msg)
                 return None
     else:
         # no 'current' in toml, start from step 0.
