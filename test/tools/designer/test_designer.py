@@ -1515,3 +1515,35 @@ def test_generate_computes_the_order_parameters_on_the_md(tmp_path):
     assert any(m.startswith("λ on the state MDs (MD page)") for m in r["made"]), r["made"]
     st = S.api_md_stats({"system": s}, str(tmp_path))                     # cached: no compute flag needed
     assert st["bound_to_free"]["keys"]["a"]["frames_total"] == 25 and not st["bound_to_free"].get("needs_compute")
+
+
+def test_regenerate_clears_every_inspection_request(tmp_path, monkeypatch):
+    """After a regeneration (any mode, any names) no failed job waits for inspection: every run and state MD of the
+    project and of its other temperatures counts as inspected."""
+    from infretis.tools.designer import temperature as TS
+
+    monkeypatch.setattr(G, "job_active", lambda folder: None)
+    s = system(workdir=str(tmp_path))
+    for t in s["transitions"]:
+        t["interfaces"] = [0.8, 2.9] if t["id"] == "t1" else [-2.9, -0.8]
+    G.generate(s, str(tmp_path))
+    member = tmp_path / "temperatures" / "T280"
+    ms = json.loads(json.dumps(s))
+    ms["workdir"] = str(member)
+    ms["temperature_of"] = str(tmp_path)
+    member.mkdir(parents=True)
+    G.generate(ms, str(member))
+    (member / "system.json").write_text(json.dumps(ms))
+    (tmp_path / "system.json").write_text(json.dumps(s))
+    monkeypatch.setattr(TS, "members", lambda base: [{"workdir": str(tmp_path), "name": "base", "T": 300, "base": True},
+                                                     {"workdir": str(member), "name": "T280", "T": 280, "base": False}])
+    monkeypatch.setattr(TS, "base_of", lambda wd: str(tmp_path))
+    monkeypatch.setattr(G, "slurm_info", lambda folder: {"job": "77", "state": "FAILED", "note": "x"})
+    runs = [tmp_path / "transitions" / n for n in ("bound_to_free", "free_to_bound")]
+    runs += [member / "transitions" / n for n in ("bound_to_free", "free_to_bound")]
+    assert not any(G.failure(str(r))["inspected"] for r in runs)
+    r = S.api_regenerate({"system": s, "mode": "settings", "names": ["bound_to_free"], "dry": False}, str(tmp_path))
+    assert all(G.failure(str(x))["inspected"] for x in runs)
+    assert any(n.startswith("T280: free_to_bound: failed job 77") for n in r["inspected"])
+    assert all(v["failure"]["inspected"] for wd, sy in ((tmp_path, s), (member, ms))
+               for v in G.md_status(sy, str(wd)).values() if v.get("failure"))

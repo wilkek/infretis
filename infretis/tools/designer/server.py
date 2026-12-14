@@ -1606,8 +1606,12 @@ def api_regenerate(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]
 
     system = gen.normalize(body["system"])
     workdir = _workdir(system, default_workdir)
+    dry = bool(body.get("dry", True))
     with SUBMIT_LOCK:
-        return pages.regenerate(system, workdir, body.get("mode", "settings"), body.get("names"), bool(body.get("dry", True)))
+        out = pages.regenerate(system, workdir, body.get("mode", "settings"), body.get("names"), dry)
+        if not dry:   # a regeneration clears every inspection request (all runs and MDs, every temperature)
+            out["inspected"] = inspect_everywhere(system, workdir)
+    return out
 
 
 def api_restart_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
@@ -2012,7 +2016,7 @@ def api_generate(system: Dict[str, Any], default_workdir: str, progress=None) ->
     # in run.sh); Generate only writes the folders, including md/<state>/
     progress("writing the MD and run directories")
     made = gen.generate(system, wd)
-    made += generate_inspects(system, wd)
+    made += inspect_everywhere(system, wd)
     made += generate_md_lambdas(system, wd, progress)
     return {"made": made, "system": system, "workdir": wd, "md": gen.md_status(system, wd)}
 
@@ -2032,6 +2036,28 @@ def generate_md_lambdas(system: Dict[str, Any], wd: str, progress) -> List[str]:
     bad = sorted(n for n, v in r.items() if isinstance(v, dict) and v.get("error"))
     return ([f"λ on the state MDs (MD page): {len(done)} run(s)"] if done else []) + \
         [f"{n}: λ on the state MDs failed (see the MD page)" for n in bad]
+
+
+def inspect_everywhere(system: Dict[str, Any], wd: str) -> List[str]:
+    """After Generate or a Regenerate no inspection request is left: every failed last job of a run or state MD
+    counts as inspected, in this project and in its other temperatures (generate_inspects per member)."""
+    from infretis.tools.designer import temperature as TS   # pylint: disable=import-outside-toplevel
+
+    notes = generate_inspects(system, wd)
+    try:
+        members = TS.members(TS.base_of(wd))
+    except (OSError, ValueError, KeyError):
+        members = []
+    for m in members:
+        if os.path.abspath(m["workdir"]) == os.path.abspath(wd):
+            continue
+        try:
+            with open(os.path.join(m["workdir"], "system.json"), encoding="utf-8") as fh:
+                msys = gen.normalize(json.load(fh))
+        except (OSError, ValueError):
+            continue
+        notes += [f"{m['name']}: {n}" for n in generate_inspects(msys, m["workdir"])]
+    return notes
 
 
 def generate_inspects(system: Dict[str, Any], wd: str) -> List[str]:

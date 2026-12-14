@@ -2678,6 +2678,8 @@ document.querySelectorAll("#regen-menu button").forEach(b => b.onclick = (ev) =>
 // pick (Generate runs, when runs exist already): Generate and "from scratch" are one action at different times of the
 // simulation; the dialog only asks which existing runs to write anew (none checked by default) and returns their names
 // (null: cancelled); Generate writes the missing ones and these
+// a regeneration clears every inspection request (server: inspect_everywhere): which ones, for the log
+function inspNote(r) { return r && r.inspected && r.inspected.length ? "\n" + r.inspected.length + " inspection request(s) cleared:\n" + r.inspected.join("\n") : ""; }
 async function regenerateDialog(mode, redo = false, pick = false) {
   if (!needName()) return null; sync(); busy(true, pick ? "checking the runs written already" : "checking what Regenerate would change");
   let plan; try { plan = await api("/api/regenerate", { system: sys, mode, dry: true }); } catch (e) { log(e.message, "bad"); busy(false); return null; }
@@ -2709,13 +2711,13 @@ async function regenerateDialog(mode, redo = false, pick = false) {
         const r = await api("/api/regenerate", { system: sys, mode: "md", names, dry: false });
         const done = r.items.filter(i => r.applied.includes(i.name)).map(i => i.name);
         const sub = done.length ? await api("/api/submit_md", { system: sys, states: done, assume_inspected: true }) : {};
-        log("Redo MD:\n" + r.items.filter(i => r.applied.includes(i.name)).map(i => i.name + ": " + (i.done || i.action) + (sub[i.name] ? "; " + sub[i.name].message : "")).join("\n"), "ok");
+        log("Redo MD:\n" + r.items.filter(i => r.applied.includes(i.name)).map(i => i.name + ": " + (i.done || i.action) + (sub[i.name] ? "; " + sub[i.name].message : "")).join("\n") + inspNote(r), "ok");
       } catch (e) { log(e.message, "bad"); }
       busy(false); await refreshAll(); renderInspector(); return;
     }
     if (mode !== "settings" && !confirm(REGEN_TITLE[mode] + ": " + names.join(", ") + "?\n\n" + (mode === "anew" ? "These runs start from zero (their old folders are kept in transitions_failed/)." : "Finished MDs are moved to md_old/ and have to run again."))) return;
     close(); busy(true, "regenerating");
-    try { const r = await api("/api/regenerate", { system: sys, mode, names, dry: false }); log(REGEN_TITLE[mode] + ":\n" + r.items.filter(i => r.applied.includes(i.name)).map(i => i.name + ": " + (i.done || i.action)).join("\n") + "\nnext: " + (mode === "md" ? "Run MD" : "Restart the runs (RETIS sheet) or Run RETIS"), "ok"); }
+    try { const r = await api("/api/regenerate", { system: sys, mode, names, dry: false }); log(REGEN_TITLE[mode] + ":\n" + r.items.filter(i => r.applied.includes(i.name)).map(i => i.name + ": " + (i.done || i.action)).join("\n") + inspNote(r) + "\nnext: " + (mode === "md" ? "Run MD" : "Restart the runs (RETIS sheet) or Run RETIS"), "ok"); }
     catch (e) { log(e.message, "bad"); }
     busy(false); await refreshAll(); renderInspector();
   } }, pick ? "Generate" : redo ? "Redo the MD of the checked" : mode === "settings" ? "Apply to the checked runs" : "Regenerate the checked");
