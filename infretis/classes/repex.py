@@ -4,6 +4,7 @@ import logging
 import os
 import time
 from datetime import datetime
+from typing import Any, Optional, Tuple
 
 import numpy as np
 import tomli_w
@@ -17,6 +18,65 @@ from infretis.core.tis import calc_cv_vector
 
 logger = logging.getLogger("main")  # pylint: disable=invalid-name
 logger.addHandler(logging.NullHandler())
+
+# file systems that are no local disk: a RAM disk counts as memory of the job, a
+# network or host-shared file system is not faster than the run folder itself
+NOT_LOCAL_FS = ("tmpfs", "ramfs", "devtmpfs", "nfs", "nfs4", "lustre", "gpfs", "beegfs", "cifs", "smb3",
+                "smbfs", "ceph", "cephfs", "panfs", "wekafs", "9p", "drvfs", "virtiofs", "afs", "glusterfs")
+
+
+def filesystem_type(path: str) -> str:
+    """Type of the file system holding ``path`` (from /proc/mounts), '' when unknown."""
+    try:
+        real = os.path.realpath(path)
+        best, fstype = "", ""
+        with open("/proc/mounts", encoding="utf-8") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                mnt = parts[1].replace("\\040", " ")
+                inside = real == mnt or real.startswith(mnt.rstrip("/") + "/")
+                if inside and len(mnt) >= len(best):
+                    best, fstype = mnt, parts[2]
+        return fstype
+    except OSError:
+        return ""
+
+
+def is_local_fs(fstype: str) -> bool:
+    """True for a local disk file system (ext4, xfs, btrfs, ...)."""
+    return bool(fstype) and fstype not in NOT_LOCAL_FS and not fstype.startswith(("fuse", "nfs"))
+
+
+def worker_base(setting: Any, cwd: Optional[str] = None) -> Tuple[str, str]:
+    """The folder that holds the worker folders (``[runner] worker_dir``) and a note on the choice.
+
+    - unset, "" or ".": the run folder (as always);
+    - "local": the job's scratch folder ($TMPDIR, else $SLURM_TMPDIR) when it is on a
+      local disk, in a subfolder of its own per run folder; otherwise the run folder.
+      The worker folders only hold the trial trajectories of the moves: accepted paths
+      are stored in load/, so nothing is lost when the scratch folder is emptied;
+    - any other text: that folder ($VARS and ~ expanded, relative to the run folder).
+    """
+    import hashlib  # pylint: disable=import-outside-toplevel
+
+    cwd = cwd or os.getcwd()
+    value = "" if setting is None else str(setting).strip()
+    if value in ("", "."):
+        return cwd, "run folder"
+    if value == "local":
+        tmp = os.environ.get("TMPDIR") or os.environ.get("SLURM_TMPDIR") or ""
+        if not tmp or not os.path.isdir(tmp):
+            return cwd, "run folder (worker_dir = local, but no scratch folder: $TMPDIR is not set)"
+        fstype = filesystem_type(tmp)
+        if not is_local_fs(fstype):
+            return cwd, f"run folder (worker_dir = local, but $TMPDIR {tmp} is on {fstype or 'an unknown file system'})"
+        tag = hashlib.sha1(os.path.realpath(cwd).encode()).hexdigest()[:8]
+        base = os.path.join(tmp, f"infretis_{os.path.basename(os.path.realpath(cwd))}_{tag}")
+        return base, f"local disk {base} ({fstype})"
+    base = os.path.join(cwd, os.path.expanduser(os.path.expandvars(value)))
+    return base, f"{base} (worker_dir)"
 DATE_FORMAT = "%Y.%m.%d %H:%M:%S"
 
 
@@ -84,6 +144,9 @@ class REPEX_state:
             if "traj_num" in cur:
                 for note in self.pstore.forget_after(cur["traj_num"], cur.get("active", [])):
                     logger.warning("Packed store restart: %s", note)
+            # energy.txt / traj.txt without the blocks of paths whose frames are gone (nothing else writes now)
+            for note in self.pstore.compact_text():
+                logger.info("Packed store: %s", note)
         else:
             self.pstore = PathStorage()
             # storage of additional trajectory files
@@ -326,7 +389,10 @@ class REPEX_state:
             md_items["picked"] = self.pick_lock()
 
             # set the worker folder
-            w_folder = os.path.join(os.getcwd(), f"worker{md_items['pin']}")
+            if getattr(self, "_worker_base", None) is None:
+                self._worker_base, note = worker_base(self.config["runner"].get("worker_dir"))
+                logger.info("worker folders: %s", note)
+            w_folder = os.path.join(self._worker_base, f"worker{md_items['pin']}")
             make_dirs(w_folder)
             md_items["w_folder"] = w_folder
         else:

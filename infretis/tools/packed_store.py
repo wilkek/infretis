@@ -7,6 +7,7 @@ Usage::
     infretis-store pack LOAD_DIR [--remove]
     infretis-store unpack LOAD_DIR PN [PN ...] [--out DIR] [--start A] [--stop B]
     infretis-store export-h5 LOAD_DIR OUT.h5 [--no-traj]
+    infretis-store compact-text LOAD_DIR [--dry]
 
 ``pack`` converts a classic ``load`` directory (one directory per path)
 into a packed store in the same directory. Symbolic links between path
@@ -22,6 +23,11 @@ existing analysis tools can be used on them. With ``--start A`` and/or
 just those frames, indexed from 0, while the first column of ``traj.txt``
 keeps the original step numbers. In opaque mode (binary formats) the
 segment files the selected steps refer to are copied as they are.
+
+``compact-text`` rewrites ``energy.txt`` and ``traj.txt`` without the blocks of
+paths whose frames are gone (``order.txt`` stays whole; see
+:py:meth:`PackedStore.compact_text`); infretis does this by itself at a start
+when it pays off. Never run it on the load directory of a running simulation.
 
 ``export-h5`` writes the text blocks into a HDF5 archive with the layout
 ``inft store_txt`` produces (``{pn}/order.txt`` etc.), for the analysis
@@ -237,6 +243,18 @@ def cmd_export_h5(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_compact_text(args: argparse.Namespace) -> int:
+    """Drop the energy / traj blocks of paths without frames."""
+    store = PackedStore(args.load_dir, readonly=bool(args.dry))
+    waste, total = store.text_waste()
+    print(f"energy.txt + traj.txt: {total / 2**30:.2f} GiB, about {waste / 2**30:.2f} GiB to free")
+    if args.dry:
+        return 0
+    for note in store.compact_text(force=True):
+        print(note)
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """Run the tool."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -264,6 +282,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("out")
     p.add_argument("--no-traj", action="store_true")
     p.set_defaults(func=cmd_export_h5)
+    p = sub.add_parser("compact-text", help="drop energy/traj blocks of paths without frames")
+    p.add_argument("load_dir")
+    p.add_argument("--dry", action="store_true", help="only report what it would free")
+    p.set_defaults(func=cmd_compact_text)
     args = parser.parse_args(argv)
     return args.func(args)
 

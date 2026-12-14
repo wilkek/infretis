@@ -53,6 +53,18 @@ for later (the trial path refers to its frames), and at most ``max_copy``
 bytes are copied at a time. A chunk only starts after a whole path, so a
 path longer than ``chunk_size`` makes a chunk of its own.
 
+Text compaction: ``order.txt`` keeps the block of every path ever stored
+(the free energy and the CV analysis read all of them), but a released
+path needs neither its ``energy.txt`` block nor the frame list of its
+``traj.txt`` block once its frames are gone. :py:meth:`PackedStore.compact_text`
+rewrites ``energy.txt`` and ``traj.txt`` with the blocks of the paths that
+still have frames on disk; every other path keeps a short ``traj.txt`` block
+(its two header lines and ``# released N rev A-B,...``: the frames with
+reversed velocities, which the CV analysis needs for odd CVs) and an empty
+energy block. The new files are written next to the old ones, a journal
+(``compact_text.json``) names them, and they replace the old ones in one
+roll-forward step that the next writable open completes after a crash.
+
 Trajectory formats whose frames cannot be byte-copied (binary formats such
 as ASE ``.traj`` or GROMACS ``.trr``) use the *opaque* mode: every segment
 file written by the engine is moved into the load directory as its own
@@ -113,6 +125,10 @@ INDEX_HEADER = (
     " the frames of pn were copied, its traj.txt block is now traj_beg..traj_end)\n"
 )
 TEXT_FORMATS = (".lammpstrj", ".xyz")
+TEXT_JOURNAL = "compact_text.json"   # compact_text: the new files that replace the old ones
+RELEASED_FRAMES = "released-frames"  # the (missing) frame file of a released path's short traj.txt block
+COMPACT_TEXT_MIN = 1 << 28           # compact_text at a start: at least 256 MiB to gain ...
+COMPACT_TEXT_FRACTION = 0.3          # ... and at least this share of energy.txt + traj.txt
 
 
 def frame_lines_of(filename: str) -> int:
@@ -370,10 +386,11 @@ class PackedStore:
         aliases between rounds; a cached store object must see them.
         """
         try:
-            size = os.path.getsize(self.index_file)
+            st = os.stat(self.index_file)
         except OSError:
             return
-        if size != self._index_size:
+        # a text compaction replaces the file (a new inode, maybe the same size)
+        if st.st_size != self._index_size or st.st_ino != getattr(self, "_index_ino", st.st_ino):
             self._open()
 
     # ------------------------------------------------------------------
@@ -425,7 +442,26 @@ class PackedStore:
     # ------------------------------------------------------------------
     # open / recover
     # ------------------------------------------------------------------
+    def _finish_text_compaction(self) -> None:
+        """Complete a compact_text that stopped while it swapped the files (roll forward)."""
+        import json   # pylint: disable=import-outside-toplevel
+
+        journal = os.path.join(self.load_dir, TEXT_JOURNAL)
+        if not os.path.isfile(journal):
+            return
+        with open(journal, encoding="utf-8") as fh:
+            names = json.load(fh)["files"]
+        for name in names:
+            new = os.path.join(self.load_dir, name + ".new")
+            if os.path.isfile(new):
+                os.replace(new, os.path.join(self.load_dir, name))
+        os.remove(journal)
+        _fsync_dir(self.load_dir)
+        self.notes.append("Completed an interrupted text compaction")
+
     def _open(self) -> None:
+        if not self.readonly:
+            self._finish_text_compaction()
         if not os.path.isfile(self.index_file):
             if self.readonly:
                 raise FileNotFoundError(self.index_file)
@@ -439,6 +475,7 @@ class PackedStore:
         if not self.readonly:
             self._recover(last_good)
         self._index_size = os.path.getsize(self.index_file)
+        self._index_ino = os.stat(self.index_file).st_ino
 
     def _parse_index(self) -> List[Tuple[int, int, str]]:
         """Parse the commit log into (line_start, line_end, text) entries.
@@ -707,9 +744,9 @@ class PackedStore:
             if pn not in self.released:
                 continue
             rec = self.records.get(self.aliases.get(pn, pn))
-            missing = [] if rec is None else [
+            missing = [] if rec is None else ([
                 f for f, _, _ in self.frames(pn) if not os.path.isfile(f)
-            ] if not self.opaque else [
+            ] or ([] if self.frames(pn) else ["no frames"])) if not self.opaque else [
                 self.chunk_file(c) for c in rec.uses if not os.path.isfile(self.chunk_file(c))
             ]
             if rec is None or missing:
@@ -1252,6 +1289,115 @@ class PackedStore:
     # ------------------------------------------------------------------
     # reading
     # ------------------------------------------------------------------
+    def _text_keep(self) -> Set[int]:
+        """Records whose energy.txt / traj.txt blocks stay whole: a live holder, or a chunk file still on disk."""
+        keep = set()
+        for pn, rec in self.records.items():
+            if self._holders(pn):
+                keep.add(pn)
+                continue
+            if self.ext is None:
+                continue
+            chunks = set(rec.uses) | ({rec.chunk} if rec.chunk_end > 0 or rec.uses else set())
+            if any(os.path.isfile(self.chunk_file(c)) for c in chunks):
+                keep.add(pn)
+        return keep
+
+    def text_waste(self) -> Tuple[int, int]:
+        """(bytes compact_text would free, size of energy.txt + traj.txt)."""
+        keep = self._text_keep()
+        total = sum(os.path.getsize(f) for f in (self.energy_file, self.traj_file) if os.path.isfile(f))
+        kept = 0
+        for pn, rec in self.records.items():
+            if pn in keep:
+                kept += (rec.energy[1] - rec.energy[0]) + (rec.traj[1] - rec.traj[0])
+            else:
+                kept += 120 + rec.length // 50   # the short traj.txt block
+        return max(0, total - kept), total
+
+    def compact_text(
+        self,
+        force: bool = False,
+        min_bytes: int = COMPACT_TEXT_MIN,
+        fraction: float = COMPACT_TEXT_FRACTION,
+    ) -> List[str]:
+        """Rewrite energy.txt and traj.txt without the blocks of paths whose frames are gone (see the module
+        notes). Only with the store open for writing and nothing else writing. Unless ``force``, only when it
+        frees at least ``min_bytes`` and ``fraction`` of the two files. Returns notes for the log."""
+        import json   # pylint: disable=import-outside-toplevel
+
+        if self.readonly:
+            raise PermissionError("Store opened read-only")
+        waste, total = self.text_waste()
+        if not force and (waste < min_bytes or waste < fraction * max(total, 1)):
+            return []
+        t_0 = time.time()
+        keep = self._text_keep()
+        emap: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        tmap: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        enew, tnew, inew = (os.path.join(self.load_dir, n + ".new") for n in (ENERGY_FILE, TRAJ_FILE, INDEX_FILE))
+        # energy.txt: the kept blocks, in file order
+        with open(self.energy_file, "rb") as src, open(enew, "wb") as dst:
+            for rec in sorted((self.records[p] for p in keep), key=lambda r: r.energy[0]):
+                if rec.energy in emap or rec.energy[1] <= rec.energy[0]:
+                    continue
+                src.seek(rec.energy[0])
+                beg = dst.tell()
+                dst.write(src.read(rec.energy[1] - rec.energy[0]))
+                emap[rec.energy] = (beg, dst.tell())
+            dst.flush()
+            os.fsync(dst.fileno())
+        # traj.txt: kept blocks whole, the others as a short block (header + reversed frames)
+        with open(self.traj_file, "rb") as src, open(tnew, "wb") as dst:
+            for rec in sorted(self.records.values(), key=lambda r: r.traj[0]):
+                if rec.traj in tmap or rec.traj[1] <= rec.traj[0]:
+                    continue
+                src.seek(rec.traj[0])
+                data = src.read(rec.traj[1] - rec.traj[0])
+                if rec.pn not in keep:
+                    data = _short_traj_block(data.decode("utf-8")).encode("utf-8")
+                beg = dst.tell()
+                dst.write(data)
+                tmap[rec.traj] = (beg, dst.tell())
+            dst.flush()
+            os.fsync(dst.fileno())
+        # index.txt: every line as it was, the energy / traj spans pointed at the new files ((0, 0): dropped)
+        with open(self.index_file, "rb") as fh:
+            raw = fh.read()
+        out = []
+        for line in raw.splitlines(keepends=True):
+            text = line.decode("utf-8")
+            tok = text.split()
+            if tok and tok[0] == "P" and len(tok) == 15:
+                e = emap.get((int(tok[7]), int(tok[8])), (0, 0))
+                t = tmap.get((int(tok[9]), int(tok[10])), (0, 0))
+                tok[7:11] = [str(e[0]), str(e[1]), str(t[0]), str(t[1])]
+                text = " ".join(tok) + "\n"
+            elif tok and tok[0] == "M" and len(tok) == 8:
+                t = tmap.get((int(tok[2]), int(tok[3])), (0, 0))
+                tok[2:4] = [str(t[0]), str(t[1])]
+                text = " ".join(tok) + "\n"
+            out.append(text)
+        with open(inew, "w", encoding="utf-8") as fh:
+            fh.write("".join(out))
+            fh.flush()
+            os.fsync(fh.fileno())
+        journal = os.path.join(self.load_dir, TEXT_JOURNAL)
+        with open(journal, "w", encoding="utf-8") as fh:
+            json.dump({"files": [ENERGY_FILE, TRAJ_FILE, INDEX_FILE]}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _fsync_dir(self.load_dir)
+        self._finish_text_compaction()
+        self.notes = [n for n in self.notes if n != "Completed an interrupted text compaction"]
+        after = sum(os.path.getsize(f) for f in (self.energy_file, self.traj_file))
+        self._open()
+        msg = (f"text compaction: energy.txt + traj.txt {total / 2**30:.2f} -> {after / 2**30:.2f} GiB "
+               f"({len(self.records) - len(keep)} of {len(self.records)} paths without frames kept short, "
+               f"{time.time() - t_0:.0f} s)")
+        logger.info("Packed store %s", msg)
+        return [msg]
+
     def _read_span(self, filename: str, span: Tuple[int, int]) -> str:
         with open(filename, "rb") as fh:
             fh.seek(span[0])
@@ -1300,9 +1446,12 @@ class PackedStore:
     def frames(self, pn: int) -> List[Tuple[str, int, bool]]:
         """Return (chunk file, frame index, vel_rev) for every frame."""
         out = []
-        for tok in self._data_lines(self.traj_block(pn)):
+        block = self.traj_block(pn)
+        for tok in self._data_lines(block):
             fname = os.path.join(self.load_dir, tok[1])
             out.append((fname, int(tok[2]), int(tok[3]) == -1))
+        if not out and "# released " in block:   # compact_text: frames gone, only their reversal flags
+            return _released_frames(self.load_dir, block)
         return out
 
     def frame_text(self, filename: str, idx: int) -> str:
@@ -1415,6 +1564,45 @@ class PackedStore:
             f"{len(self.chunk_refs)} chunks"
             f"{' (opaque ' + self.ext + ')' if self.opaque else ''}"
         )
+
+
+def _short_traj_block(block: str) -> str:
+    """The traj.txt block of a path whose frames are gone: its header lines and the reversed frames."""
+    head, rev, n = [], [], 0
+    for line in block.splitlines():
+        tok = line.split()
+        if not tok:
+            continue
+        if line.lstrip().startswith("#"):
+            if not n:
+                head.append(line)
+            continue
+        if int(tok[3]) == -1:
+            rev.append(n)
+        n += 1
+    ranges = []
+    for i in rev:
+        if ranges and ranges[-1][1] == i - 1:
+            ranges[-1][1] = i
+        else:
+            ranges.append([i, i])
+    txt = ",".join(f"{a}-{b}" if b > a else str(a) for a, b in ranges) or "-"
+    return "\n".join(head + [f"# released {n} rev {txt}"]) + "\n"
+
+
+def _released_frames(load_dir: str, block: str) -> List[Tuple[str, int, bool]]:
+    """frames() of a short traj.txt block: a missing frame file, the reversal flags kept."""
+    for line in block.splitlines():
+        tok = line.split()
+        if len(tok) >= 5 and tok[0] == "#" and tok[1] == "released":
+            n, rev = int(tok[2]), set()
+            for part in tok[4].split(","):
+                if part and part != "-":
+                    a, _, b = part.partition("-")
+                    rev.update(range(int(a), int(b or a) + 1))
+            fname = os.path.join(load_dir, RELEASED_FRAMES)
+            return [(fname, i, i in rev) for i in range(n)]
+    return []
 
 
 _STORES: Dict[str, PackedStore] = {}
