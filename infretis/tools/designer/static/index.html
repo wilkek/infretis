@@ -146,6 +146,18 @@
   .infobox { border:1px solid #fde68a; background:#fffbeb; border-radius:8px; padding:8px 10px; margin:8px 0; }
   pre.log { max-height:260px; overflow:auto; background:#0f172a; color:#e2e8f0; padding:8px; border-radius:6px; font-size:11px; white-space:pre-wrap; }
   svg.plot { width:100%; height:auto; background:#fff; }
+  /* Arrhenius panels (Rates page canvas and the Temperature series card); E_a in a warm terracotta that stands out */
+  svg.arrplot { max-width:100%; height:auto; background:var(--panel); }
+  svg.arrplot text { font-size:10px; fill:var(--muted); }
+  svg.arrplot text.ttl { font-size:12.5px; font-weight:600; fill:var(--ink); }
+  svg.arrplot text.ea { font-size:18px; font-weight:700; fill:#b4532f; cursor:pointer; }
+  svg.arrplot text.ea:hover { text-decoration:underline; }
+  svg.arrplot text.sub { font-size:10.5px; fill:var(--muted); }
+  svg.arrplot line.grid { stroke:var(--line); stroke-opacity:.7; }
+  svg.arrplot rect.frame { fill:none; stroke:var(--line); }
+  g.arr-panel rect.card { fill:var(--panel); stroke:var(--line); filter:drop-shadow(0 1px 3px rgba(15,45,75,.12)); }
+  .edge text.ea { font-size:12px; font-weight:700; fill:#b4532f; }
+  html[data-theme=dark] svg.arrplot text.ea, html[data-theme=dark] .edge text.ea { fill:#f0a07a; }
   svg.plot text { font-size:10px; fill:var(--muted); }
   svg.plot text.ttl { font-size:12px; fill:var(--ink); font-weight:600; }
   svg.plot text.nm { fill:var(--ink); }
@@ -1340,7 +1352,7 @@ function wrapWords(text, maxc) {
   if (cur) out.push(cur); return out;
 }
 // boxes already placed in this drawing (draw() empties the list): later boxes keep clear of them if they can
-let LABEL_BOXES = [], CAPTION_BOX = null;
+let LABEL_BOXES = [], CAPTION_BOX = null, PANEL_BOXES = [];
 function boxesHit(r, list, pad) { return list.some(q => r.x < q.x + q.w + pad && q.x < r.x + r.w + pad && r.y < q.y + q.h + pad && q.y < r.y + r.h + pad); }
 function labelOffset(key) { const o = key && sys.layout && sys.layout.labels && sys.layout.labels[key]; return o ? { dx: +o[0] || 0, dy: +o[1] || 0 } : { dx: 0, dy: 0 }; }
 function sideText(g, path, s, items, off = -4, key = null) {
@@ -1465,7 +1477,7 @@ function draw() {
       if (PAGE === "rates") {
         const share = targets.length > 1 ? (fwd && fwd.end_states && fwd.end_states.weighted_fractions ? fwd.end_states.weighted_fractions[tgt.name] : null) : 1;
         const fr = !why && fwd && fwd.rate && share !== null && share !== undefined ? figRate(fwd, share) : null;
-        if (fr) { lines.push({ text: fr.text, cls: "rate" }); if (fr.barrier) lines.push({ text: fr.barrier, cls: "barrier" }); RATE_UNITS.add(fr.unit); }
+        if (fr) { lines.push({ text: fr.text, cls: "rate" }); if (fr.barrier) lines.push({ text: fr.barrier, cls: "barrier" }); RATE_UNITS.add(fr.unit); const ea = arrowEa(t, targets.length > 1 ? tgt.name : null); if (ea) lines.push({ text: "E_a = " + ea, cls: "ea" }); }
         else { g.classList.add("norate"); lines.push(why ? { text: why[0], cls: "rate " + (why[1] || "") } : { text: fwd && fwd.rate ? "share unknown" : (rateText(fwd) || "no rate yet"), cls: "rate pending" }); }
         sideText(g, path, multi ? 0.6 : 0.5, lines, -4, t.id + "/" + k);
         return;
@@ -1522,7 +1534,7 @@ function draw() {
     g.onclick = ev => { ev.stopPropagation(); if (justDragged()) return; if (PAGE === "rates") { if (mdOf(s)) { MD_TAB = s.id; showPage("md"); } return; } if (mode === "connect") connectClick(s); else if (mode === "endstate") endStateClick(s); else if (multi.includes(s.id)) { renderInspector(); } else select({ type: "state", id: s.id }); };
     nodes.append(g);
   });
-  if (PAGE === "rates" && sys.states.length) drawCaption();
+  if (PAGE === "rates" && sys.states.length) { drawCaption(); drawArrPanels(); } else PANEL_BOXES = [];
   renderSteps();
 }
 // ---------- project colour: one per project. A random hue (system.json "palette": {"hue": 0-359}) picked when the
@@ -3678,6 +3690,91 @@ function tsLines(list) {
   });
   return out;
 }
+// ---------- Arrhenius panels: E_a in a unit of choice (rates_view.ea_unit), a panel per arrow on the Rates canvas
+const EA_UNITS_K = { eV: ["eV", 8.617333262e-5], meV: ["meV", 8.617333262e-2], "kJ/mol": ["kJ/mol", 0.0083144626], "kcal/mol": ["kcal/mol", 0.0019872043], K: ["K", 1] };
+function eaToK(ts) { return ts.kelvin ? 1 : (isOxdna() ? 3000 : null); }   // the fit's E_a/k_B in K (oxDNA: reduced T x 3000 K)
+function eaUnits(ts) {
+  const o = {}; if (eaToK(ts)) Object.entries(EA_UNITS_K).forEach(([k, [n]]) => { o[k] = k === "K" ? "K (E_a / k_B)" : n; }); else o.reduced = "energy units (k_B = 1)";
+  o.kBT = "k_BT at T = " + ts.T_base + (ts.kelvin ? " K" : ""); return o;
+}
+function eaUnitKey(ts) { const k = RV().ea_unit, o = eaUnits(ts); return k in o ? k : Object.keys(o)[0]; }
+function setEaUnit(k) { sys.rates_view = Object.assign({}, sys.rates_view, { ea_unit: k }); redrawRates(); }
+function nextEaUnit(ts) { const ks = Object.keys(eaUnits(ts)), i = ks.indexOf(eaUnitKey(ts)); setEaUnit(ks[(i + 1) % ks.length]); }
+function pmText(v, e) { if (!(e > 0) || !isFinite(e)) return String(+v.toPrecision(3)); const d = Math.min(4, Math.max(0, 1 - Math.floor(Math.log10(e)))); return v.toFixed(d) + " ± " + e.toFixed(d); }
+function eaShown(f, ts) {
+  const k = eaUnitKey(ts); let fac, name;
+  if (k === "kBT") { fac = 1 / ts.T_base; name = "k_BT"; } else if (k === "reduced") { fac = 1; name = "energy units"; } else { fac = eaToK(ts) * EA_UNITS_K[k][1]; name = EA_UNITS_K[k][0]; }
+  const v = f.Ea_over_kB * fac, e = f.Ea_over_kB_err * fac; return { v, e, unit: name, text: pmText(v, e) + " " + name };
+}
+function tsHere() { const ts = TSERIES, wd = SAVE_DIR || sys.workdir; return ts && (ts.members || []).some(m => m.workdir === wd) ? ts : null; }   // the series of this project only
+function arrowEa(t, target) {
+  const ts = tsHere(); if (!ts) return null; const rn = runName(t);
+  const a = (ts.arrows || []).find(x => x.fit && (!target || x.target === target) && x.points.some(p => String(p.run || "").split(" + ").includes(rn)));
+  return a ? eaShown(a.fit, ts).text : null;
+}
+const SUPD = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+function powTen(e) { return "10" + String(e).replace(/-/g, "⁻").replace(/\d/g, d => SUPD[d]); }
+function kTick(v) { const e = Math.floor(Math.log10(v) + 1e-9), m = Math.round(v / 10 ** e); return (m === 1 ? "" : m + "·") + powTen(e); }
+function logTicks(lo, hi) {   // lo, hi: log10 of the axis ends
+  for (const ms of [[1], [1, 3], [1, 2, 5], [1, 2, 3, 4, 5, 6, 7, 8, 9]]) {
+    const t = []; for (let e = Math.floor(lo); e <= Math.ceil(hi); e++) ms.forEach(m => { const l = Math.log10(m * 10 ** e); if (l >= lo - 1e-9 && l <= hi + 1e-9) t.push(m * 10 ** e); });
+    if (t.length >= 3 || ms.length === 9) return t.length > 7 ? t.filter((_, i) => i % Math.ceil(t.length / 6) === 0) : t;
+  }
+  return [];
+}
+// k(T) of one arrow: x = 1000/T (1/T in reduced units) with the temperatures on top, the points in their colours of the
+// cold -> warm palette with 1σ bars, the fit with its 1σ confidence band (from the fit's covariance), E_a as the headline
+function arrheniusPlot(a, ts, o = {}) {
+  const W = o.W || 340, H = o.H || 250, L = 62, R = 16, T = 74, B = 34, pw = W - L - R, ph = H - T - B, color = o.color || "#2f74a6";
+  const g = svgEl("svg", { class: "arrplot", viewBox: `0 0 ${W} ${H}`, width: W, height: H });
+  const f = a.fit, kel = ts.kelvin, sc = kel ? 1000 : 1, ro = rateOut(), kf = ts.rate_unit && ts.rate_unit !== "phase point" ? ro.f : 1;
+  const unit = ts.rate_unit === "phase point" ? "/phase point" : SEC[ro.unit] ? unitInv(ro.unit) : "/" + String(ro.unit).replace(/units$/, "unit");
+  g.append(svgEl("text", { x: 12, y: 18, class: "ttl" }, o.title || (shownByName(a.source) + " → " + shownByName(a.target))));
+  const ea = f ? eaShown(f, ts) : null;
+  const eat = svgEl("text", { x: 12, y: 42, class: "ea" }, ea ? "Eₐ = " + ea.text : a.points.length + " temperature" + (a.points.length > 1 ? "s" : "") + ": a fit needs two");
+  if (ea) { eat.append(svgEl("title", {}, "click: another unit (" + Object.values(eaUnits(ts)).join(", ") + ")")); eat.onclick = ev => { ev.stopPropagation(); nextEaUnit(ts); }; }
+  g.append(eat);
+  if (f) g.append(svgEl("text", { x: 12, y: 58, class: "sub" }, "k₀ = " + sciText(f.k0 * kf, 0) + " " + unit + " · R² = " + (f.r2 != null && isFinite(f.r2) ? f.r2.toFixed(3) : "–") + " · " + f.n + " T" + (f.weighted ? ", weighted" : "")));
+  const pts = a.points.filter(p => p.k > 0).map(p => ({ T: p.T, x: sc / p.T, k: p.k * kf, rel: p.sigma > 0 ? p.sigma / p.k : 0 }));
+  if (!pts.length) { g.append(svgEl("text", { x: L + pw / 2, y: T + ph / 2, "text-anchor": "middle" }, "no rate yet")); return g; }
+  let xa = Math.min(...pts.map(p => p.x)), xb = Math.max(...pts.map(p => p.x)); const xs = (xb - xa) || xa * 0.1; xa -= 0.08 * xs; xb += 0.08 * xs;
+  const lnk = x => f.lnk0 - f.Ea_over_kB * (x / sc), cov = f && f._cov, sig = x => { const u = x / sc; return cov ? Math.sqrt(Math.max(0, cov[0][0] + 2 * u * cov[0][1] + u * u * cov[1][1])) : 0; };
+  const band = []; if (f) for (let j = 0; j <= 30; j++) { const x = xa + (xb - xa) * j / 30, m = lnk(x), s = sig(x); band.push([x, Math.exp(m) * kf, Math.exp(m - s) * kf, Math.exp(m + s) * kf]); }
+  const ys = pts.flatMap(p => [p.k * Math.exp(-p.rel), p.k * Math.exp(p.rel)]).concat(band.flatMap(b => [b[2], b[3]])).filter(v => v > 0 && isFinite(v)).map(Math.log10);
+  let ya = Math.min(...ys), yb = Math.max(...ys); if (yb - ya < 0.3) { const c = (ya + yb) / 2; ya = c - 0.15; yb = c + 0.15; } const yp = 0.06 * (yb - ya); ya -= yp; yb += yp;
+  const X = x => L + pw * (x - xa) / (xb - xa), Y = v => T + ph * (1 - (Math.log10(v) - ya) / (yb - ya)), cl = v => Math.max(T, Math.min(T + ph, v));
+  logTicks(ya, yb).forEach(v => { const y = Y(v); g.append(svgEl("line", { x1: L, x2: L + pw, y1: y, y2: y, class: "grid" }), svgEl("text", { x: L - 5, y: y + 3.5, "text-anchor": "end" }, kTick(v))); });
+  niceTicks(xa, xb, 4).forEach(x => { const px = X(x); if (px < L - 0.5 || px > L + pw + 0.5) return; g.append(svgEl("line", { x1: px, x2: px, y1: T + ph, y2: T + ph + 4, stroke: "#9ca3af" }), svgEl("text", { x: px, y: T + ph + 15, "text-anchor": "middle" }, tickFmt(x))); });
+  pts.forEach(p => { const px = X(p.x); g.append(svgEl("line", { x1: px, x2: px, y1: T - 4, y2: T, stroke: "#9ca3af" }), svgEl("text", { x: px, y: T - 7, "text-anchor": "middle", fill: tempColor(p.T), style: "fill:" + tempColor(p.T) + "; font-weight:600" }, String(+p.T.toPrecision(4)))); });
+  g.append(svgEl("rect", { x: L, y: T, width: pw, height: ph, class: "frame" }));
+  g.append(svgEl("text", { x: L + pw / 2, y: H - 4, "text-anchor": "middle" }, kel ? "1000 / T (K⁻¹)" : "1 / T"));
+  g.append(svgEl("text", { x: 13, y: T + ph / 2, "text-anchor": "middle", transform: `rotate(-90 13 ${T + ph / 2})` }, "k (" + unit.replace(/^\//, "per ") + ")"));
+  if (band.length) {
+    g.append(svgEl("polygon", { points: band.map(b => X(b[0]).toFixed(1) + "," + cl(Y(b[3])).toFixed(1)).concat(band.slice().reverse().map(b => X(b[0]).toFixed(1) + "," + cl(Y(b[2])).toFixed(1))).join(" "), fill: color, "fill-opacity": 0.13, stroke: "none" }));
+    g.append(svgEl("polyline", { points: band.map(b => X(b[0]).toFixed(1) + "," + cl(Y(b[1])).toFixed(1)).join(" "), fill: "none", stroke: color, "stroke-width": 2 }));
+  }
+  pts.forEach(p => {
+    const px = X(p.x), c = tempColor(p.T);
+    if (p.rel > 0) { const y1 = cl(Y(p.k * Math.exp(-p.rel))), y2 = cl(Y(p.k * Math.exp(p.rel))); g.append(svgEl("line", { x1: px, x2: px, y1, y2, stroke: c, "stroke-width": 1.6 }), svgEl("line", { x1: px - 3.5, x2: px + 3.5, y1, y2: y1, stroke: c, "stroke-width": 1.6 }), svgEl("line", { x1: px - 3.5, x2: px + 3.5, y1: y2, y2, stroke: c, "stroke-width": 1.6 })); }
+    const dot = svgEl("circle", { cx: px, cy: Y(p.k), r: 4.6, fill: c, stroke: "#fff", "stroke-width": 1.4 });
+    dot.append(svgEl("title", {}, "T = " + p.T + (kel ? " K" : "") + ": k = " + sciText(p.k, p.k * p.rel) + " " + unit)); g.append(dot);
+  });
+  return g;
+}
+// the panels on the Rates canvas: to the right of the drawing, one per arrow with rates at any temperature
+function drawArrPanels() {
+  PANEL_BOXES = []; const ts = tsHere(); if (!ts || RV().arr_panels === false) return;
+  const list = (ts.arrows || []).filter(a => a.points.some(p => p.k > 0)); if (!list.length) return;
+  const b = drawingBox(); if (!b) return;
+  const W = 340, H = 250, gap = 18, cols = list.length > 3 ? 2 : 1, x0 = b.x1 + 56, y0 = b.y0;
+  list.forEach((a, i) => {
+    const x = x0 + (i % cols) * (W + gap), y = y0 + Math.floor(i / cols) * (H + gap);
+    const g = svgEl("g", { class: "arr-panel", transform: `translate(${x},${y})` });
+    g.append(svgEl("rect", { x: 0, y: 0, width: W, height: H, rx: 10, class: "card" }));
+    const p = arrheniusPlot(a, ts, { W, H, color: TS_COLORS[i % TS_COLORS.length] }); p.setAttribute("x", 0); p.setAttribute("y", 0);
+    g.append(p); $("#placeholder").append(g); PANEL_BOXES.push({ x, y, w: W, h: H });
+  });
+}
 let TS_AUTO = null;   // the project whose series card fitted by itself already
 function tempSeriesCard() {
   const box = el("div", { class: "fecard" }, el("h3", {}, "Temperature series"));
@@ -3685,7 +3782,7 @@ function tempSeriesCard() {
   const fit = async () => {
     TS_AT = atIn.value.trim(); busy(true, "rates of all temperatures");
     try { sync(); TS_CUSTOM = custom.value.trim(); TSERIES = await api("/api/temperature_series", { system: sys, at: TS_AT || null, components: tsComponents() }); } catch (e) { log(e.message.split("\n")[0], "bad"); }
-    busy(false); renderInspector();
+    busy(false); renderInspector(); if (PAGE === "rates") { draw(); fitZoom(false); }
   };
   const go = el("button", { class: "primary", title: "fit every rate there is now: the last analysis of each run, or its last automatic convergence check when that is newer", onclick: fit }, TSERIES ? "Update" : "Fit over temperatures");
   // every run of every temperature analysed at the same time, then the fits again
@@ -3733,11 +3830,17 @@ function tempSeriesCard() {
   if (short.length) box.append(el("div", { class: "hint" }, "Without a rate yet: " + short.map(m => "T = " + m.T + " (" + m.missing + " of " + m.runs + " runs)").join(", ") + " — ↻ Recalculate all rates analyses them; a run that has not started has none."));
   const unitE = ts.kelvin ? "eV" : "energy units (k_B = 1)";
   const sigTxt = (x, e, d = 3) => x === null || x === undefined ? "–" : (+x).toPrecision(d) + (e !== null && e !== undefined ? " ± " + (+e).toPrecision(2) : "");
-  // per arrow: k(T) points with error bars, the fit line, E_a
-  (ts.arrows || []).forEach(a => {
+  // E_a unit (also: click E_a in a panel) and the panels on the canvas
+  const eu = el("select", { onchange: () => setEaUnit(eu.value) }); Object.entries(eaUnits(ts)).forEach(([k, n]) => eu.append(el("option", { value: k }, n))); eu.value = eaUnitKey(ts);
+  const pan = el("input", { type: "checkbox" }); pan.checked = RV().arr_panels !== false; pan.onchange = () => { sys.rates_view = Object.assign({}, sys.rates_view, { arr_panels: pan.checked }); redrawRates(); };
+  box.append(el("div", { class: "row" }, el("label", {}, "Eₐ in ", eu), el("label", { style: "margin-left:12px" }, pan, " Arrhenius panels on the drawing")));
+  // per arrow: k(T) points with error bars, the fit with its 1σ band, E_a
+  (ts.arrows || []).forEach((a, i) => {
+    box.append(arrheniusPlot(a, ts, { W: 420, H: 270, color: TS_COLORS[i % TS_COLORS.length] }));
+    if (!a.components) return;
     const f = a.fit, pts = a.points.map(p => [1 / p.T, p.k]), bars = a.points.filter(p => p.sigma).map(p => [1 / p.T, Math.max(p.k - p.sigma, p.k * 0.05), p.k + p.sigma]);
     const series = tsLines([["k", a.points, f]].concat((a.components || []).map(c => ["k_" + c.name, c.points, c.fit])));
-    box.append(linePlot({ W: 420, H: a.components ? 230 : 190, legend: !!a.components, title: a.source + " → " + a.target + (ts.components && !a.hops ? " (no hop vector)" : ""), subtitle: f ? "E_a = " + (ts.kelvin ? sigTxt(f.Ea_eV, f.Ea_eV_err) + " eV" : sigTxt(f.Ea_over_kB, f.Ea_over_kB_err) + " " + unitE) : a.points.length + " temperature(s): a fit needs two", series, logy: true, xlabel: "1 / T", ylabel: "k" }));
+    box.append(linePlot({ W: 420, H: 230, legend: true, title: "components of " + a.source + " → " + a.target + (ts.components && !a.hops ? " (no hop vector)" : ""), subtitle: f ? "E_a = " + (ts.kelvin ? sigTxt(f.Ea_eV, f.Ea_eV_err) + " eV" : sigTxt(f.Ea_over_kB, f.Ea_over_kB_err) + " " + unitE) : a.points.length + " temperature(s): a fit needs two", series, logy: true, xlabel: "1 / T", ylabel: "k" }));
     if (f) box.append(el("div", { class: "hint" }, "E_a/k_B = " + sigTxt(f.Ea_over_kB, f.Ea_over_kB_err) + (ts.kelvin ? " K" : "") + " = " + sigTxt(f.Ea_kTbase, f.Ea_kTbase_err) + " k_BT at T = " + ts.T_base + " · k₀ = " + sigTxt(f.k0) + " /" + (ts.rate_unit || "") + " · R² = " + (f.r2 != null ? f.r2.toFixed(3) : "–") + " · " + f.n + " temperatures" + (f.weighted ? ", weighted by the rate errors" : "")));
   });
   if (!(ts.arrows || []).length) box.append(el("div", { class: "hint" }, "No arrow has a rate at any temperature yet."));
@@ -5253,7 +5356,7 @@ function applyZoom() {
 function setZoom(z) { ZOOM = Math.min(2.5, Math.max(0.3, Math.round(z * 100) / 100)); localStorage.setItem("designer.zoom", String(ZOOM)); applyZoom(); }
 // everything drawn: the state boxes, the text boxes of the arrows and the caption (svg units)
 function drawingBox() {
-  const r = sys.states.map(st => { const bw = boxW(st); return { x: st.x - bw / 2, y: st.y - 34, w: bw, h: 68 }; }).concat(LABEL_BOXES, CAPTION_BOX ? [CAPTION_BOX] : []);
+  const r = sys.states.map(st => { const bw = boxW(st); return { x: st.x - bw / 2, y: st.y - 34, w: bw, h: 68 }; }).concat(LABEL_BOXES, CAPTION_BOX ? [CAPTION_BOX] : [], PANEL_BOXES);
   if (!r.length) return null;
   const x0 = Math.min(...r.map(q => q.x)), y0 = Math.min(...r.map(q => q.y)), x1 = Math.max(...r.map(q => q.x + q.w)), y1 = Math.max(...r.map(q => q.y + q.h));
   return { x0, y0, x1, y1 };
