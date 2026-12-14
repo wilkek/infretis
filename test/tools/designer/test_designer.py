@@ -1452,3 +1452,24 @@ def test_lambda_b_settings_and_edits_by_hand(tmp_path):
     b = list(np.linspace(5.0, 10.0, 1001))
     g = PI.lambda_b_guesses([b, list(np.linspace(8.0, 12.0, 101))], 5.2)
     assert g == sorted(g) and g[0] > 5.2 and g[-1] <= 6.0 + 1e-9
+
+
+def test_generate_counts_as_inspection(tmp_path, monkeypatch):
+    """Generate runs is the inspection of every failed last job (runs and state MDs): Run RETIS / Run MD take them
+    again afterwards, as after Restart."""
+    from infretis.tools.designer import server as S
+
+    monkeypatch.setattr(G, "job_active", lambda folder: None)
+    s = system(workdir=str(tmp_path))
+    for t in s["transitions"]:
+        t["interfaces"] = [0.8, 2.9] if t["id"] == "t1" else [-2.9, -0.8]
+    G.generate(s, str(tmp_path))
+    monkeypatch.setattr(G, "slurm_info", lambda folder: {"job": "77", "state": "FAILED", "note": "no MD"})
+    run = str(tmp_path / "transitions" / "bound_to_free")
+    assert not G.failure(run)["inspected"]
+    r = S.api_generate(s, str(tmp_path))
+    assert any("bound_to_free: failed job 77" in m for m in r["made"])
+    assert any(m.startswith("MD ") and "failed job 77" in m for m in r["made"])
+    assert G.failure(run)["inspected"]
+    assert all(v["failure"]["inspected"] for v in G.md_status(s, str(tmp_path)).values() if v.get("failure"))
+    assert not [m for m in S.api_generate(s, str(tmp_path))["made"] if "inspected" in m]   # once only

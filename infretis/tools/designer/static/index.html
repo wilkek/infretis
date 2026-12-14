@@ -2639,7 +2639,7 @@ async function regenerateDialog(mode, redo = false, pick = false) {
   } }, pick ? "Generate" : redo ? "Redo the MD of the checked" : mode === "settings" ? "Apply to the checked runs" : "Regenerate the checked");
   if (redo || pick) { boxes.forEach(b => { b.checked = false; }); syncAll(); }   // redo / generate: nothing checked by default
   ov.append(el("div", { class: "dlg" }, el("h3", {}, pick ? "Generate runs" : redo ? "Redo MD" : REGEN_TITLE[mode]), el("div", { class: "hint" }, pick ?
-      "Runs and MD folders that do not exist yet are written. Check the runs to write anew from scratch with the current settings: they start from zero, their old folders are kept in transitions_failed/, a failed last job counts as inspected. Nothing checked: the existing runs stay as they are." : redo ? "The MD of the checked states is written anew with the current settings (ensemble, length, time step, input) and submitted at once; a finished MD is kept in md_old/, a failed last job counts as inspected. States whose MD job is queued or running are greyed out: stop that job first." : REGEN_INTRO[mode]), tb,
+      "Runs and MD folders that do not exist yet are written. Check the runs to write anew from scratch with the current settings: they start from zero, their old folders are kept in transitions_failed/, a failed last job counts as inspected. Nothing checked: the existing runs stay as they are. A failed last job of any run or MD counts as inspected afterwards, so Run MD / Run RETIS take it again." : redo ? "The MD of the checked states is written anew with the current settings (ensemble, length, time step, input) and submitted at once; a finished MD is kept in md_old/, a failed last job counts as inspected. States whose MD job is queued or running are greyed out: stop that job first." : REGEN_INTRO[mode]), tb,
     el("div", { class: "row" }, go, el("button", { onclick: () => close() }, "Cancel"))));
   ov.onclick = e => { if (e.target === ov) close(); };
   document.body.append(ov);
@@ -3090,18 +3090,22 @@ function setRunButton(b, cls, disabled, title) { b.className = cls; b.title = ti
 function updateRunButtons() {
   updateGenerateButton();
   const md = Object.values(MD || {});
-  const mdFail = md.filter(m => mdFailed(m) && !m.failure.inspected), mdOpen = md.filter(m => !m.done && !mdActive(m) && m.generated), mdRun = md.filter(mdActive);
+  // a failed job not yet inspected holds back only its own MD or run (the server skips it too), never the button
+  const mdFail = md.filter(m => mdFailed(m) && !m.failure.inspected), mdOpen = md.filter(m => !m.done && !mdActive(m) && m.generated && !mdFail.includes(m)), mdRun = md.filter(mdActive);
   const names = a => a.map(m => m.state || m.name).join(", ");
   const bm = $("#btn-md");
-  if (mdFail.length) setRunButton(bm, "failed", true, "the MD of " + names(mdFail) + " failed: open it on the MD page and mark it as inspected, then Run MD submits it again");
-  else if (mdOpen.length) setRunButton(bm, "done", false, "submit the MD of " + names(mdOpen) + (mdRun.length ? " (running: " + names(mdRun) + ")" : ""));
+  const mdWait = mdFail.length ? "; failed, not submitted until inspected (or Generate runs): " + names(mdFail) : "";
+  if (mdOpen.length) setRunButton(bm, "done", false, "submit the MD of " + names(mdOpen) + (mdRun.length ? " (running: " + names(mdRun) + ")" : "") + mdWait);
+  else if (mdFail.length) setRunButton(bm, "failed", true, "the MD of " + names(mdFail) + " failed: mark it as inspected on the MD page, or press Generate runs, then Run MD submits it again");
   else if (mdRun.length) setRunButton(bm, "running", true, "every MD to do is queued or running: " + names(mdRun));
   else setRunButton(bm, "", false, md.length && md.every(m => m.done) ? "every state has its MD: nothing to submit" : "press Generate runs first: it writes the MD folder of every state");
   const runs = Object.entries(STATUS || {}).map(([n, v]) => ({ ...v, name: n })).filter(v => v.exists && !v.excluded && !v.outcome && !(sys.transitions.find(t => t.id === v.transition) || {}).exclude);
-  const rFail = runs.filter(v => runFailed(v) && !v.failure.inspected), rOpen = runs.filter(runOpen), rRun = runs.filter(runActive);
+  // a failed job not yet inspected holds back only its own run (the server skips it too), never the button
+  const rFail = runs.filter(v => runFailed(v) && !v.failure.inspected), rOpen = runs.filter(v => runOpen(v) && !rFail.includes(v)), rRun = runs.filter(runActive);
   const bs = $("#btn-submit");
-  if (rFail.length) setRunButton(bs, "failed", true, "the run " + names(rFail) + " failed: open it on the RETIS page and mark it as inspected, then Run RETIS takes it again");
-  else if (rOpen.length) setRunButton(bs, mdAllDone() ? "done" : "", false, "submit " + names(rOpen) + (mdAllDone() ? "" : " (the runs wait for the MD of their states)") + (rRun.length ? "; running: " + names(rRun) : ""));
+  if (rOpen.length) setRunButton(bs, mdAllDone() ? "done" : "", false, "submit " + names(rOpen) + (mdAllDone() ? "" : " (the runs wait for the MD of their states)") + (rRun.length ? "; running: " + names(rRun) : "")
+    + (rFail.length ? "; failed, not submitted until inspected (or Generate runs): " + names(rFail) : ""));
+  else if (rFail.length) setRunButton(bs, "failed", true, "the run " + names(rFail) + " failed: mark it as inspected on its RETIS page, or press Generate runs, then Run RETIS takes it again");
   else if (rRun.length) setRunButton(bs, "running", true, "every run to do is queued or running: " + names(rRun));
   else setRunButton(bs, "", false, runs.length ? "every run is finished (or does not occur)" : "press Generate runs first");
 }

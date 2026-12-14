@@ -2012,7 +2012,27 @@ def api_generate(system: Dict[str, Any], default_workdir: str, progress=None) ->
     # in run.sh); Generate only writes the folders, including md/<state>/
     progress("writing the MD and run directories")
     made = gen.generate(system, wd)
+    made += generate_inspects(system, wd)
     return {"made": made, "system": system, "workdir": wd, "md": gen.md_status(system, wd)}
+
+
+def generate_inspects(system: Dict[str, Any], wd: str) -> List[str]:
+    """Generate is the inspection of every failed last job (of a run or a state MD), as Restart is: afterwards
+    Run MD / Run RETIS submit them again, with what Generate wrote, instead of waiting for a mark on their page."""
+    from infretis.tools.designer import pages   # pylint: disable=import-outside-toplevel
+    notes = []
+    for key, info in gen.md_status(system, wd).items():
+        f = info.get("failure")
+        if f and not f["inspected"] and not info["done"]:
+            pages.mark_inspected(info["dir"])
+            notes.append(f"MD {key}: failed job {f['job']} ({f['reason'] or f['state']}) marked as inspected")
+    for spec in gen.directions(system):
+        tdir = os.path.join(wd, "transitions", spec["name"])
+        f = gen.failure(tdir) if os.path.isdir(tdir) else None
+        if f and not f["inspected"]:
+            pages.mark_inspected(tdir)
+            notes.append(f"{spec['name']}: failed job {f['job']} ({f['reason'] or f['state']}) marked as inspected")
+    return notes
 
 
 class Handler(BaseHTTPRequestHandler):
