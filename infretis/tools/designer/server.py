@@ -553,6 +553,81 @@ def api_retis_page(body: Dict[str, Any], default_workdir: str, progress=None) ->
     return out
 
 
+def api_predictive(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    """Predictive power of the CV columns of one run (cv-profet), written to the run's predictive.json."""
+    from infretis.tools.designer import predictive
+
+    system = gen.normalize(body["system"])
+    tdir = os.path.join(_workdir(system, default_workdir), "transitions", body["run"])
+    if body.get("read"):   # the stored result only (CV analysis page)
+        return {"run": body["run"], "predictive": predictive.load_result(tdir), "cv_profet": bool(predictive.cv_profet_dir(system))}
+    return predictive.analyse(system, tdir, lambda_r=body.get("lambda_r"), lambda_c=body.get("lambda_c"),
+                              ppa=body.get("ppa"), progress=progress or (lambda s: None))
+
+
+def api_cv_status(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """CV library per run: the CVs its order data carries (and since which path), how many stored paths still have
+    their frames, what the evaluation afterwards has cached, its job."""
+    from infretis.tools.designer import cvs as cvlib
+    import tomli
+
+    system = gen.normalize(body["system"])
+    wd = _workdir(system, default_workdir)
+    try:
+        lib = cvlib.normalize(system)
+        err = None
+    except ValueError as exc:
+        lib, err = [], str(exc)
+    sigs = {c["name"]: cvlib.signature(c) for c in lib}
+    runs = {}
+    for spec in gen.directions(system):
+        tdir = os.path.join(wd, "transitions", spec["name"])
+        if not os.path.isfile(os.path.join(tdir, "infretis.toml")):
+            continue
+        with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+            cfg = tomli.load(fh)
+        ent: Dict[str, Any] = {"in_order_data": [c["name"] for c in cvlib.run_cvs(cfg)],
+                               "layouts": (cfg.get("designer") or {}).get("cv_layouts") or []}
+        try:
+            ent.update(cvlib.stored_paths(tdir))
+        except Exception as exc:  # pylint: disable=broad-except
+            ent["stored_error"] = str(exc)
+        cache = cvlib.load_cache(tdir)
+        ent["cached"] = {n: {"paths": c["n_paths"], "time": c["time"], "current": c["signature"] == sigs.get(n)}
+                         for n, c in cache.items()}
+        info = gen.slurm_info(os.path.join(tdir, cvlib.CACHE)) if os.path.isdir(os.path.join(tdir, cvlib.CACHE)) else None
+        ent["job"] = info
+        runs[spec["name"]] = ent
+    return {"cvs": [c["name"] for c in lib], "error": err, "runs": runs}
+
+
+def api_cv_evaluate(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """Submit cv.sh (the CVs on the stored frames) for the runs named; never twice for one run."""
+    from infretis.tools.designer import cvs as cvlib
+
+    system = gen.normalize(body["system"])
+    wd = _workdir(system, default_workdir)
+    cvlib.normalize(system)   # a broken definition fails here, not in the job
+    out = {}
+    with SUBMIT_LOCK:
+        for name in body.get("runs") or []:
+            tdir = os.path.join(wd, "transitions", name)
+            if not os.path.isdir(os.path.join(tdir, "load")):
+                out[name] = "no stored paths yet"
+                continue
+            d = os.path.join(tdir, cvlib.CACHE)
+            if os.path.isdir(d) and gen.job_active(d):
+                out[name] = f"job {gen.job_active(d)['job']} queued or running"
+                continue
+            if body.get("dry"):
+                out[name] = "would submit"
+                continue
+            script = cvlib.write_job(system, tdir, body.get("cvs"))
+            jid, msg = _sbatch(os.path.basename(script), d)
+            out[name] = msg
+    return {"runs": out}
+
+
 def api_analyse_all(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
     """Analyse every run (inft wham, as the per-run Analyse button): runs whose analysis is up to date are
     skipped, at most 4 run at the same time. body['names'] limits it to these runs."""
@@ -1746,7 +1821,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(data)
             elif path == "/api/engines":
+                from infretis.tools.designer import cvs as cvlib
+                from infretis.tools.designer import predictive as ppa_mod
+
                 self._json(200, {"engines": ENGINES, "defaults": gen.DEFAULTS, "settings_help": gen.SETTINGS_HELP,
+                                 "cv_kinds": cvlib.KINDS, "ppa_defaults": ppa_mod.PPA_DEFAULTS, "ppa_help": ppa_mod.PPA_HELP,
                                  "workdir": os.path.abspath(self.workdir), "partitions": api_partitions()})
             elif path == "/api/system":
                 self._json(200, api_system_load(query.get("workdir") or self.workdir))
@@ -1807,6 +1886,30 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_retis_page(body, self.workdir, progress), "retis_page")})
                 else:
                     self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
+            elif self.path == "/api/cv_status":
+                self._json(HTTPStatus.OK, api_cv_status(body, self.workdir))
+            elif self.path == "/api/cv_check":
+                from infretis.tools.designer import cvs as cvlib
+
+                self._json(HTTPStatus.OK, cvlib.check(gen.normalize(body["system"])))
+            elif self.path == "/api/cv_functions":
+                from infretis.tools.designer import cvs as cvlib
+
+                self._json(HTTPStatus.OK, {"functions": cvlib.custom_functions(body.get("source") or "")})
+            elif self.path == "/api/cv_suggest":
+                from infretis.tools.designer import cv_suggest
+
+                self._json(HTTPStatus.OK, cv_suggest.suggest(gen.normalize(body["system"])))
+            elif self.path == "/api/cv_preview":
+                from infretis.tools.designer import cv_suggest
+
+                self._json(HTTPStatus.OK, cv_suggest.preview(gen.normalize(body["system"]), body.get("cv") or {}, body.get("state")))
+            elif self.path == "/api/cv_evaluate":
+                self._json(HTTPStatus.OK, api_cv_evaluate(body, self.workdir))
+            elif self.path == "/api/predictive" and body.get("read"):
+                self._json(HTTPStatus.OK, api_predictive(body, self.workdir))
+            elif self.path == "/api/predictive":
+                self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_predictive(body, self.workdir, progress), "predictive")})
             elif self.path == "/api/temperatures":
                 self._json(HTTPStatus.OK, api_temperatures(body, self.workdir))
             elif self.path == "/api/run_all_temperatures":

@@ -21,6 +21,19 @@
   .edge.noop text.op { fill:var(--warn); }
   .edge text.tag { font-weight:600; fill:#334155; }
   text.placeholder { fill:var(--muted); font-size:15px; pointer-events:none; }
+  .cv-grid { display:grid; grid-template-columns:minmax(340px, 1fr) minmax(380px, 1.15fr); gap:12px; align-items:start; margin-bottom:12px; }
+  @media (max-width:1000px) { .cv-grid { grid-template-columns:1fr; } }
+  .cv-col { display:flex; flex-direction:column; gap:12px; min-width:0; }
+  .cv-sticky { position:sticky; top:0; }
+  .stateview canvas.cvcanvas { margin-top:4px; }
+  canvas.cvcanvas { width:100%; display:block; border:1px solid var(--line); border-radius:6px; cursor:grab; touch-action:none; }
+  input.pickable.picking { outline:2px solid #E69F00; outline-offset:1px; }
+  button.chip { font-family:ui-monospace, monospace; font-size:11.5px; padding:1px 6px; text-align:left; white-space:normal; }
+  .card h5 { margin:8px 0 3px; font-size:12px; color:var(--muted); }
+  .ppa-grid { display:grid; grid-template-columns:minmax(220px, 280px) 1fr; gap:16px; align-items:start; }
+  @media (max-width:900px) { .ppa-grid { grid-template-columns:1fr; } }
+  table.cvlib td, table.cvlib th { padding:3px 8px; text-align:left; vertical-align:top; font-size:12.5px; }
+  table.cvlib td.num { text-align:right; font-variant-numeric:tabular-nums; }
   details.adv { margin-top:8px; } details.adv summary { cursor:pointer; font-size:12px; color:var(--muted); }
   .next { background:#eff6ff; border:1px solid #bfdbfe; border-radius:6px; padding:6px 8px; font-size:12px; margin:6px 0 10px; }
   kbd { font:11px ui-monospace, monospace; border:1px solid var(--line); border-bottom-width:2px; border-radius:3px; padding:0 4px; background:#f8fafc; }
@@ -718,7 +731,7 @@
 <script>
 const $ = (s, el=document) => el.querySelector(s);
 const svgNS = "http://www.w3.org/2000/svg";
-let ENGINES = {}, DEFAULTS = {}, PARTITIONS = [], SETTINGS_HELP = {};
+let ENGINES = {}, DEFAULTS = {}, PARTITIONS = [], SETTINGS_HELP = {}, CV_KINDS = {}, PPA_DEFAULTS = {}, PPA_HELP = {};
 let sys = { name: "", workdir: "", engine: { class: "ase", settings: {}, files: {} }, settings: {}, states: [], transitions: [] };
 let selected = null;      // {type:"state"|"edge", id}
 let ZOOM = +(localStorage.getItem("designer.zoom") || 0) || 0.85;
@@ -882,6 +895,7 @@ function renderEngineForm() {
     else if (k === "extra_rounds") f = { key: k, label, type: "select", options: [0, 1, 2, 3, 5, 10, 20].map(n => ({ value: String(n), label: n ? n + " (as long as the last setup round)" : "0: never" })), default: String(def ?? 5) };
     else if (k === "converged_tol") f = { key: k, label, type: "select", options: [{ value: "0", label: "0: never, run all setup rounds" }, { value: "0.1", label: "0.1 (strict)" }, { value: "0.2", label: "0.2 (default)" }, { value: "0.3", label: "0.3" }], default: String(def ?? 0.2) };
     else if (k === "interface_cap") f = { key: k, label: "interface_cap (λ cap)", type: "text", placeholder: "auto", default: "", note: () => "empty / auto: infinit sets it after every round at λ₉₀ (≥ 90 % of the paths from there go on to λ_B); a number: fixed; none: no cap" };
+    else if (k === "keep_frames") f = { key: k, label, type: "select", options: [{ value: "no", label: "no (default): only the order data of old paths" }, { value: "yes", label: "yes: CVs can be computed afterwards (disk!)" }], default: String(def ?? "no") };
     else if (k === "workers") f = { key: k, label, type: "select", options: [1, 2, 4, 8, 16, 32, 64].map(String), default: String(def) };
     else if (k === "steps_per_iter") {
       const cur0 = sys.settings[k], lists = [[20, 40, 80, 160, 320], [50, 100, 200, 400, 800, 1600], [40, 160, 400, 1000, 2000], [100, 200, 400, 800, 1600, 3200, 6400]].map(a => JSON.stringify(a));
@@ -924,7 +938,7 @@ function progress() {
       warn: live.filter(r => r.lambda_b_check && r.lambda_b_check.final && r.lambda_b_check.verdict !== "committed").map(r => r.name),
       todo: "the short infinit rounds run (each run checks before production that its paths are committed before λ_B: Setup of its RETIS sheet), then the production rounds; each stops by itself once the block error of its rate does not move anymore" },
     { name: "Rates", done: runs.length > 0 && runs.every(r => r.rate), todo: "press Analyse all runs (RETIS or Rates page), then the rates appear at the arrows" },
-    { name: "CV analysis", done: false, todo: "CV analysis page: CVs with their free energy and their predictive power (being built, roadmap steps 4 and 5)" },
+    { name: "CV analysis", done: false, todo: "CV analysis page: predictive power of the order-data columns per run (cv-profet); the CV library and the CV free energy are still being built (roadmap steps 4 and 5)" },
   ];
 }
 function renderSteps() {
@@ -1865,12 +1879,14 @@ function renderInspector() {
   const head = box.querySelector("h3");
   const after = node => { if (head) head.after(node); else box.prepend(node); };
   if (selected.type === "state") {
-    const s = stateById(selected.id); if (!s || !stateLocked(s)) return;
+    const s0 = stateById(selected.id); if (s0 && s0.xyz) box.append(stateViewBox(s0, null));
+    const s = s0; if (!s || !stateLocked(s)) return;
     box.querySelectorAll("input, select, textarea").forEach(x => { if (!x.dataset.keep) x.disabled = true; });
     after(el("div", { class: "lockbox" }, "🔒 Locked in: the MD of " + s.name + " has started, so its folder name, structure and deletion are fixed (the runs and the MD use them); the name shown can still be changed above. New states and arrows can still be added. For a changed setup type a new project name: everything is copied into a new folder."));
     return;
   }
   const t = sys.transitions.find(x => x.id === selected.id); if (!t) return;
+  const sFrom = stateById(t.from); if (sFrom && sFrom.xyz) box.append(stateViewBox(sFrom, t));
   const nodes = [];
   if (arrowLocked(t)) {
     box.querySelectorAll("input, select, textarea, button").forEach(x => { if (!x.dataset.keep) x.disabled = true; });
@@ -1936,6 +1952,39 @@ function hopsRow(t) {
   return box;
 }
 async function saveQuiet() { return autoSaveNow(); }
+// the structure of a state in the side panel, seen by the order parameter of an arrow (its atoms, the reactive
+// centre, the bonds that change); off until asked for, its own view (rotation, zoom)
+let STATE_VIEW = { on: false, key: null, data: null, t: null, rot: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], zoom: 1, focus: true,
+  onPick: (num, name) => log(name + " " + num + " (atom number from 1)", "ok") };
+function stateViewBox(s, tFixed) {
+  const host = el("div", { class: "stateview" }, el("h3", {}, "Structure"));
+  const arrows = tFixed ? [tFixed] : sys.transitions.filter(t => t.from === s.id).concat(sys.transitions.filter(t => t.from !== s.id && targetsOf(t).includes(s.id)));
+  if (!STATE_VIEW.on) {
+    host.append(el("button", { "data-keep": "1", title: "the input frame of " + s.name + " with the atoms of the order parameter, the moving atoms and the bonds that change", onclick: () => { STATE_VIEW.on = true; renderInspector(); } }, "View structure"));
+    return host;
+  }
+  if (!arrows.length) { host.append(el("div", { class: "hint" }, "no arrow starts or ends here: the view marks the atoms of an arrow's order parameter")); }
+  let t = arrows.find(x => x.id === STATE_VIEW.t) || arrows[0];
+  const name = id => (stateById(id) || {}).name || id;
+  const tsel = arrows.length > 1 ? sel(arrows.map(x => ({ value: x.id, label: name(x.from) + " → " + targetsOf(x).map(name).join(" / ") })), t.id, x => { STATE_VIEW.t = x; STATE_VIEW.key = null; renderInspector(); }) : "";
+  const foc = el("input", { type: "checkbox", "data-keep": "1" }); foc.checked = STATE_VIEW.focus; foc.onchange = () => { STATE_VIEW.focus = foc.checked; draw2(); };
+  const hide = el("button", { "data-keep": "1", onclick: () => { STATE_VIEW.on = false; renderInspector(); } }, "hide");
+  if (tsel) tsel.dataset.keep = "1";
+  host.append(el("div", { class: "row" }, tsel, el("label", {}, foc, " focus"), hide));
+  const cv = el("canvas", { class: "cvcanvas" }), info = el("div", { class: "hint" });
+  host.append(cv, info);
+  const draw2 = () => { const D = STATE_VIEW.data; if (!D) return; cvDraw(cv, D, STATE_VIEW);
+    info.innerHTML = ""; info.append(el("div", {}, (D.op_label ? "order parameter: " + D.op_label + " · " : "") + D.names.length + " atoms · drag: rotate · right-drag: move · wheel: zoom · click: atom number"));
+    const lg = el("div", { class: "row" }); [["atoms", "moving atoms"], ["b", "site"], ["highlight", "bonds that change"]].forEach(([k, txt]) => { if ((D.groups[k] || []).length) lg.append(el("span", {}, el("span", { class: "dot", style: "background:" + CV_GROUP_COL[k] }), " " + txt + " (" + D.groups[k].map(i => i + 1).slice(0, 8).join(", ") + (D.groups[k].length > 8 ? ", …" : "") + ")")); });
+    info.append(lg); };
+  const key = (sys.workdir || "") + "|" + s.id + "|" + (t ? t.id : "") + "|" + (s.xyz || "").length + "|" + (t && typeof t.op === "string" ? t.op.length : 0);
+  if (STATE_VIEW.key === key && STATE_VIEW.data) setTimeout(draw2, 0);
+  else (async () => {
+    try { sync(); STATE_VIEW.data = await api("/api/cv_preview", { system: sys, cv: t ? { kind: "op", transition: t.id } : {}, state: s.id }); STATE_VIEW.key = key; draw2(); }
+    catch (e) { info.textContent = e.message.split("\n")[0]; }
+  })();
+  return host;
+}
 function renderEditor() {
   const box = $("#inspector"); box.innerHTML = "";
   if (multi.length > 1) {
@@ -3473,6 +3522,141 @@ function fe2dPanel(v, pg) {
   if (cols.length) wrap.append(el("div", { class: "row" }, el("span", { class: "hint" }, "y ="), ysel, go, el("span", { class: "hint" }, ready[0] ? "rate converged: follows every Update" : "waits for convergence (" + ready[1] + ")")));
   return wrap;
 }
+// predictive power (cv-profet) of the run's order-data columns: T_A per CV for the paths crossing λ_c
+function ppaK(T, P) { return (T === undefined || T === null || P === undefined || P === null || P >= 1) ? null : (T - P) / (1 - P); }
+let PPA_LC = {}, PPA_CV = {};   // run -> chosen λ_c index / CV label
+// the λ_c / λ_r choice of a run (sys.cv_analysis[run]) and cv-profet's settings (sys.cv_analysis._ppa), kept in the project
+function ppaSettings(run) { sys.cv_analysis = sys.cv_analysis || {}; return (sys.cv_analysis[run] = sys.cv_analysis[run] || { lc_mode: "interfaces", lc: "", lr_mode: "lambda_b", lr: "" }); }
+function ppaNumbers(text) { return String(text || "").split(/[\s,;]+/).filter(Boolean).map(Number); }
+// the request's lambda_c / lambda_r, or an error text
+function ppaRequest(run) {
+  const s = ppaSettings(run), out = {};
+  if (s.lc_mode !== "interfaces") {
+    const xs = ppaNumbers(s.lc);
+    if (!xs.length || xs.some(x => !isFinite(x))) return "λ_c: give one or more numbers, e.g. " + (s.lc_mode === "p" ? "0.5, 0.1, 0.01" : "1.25, 2.5");
+    if (s.lc_mode === "p" && xs.some(x => !(x > 0 && x <= 1))) return "λ_c: crossing probabilities lie between 0 and 1";
+    out.lambda_c = xs.map(x => s.lc_mode === "p" ? { p: x } : Math.round(x * 1000) / 1000);
+  }
+  if (s.lr_mode !== "lambda_b") {
+    const x = Number(s.lr);
+    if (String(s.lr).trim() === "" || !isFinite(x)) return "λ_r: give a number";
+    if (s.lr_mode === "p" && !(x > 0 && x <= 1)) return "λ_r: a crossing probability lies between 0 and 1";
+    out.lambda_r = s.lr_mode === "p" ? { p: x } : Math.round(x * 1000) / 1000;
+  }
+  out.ppa = (sys.cv_analysis || {})._ppa || {};
+  return out;
+}
+function ppaControls(v, onChange) {
+  const s = ppaSettings(v.name), box = el("div", {});
+  const lcIn = el("input", { type: "text", placeholder: s.lc_mode === "p" ? "e.g. 0.5, 0.1, 0.01" : "e.g. 1.25, 2.5" }); lcIn.value = s.lc || "";
+  const lrIn = el("input", { type: "text", placeholder: s.lr_mode === "p" ? "e.g. 0.001" : "e.g. 7.5" }); lrIn.value = s.lr || "";
+  lcIn.hidden = s.lc_mode === "interfaces"; lrIn.hidden = s.lr_mode === "lambda_b";
+  const lcSel = sel([{ value: "interfaces", label: "the run's interfaces" }, { value: "lambda", label: "λ values (3 decimals)" }, { value: "p", label: "crossing probabilities (P_cross → λ)" }], s.lc_mode,
+    x => { s.lc_mode = x; lcIn.hidden = x === "interfaces"; lcIn.placeholder = x === "p" ? "e.g. 0.5, 0.1, 0.01" : "e.g. 1.25, 2.5"; onChange(); });
+  const lrSel = sel([{ value: "lambda_b", label: "λ_B" }, { value: "lambda", label: "a λ value (3 decimals)" }, { value: "p", label: "a crossing probability (P_cross → λ)" }], s.lr_mode,
+    x => { s.lr_mode = x; lrIn.hidden = x === "lambda_b"; lrIn.placeholder = x === "p" ? "e.g. 0.001" : "e.g. 7.5"; onChange(); });
+  lcIn.onchange = () => { s.lc = lcIn.value; onChange(); }; lrIn.onchange = () => { s.lr = lrIn.value; onChange(); };
+  const lab = (text, help, ...nodes) => { const l = el("label", { class: "f", title: help }, text, el("i", { class: "info" }, "ⓘ")); l.append(...nodes); return l; };
+  box.append(
+    lab("λ_c: where the CV is read", "Every path that crosses λ_c contributes its CV values at the first frame at or above λ_c. Anywhere between λ_A and λ_r: λ values (rounded to 3 decimals), or crossing probabilities P_cross(λ) from λ_A, each matched to the largest λ the paths still reach with that probability (P_cross from the same WHAM weights).", lcSel, lcIn),
+    lab("λ_r: what counts as reactive", "A path is reactive when its maximum reaches λ_r (set apart from λ_c). Default λ_B; a λ value, or a crossing probability matched to a λ as for λ_c.", lrSel, lrIn));
+  // cv-profet's own settings (project-wide)
+  sys.cv_analysis = sys.cv_analysis || {}; const pp = (sys.cv_analysis._ppa = sys.cv_analysis._ppa || {});
+  const adv = el("details", { class: "adv" }, el("summary", {}, "cv-profet settings (smoothing, grid, discrete CVs)"));
+  Object.entries(PPA_DEFAULTS).forEach(([k, d]) => {
+    const inp = el("input", { type: "text", placeholder: String(+d.toFixed(4)) }); inp.value = pp[k] ?? "";
+    inp.onchange = () => { const x = inp.value.trim(); if (x !== "" && !(Number(x) > 0)) { log("cv-profet " + k + ": a positive number", "bad"); inp.classList.add("invalid"); return; } inp.classList.remove("invalid"); if (x === "") delete pp[k]; else pp[k] = Number(x); onChange(); };
+    adv.append(lab(k, PPA_HELP[k] || "", inp));
+  });
+  box.append(adv);
+  return box;
+}
+function predictivePanel(v, pg) {
+  const res = pg.predictive, wrap = el("div", {});
+  const stale = el("span", { class: "hint" });
+  const go = el("button", { class: "primary", title: "cv-profet: for every λ_c, the CV values where the paths first cross it, their WHAM weights and whether they reach λ_r; T_A = 1 - overlap of the reactive and unreactive distributions", onclick: async () => {
+    const req = ppaRequest(v.name); if (typeof req === "string") { log(req, "bad"); return; }
+    busy(true, "predictive power of " + v.name);
+    try { sync(); await runJob("/api/predictive", { system: sys, run: v.name, ...req }, "predictive power of " + v.name); busy(false); if (PAGE === "cv") renderCvPage(); }
+    catch (e) { busy(false); log(e.message.split("\n")[0], "bad"); }
+  } }, res ? "recompute" : "compute");
+  if (!pg.cv_profet) { wrap.append(el("h4", {}, "Predictive power"), el("div", { class: "hint" }, "cv-profet not found: put its checkout next to InfRETISsimo's (../cv-profet), or set CV_PROFET_ROOT")); return wrap; }
+  const controls = ppaControls(v, () => { stale.textContent = res ? "changed: press recompute" : ""; });
+  const side = el("div", { class: "ppa-side" }, controls, el("div", { class: "row" }, go, stale));
+  if (!res || !(res.levels || []).length) {
+    wrap.append(el("h4", {}, "Predictive power of " + v.name), el("div", { class: "hint" }, "Which CV, read where a path crosses λ_c, tells whether it goes on to λ_r (cv-profet's T_A, 0 to 1). CVs: the columns of the order data (stored for every path), the CVs of the CV library where the paths carry them or where they were computed on the stored frames. Not computed for this run yet."), side);
+    return wrap;
+  }
+  const lv = res.levels, li = Math.min(PPA_LC[v.name] || 0, lv.length - 1);
+  const body = el("div", {}), lrTxt = "λ_r = " + fmt(res.lambda_r) + (res.lambda_r_how && res.lambda_r_how !== "λ" ? " (" + res.lambda_r_how + ")" : "");
+  // the CVs of the skill plot: the five best by their highest skill anywhere along λ_c; their colours hold for the whole
+  // result (the dots in the table too)
+  const best = {}; lv.forEach(l => (l.scores || []).forEach(e => { const K = ppaK(e.T, e.P_A); if (K !== null && (!(e.cv in best) || K > best[e.cv])) best[e.cv] = K; }));
+  const ranked = Object.keys(best).sort((a, b) => best[b] - best[a]), colOf = {};
+  ranked.slice(0, 5).forEach((cv, k) => { colOf[cv] = PP_COLS[k]; });
+  const pfmt = x => x === null || x === undefined ? "–" : x === 0 ? "0" : x >= 0.01 ? x.toFixed(3) : x.toExponential(1).replace("e-", "·10⁻").replace(/⁻(\d+)$/, (m, d) => ppSup("-" + d));
+  const k3 = K => K === null ? "" : (Math.abs(K) < 0.0005 ? 0 : K).toFixed(3).replace("-", "−");
+  const render = () => {
+    body.innerHTML = "";
+    const lvl = lv[PPA_LC[v.name] || 0] || lv[0];
+    const sc = lvl.scores || [];
+    if (!sc.length) { body.append(el("div", { class: "hint" }, lvl.note || "no CV could be scored here")); return; }
+    const cur = sc.find(e => e.cv === PPA_CV[v.name]) || sc[0];
+    const colAt = cv => colOf[cv] || (cv === cur.cv && cv in best ? PP_COLS[6] : null);   // the chosen CV is drawn too, in grey
+    const kn = ppaK(lvl.T_noise, lvl.P_A);
+    body.append(el("div", { class: "hint", title: "a CV that knows nothing scores T_A ≈ P_A, so the bars show the skill K = (T_A − P_A) / (1 − P_A); the noise level is the best CV with the outcomes shuffled" }, "P_A = " + pfmt(lvl.P_A) + " (the weighted share of the " + lvl.paths + " paths at λ_c that reach " + lrTxt + ")" + (kn !== null ? " · noise level K ≈ " + k3(kn) : "")));
+    const src = res.sources || {};
+    // the bars' scale: a round number above the best K here and the noise level (0.1, 0.2, 0.5 or 1)
+    const kmax = Math.max(kn || 0, ...sc.map(e => ppaK(e.T, e.P_A) || 0)), scale = [0.1, 0.2, 0.5, 1].find(x => x >= kmax * 1.02) || 1;
+    const tbl = el("table", { class: "ppa" }, el("tr", {}, el("th", {}, "CV"), el("th", { class: "num", title: "cv-profet's predictive capacity" }, "T_A"), el("th", { class: "num", title: "skill: 0 useless, 1 decides every path" }, "K"), el("th", { class: "num", title: "paths crossing λ_c that have this CV" }, "paths"), el("th", { title: "K from 0 to " + scale + "; hatched: the noise level (the best CV with the outcomes shuffled)" }, "skill K, 0 to " + scale)));
+    sc.forEach(e => {
+      const K = ppaK(e.T, e.P_A), weak = K !== null && kn !== null && K <= kn + 0.05;
+      const s = src[e.cv] || {}, from = s.order || s.cache ? " · values: " + [s.order ? "order data" : "", s.cache ? "computed on the stored frames" : ""].filter(Boolean).join(" + ") : "";
+      const pc = x => Math.round(100 * Math.max(0, Math.min(1, (x || 0) / scale)));
+      const track = el("span", { class: "pp-track" }, el("span", { class: "pp-noise", style: `width:${pc(kn)}%` }), el("span", { class: "pp-bar" + (weak ? " weak" : e === cur ? " cur" : ""), style: `width:${pc(K)}%` }));
+      const dot = el("span", { class: "pp-dot", style: colAt(e.cv) ? `background:${colAt(e.cv)}` : "box-shadow:inset 0 0 0 1px var(--line)", title: colAt(e.cv) ? "its colour in the skill plot" : "" });
+      const tr = el("tr", { style: "cursor:pointer" + (e === cur ? ";font-weight:600" : "") + (weak ? ";color:var(--muted)" : ""), title: (e.mode === "discrete" ? "discrete CV: exact distributions" : "continuous CV: smoothed distributions") + (weak ? "; not above the noise level" : "") + from + " · click: its distributions", onclick: () => { PPA_CV[v.name] = e.cv; render(); } },
+        el("td", {}, dot, e.cv), el("td", { class: "num" }, e.T.toFixed(3)), el("td", { class: "num" }, k3(K)), el("td", { class: "num" }, String(e.paths ?? lvl.paths)), el("td", {}, track));
+      tbl.append(tr);
+    });
+    body.append(tbl);
+    const figs = el("div", { class: "pp-figs" }), safe = s => String(s).replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+    // the distributions of the chosen CV at λ_c, each with area 1 (shape only, as cv-profet's OVERLAP plot)
+    const pf = cur.profile;
+    if (pf) figs.append(ppFig(ppDistPlot({ title: cur.cv + " at λ_c = " + fmt(lvl.lambda_c),
+      sub: "T_A = " + cur.T.toFixed(3) + " · K = " + k3(ppaK(cur.T, cur.P_A)) + " · " + (cur.paths ?? lvl.paths) + " paths · " + lvl.reactive + " reactive",
+      x: pf.x, r: pf.reactive, u: pf.unreactive, discrete: !!pf.discrete || cur.mode === "discrete", xlabel: cur.cv }), safe(v.name + "_" + cur.cv + "_lc" + lvl.lambda_c)));
+    // the skill along λ_c (or along P_A) of the best CVs, with the noise level as a band; a click picks that λ_c
+    if (lv.length > 1) {
+      const xm = PP_XMODE[v.name] || "lambda", xof = l => xm === "pa" ? l.P_A : l.lambda_c;
+      const pas = lv.map(l => l.P_A).filter(p => p > 0), xlog = xm === "pa" && pas.length > 1 && Math.max(...pas) / Math.min(...pas) > 30;
+      const show = ranked.slice(0, 5); if (!show.includes(cur.cv) && cur.cv in best) show.push(cur.cv);
+      const series = show.map(cv => { const ent = lv.map(l => (l.scores || []).find(x => x.cv === cv));
+        return { label: cv, color: colAt(cv) || PP_COLS[6], pts: lv.map((l, i) => [xof(l), ent[i] ? ppaK(ent[i].T, ent[i].P_A) : null]), tip: i => "λ_c = " + fmt(lv[i].lambda_c) + ", K = " + k3(ent[i] ? ppaK(ent[i].T, ent[i].P_A) : null) }; });
+      const band = { label: "noise (shuffled outcomes)", pts: lv.map(l => [xof(l), 0, Math.max(0, ppaK(l.T_noise, l.P_A) ?? 0)]) };
+      const xsel = sel([{ value: "lambda", label: "along λ_c" }, { value: "pa", label: "along P_A" }], xm, x => { PP_XMODE[v.name] = x; render(); });
+      xsel.title = "the x axis of the skill plot: the interface λ_c, or P_A (the weighted share of the paths at λ_c that reach λ_r; log scale when it spans decades)";
+      const fig = ppFig(ppLinePlot({ title: "Skill K of the best CVs", sub: "the band: the best K with the outcomes shuffled · click a column: show that λ_c",
+        series, band, xlog, xlabel: xm === "pa" ? "P_A (share of the paths at λ_c that reach λ_r)" : "interface λ_c", ylabel: "skill K", yzero: true, ymin1: 0.1,
+        vlines: [{ x: xof(lvl), label: "shown" }],
+        picks: lv.map((l, i) => ({ x: xof(l), title: "λ_c = " + fmt(l.lambda_c) + ", P_A = " + pfmt(l.P_A) + ": show it", on: () => { PPA_LC[v.name] = i; lsel.value = String(i); render(); } })) }), safe(v.name + "_skill_K"));
+      fig.querySelector(".pp-saves").prepend(xsel);
+      figs.append(fig);
+    }
+    // where λ_c and λ_r sit on the crossing probability
+    if ((res.pcross || []).length > 1)
+      figs.append(ppFig(ppLinePlot({ title: "Crossing probability from λ_A", sub: "from the WHAM weights of the analysed paths", series: [{ label: "P_cross", color: "var(--ink)", pts: res.pcross.filter(p => p[1] > 0), nodots: true }],
+        ylog: true, xlabel: "λ", ylabel: "P_cross(λ)", vlines: lv.filter(l => l !== lvl).map(l => ({ x: l.lambda_c, faint: true })).concat([{ x: lvl.lambda_c, label: "λ_c" }, { x: res.lambda_r, label: "λ_r" }]) }), safe(v.name + "_pcross")));
+    body.append(figs);
+  };
+  const pct = x => x === null || x === undefined ? "" : x >= 0.01 ? x.toFixed(3) : x.toExponential(1);
+  const lsel = sel(lv.map((l, i) => ({ value: String(i), label: "λ_c = " + fmt(l.lambda_c) + (l.p_cross !== null && l.p_cross !== undefined ? ", P_cross " + pct(l.p_cross) : "") + (l.how && l.how.startsWith("P_cross") ? " (" + l.how + ")" : "") + " · " + l.paths + " paths, " + l.reactive + " reach λ_r" })), String(li), x => { PPA_LC[v.name] = +x; render(); });
+  wrap.append(el("h4", {}, "Predictive power of " + v.name + " (cv-profet)"),
+    el("div", { class: "ppa-grid" }, side, el("div", {}, el("div", { class: "row" }, lsel),
+      el("div", { class: "hint" }, res.source + " · " + res.n_paths + " weighted paths · reactive: reaches " + lrTxt + (res.lambda_r_p ? " (P_cross " + pct(res.lambda_r_p) + ")" : "") + " · " + res.time), body)));
+  render();
+  return wrap;
+}
 // ---------- figures of the predictive power (CV analysis page), in the style of the paper's PP figures: lines with markers
 // and their labels at the line ends, the noise level as a soft band, CV distributions with area 1 (unreactive filled,
 // reactive dashed), Okabe-Ito colours (colour-blind safe; lighter in the dark theme), full frame, outward ticks
@@ -3772,7 +3956,7 @@ function needName() { if ($("#sysname").value.trim() || ($("#workdir").value && 
 function sync() { sys.name = $("#sysname").value; sys.workdir = $("#workdir").value; }
 
 (async () => {
-  const r = await api("/api/engines"); ENGINES = r.engines; DEFAULTS = r.defaults; PARTITIONS = r.partitions || []; SETTINGS_HELP = r.settings_help || {}; $("#workdir").value = r.workdir; BASE = r.workdir; listFiles(BASE); workdirInfo();
+  const r = await api("/api/engines"); ENGINES = r.engines; DEFAULTS = r.defaults; PARTITIONS = r.partitions || []; SETTINGS_HELP = r.settings_help || {}; CV_KINDS = r.cv_kinds || {}; PPA_DEFAULTS = r.ppa_defaults || {}; PPA_HELP = r.ppa_help || {}; $("#workdir").value = r.workdir; BASE = r.workdir; listFiles(BASE); workdirInfo();
   const existing = await api("/api/system?workdir=" + encodeURIComponent(r.workdir));
   const q = new URLSearchParams(location.search);
   // started inside a project (its system.json and generated runs / MDs): open it as the project itself
@@ -3808,10 +3992,10 @@ function rememberHere() {
   rememberTimer = setTimeout(() => { const project = $("#workdir").value; if (project) api("/api/remember", { project, page: PAGE, selection: { run: RETIS_TAB, state: MD_TAB } }).catch(() => {}); }, 800);
 }
 // ---------- CV analysis page (step 10): CV + free energy, CV + predictive power (ROADMAP.md §4, §5)
-let CV_TAB = "fe";
+let CV_TAB = "lib";   // CV library first: what the other tabs work with
 function renderCvPage() {
   const tabs = $("#cv-tabs"), body = $("#cv-body"); tabs.innerHTML = ""; body.innerHTML = "";
-  [["fe", "CV + free energy"], ["pp", "CV + predictive power"]].forEach(([k, label]) =>
+  [["lib", "CV library"], ["pp", "CV + predictive power"], ["fe", "CV + free energy (not built yet)"]].forEach(([k, label]) =>
     tabs.append(el("div", { class: "tab" + (CV_TAB === k ? " on" : ""), onclick: () => { CV_TAB = k; renderCvPage(); } }, label)));
   const runs = Object.values(STATUS || {}).filter(r => r.exists && r.started);
   const status = el("div", { class: "hint" }, runs.length ? runs.length + " run" + (runs.length > 1 ? "s" : "") + " with paths: " + runs.map(r => r.name).join(", ") : "no run has paths yet: the analysis works on the stored paths of the RETIS runs");
@@ -3819,10 +4003,413 @@ function renderCvPage() {
     el("ul", {}, el("li", {}, "CV library: the order-parameter candidates of the detector, defect CVs (distance to the defect centre, dimer orientation), your own Python CVs"),
       el("li", {}, "1D and 2D free energy per run, per pair of runs and per temperature"),
       el("li", {}, "needs the [0⁻] path weights of inftools (available since the upstream merge)")),
-    el("div", { class: "infobox" }, "Not built yet: this is roadmap step 4, next in line."), status));
-  else body.append(card("CV + predictive power", el("div", {}, "Which CVs predict whether a path that crosses λ_A goes on to B: the transmission T_A and the skill per CV at λ_A and at chosen crossing probabilities, the best CV pair, CV profiles of reactive against unreactive paths, per temperature."),
-    el("ul", {}, el("li", {}, "uses the CV cache of the free-energy part and the outcome and weight of every path"), el("li", {}, "reuses the cv-profet code of the CsPbBr3 paper (where it lives is still open)")),
-    el("div", { class: "infobox" }, "Not built yet: roadmap step 5, after the free energy."), status));
+    el("div", { class: "infobox" }, "Not built yet: the CV library is there (first tab), the free energy over CVs follows."), status));
+  else if (CV_TAB === "lib") renderCvLibrary(body);
+  else renderPredictiveTab(body, status);
+}
+// ---------- CV library: the project's CVs (sys.cvs), written into the runs' order data (Regenerate) or computed on
+// the stored frames afterwards (a job per run, cv.sh)
+let CV_FORM = { kind: "distance" }, CV_CHECK = null;
+function cvSummary(c) {
+  const k = CV_KINDS[c.kind] || {};
+  if (k.atoms) return "atoms " + c.atoms;
+  if (c.kind === "custom") return "function " + c.function + "()";
+  if (k.direction) return "a: " + c.a + " · along " + (c.direction && typeof c.direction === "object" && !Array.isArray(c.direction) ? ((sys.states.find(s => s.id === c.direction.from) || {}).name || c.direction.from) + " → " + ((sys.states.find(s => s.id === c.direction.to) || {}).name || c.direction.to) : String(c.direction));
+  return (k.groups || []).map(g => g + ": " + c[g]).join(" · ") + (c.kind === "coordination" ? " · r0 " + c.r0 + ", n " + (c.n || 6) + ", m " + (c.m || 12) : "") + (c.kind === "rmsd" ? " · to " + c.state : "");
+}
+// The CV form: every atom field takes typed atom numbers, a click on a suggested group (Suggestions card) or a
+// click on an atom in the structure (Structure card): both go into the field that had the focus last.
+let CV_PICK = null;   // {key, input}: the field that clicks fill
+function cvFromForm(f) {
+  const k = CV_KINDS[f.kind] || {};
+  const name = (f.name || (f.kind + "_" + ((sys.cvs || []).length + 1))).trim().replace(/[^A-Za-z0-9_.+-]+/g, "_");
+  const cv = { name, kind: f.kind };
+  if (k.atoms) cv.atoms = (f.atoms || "").trim();
+  (k.groups || []).forEach(g => { cv[g] = (f[g] || "").trim(); });
+  Object.entries(k.numbers || {}).forEach(([n, d]) => { const x = String(f[n] ?? "").trim(); if (x !== "") cv[n] = Number(x); else if (d !== null) cv[n] = d; });
+  if (k.state) cv.state = f.state || (sys.states.find(s => s.xyz) || {}).name;
+  if (k.direction) cv.direction = f.direction || null;
+  const miss = (k.atoms && !cv.atoms) || (k.groups || []).some(g => !cv[g]) || Object.entries(k.numbers || {}).some(([n, d]) => d === null && !(cv[n] > 0)) || (k.direction && !cv.direction);
+  return { cv, miss };
+}
+function cvInsert(text) {   // a clicked group or atom into the field that had the focus last
+  if (!CV_PICK || !CV_PICK.input || !document.body.contains(CV_PICK.input)) { log("click into an atom field of the CV form first (atoms, group a, group b)", "warn"); return; }
+  const i = CV_PICK.input, cur = i.value.trim();
+  const fixed = CV_PICK.key === "atoms" && (CV_KINDS[CV_FORM.kind] || {}).atoms;
+  let v = cur ? cur + (fixed ? " " : ", ") + text : text;
+  if (fixed) { const xs = v.split(/[\s,;]+/).filter(Boolean); v = xs.slice(-fixed).join(" "); }   // a fixed count: keep the last ones
+  i.value = v; CV_FORM[CV_PICK.key] = v; i.focus();
+}
+function cvForm(redraw) {
+  const f = CV_FORM, k = CV_KINDS[f.kind] || {}, box = el("div", {});
+  const kinds = sel(Object.entries(CV_KINDS).map(([key, m]) => ({ value: key, label: m.label })), f.kind, x => { CV_FORM = { kind: x, ...cvKeep(f) }; redraw(); });
+  const lab = (text, help, node) => { const l = el("label", { class: "f", title: help || "" }, text, help ? el("i", { class: "info" }, "ⓘ") : ""); l.append(node); return l; };
+  const txt = (key, ph, pick) => {
+    const i = el("input", { type: "text", placeholder: ph || "" }); i.value = f[key] ?? ""; i.oninput = () => { f[key] = i.value; };
+    if (pick) {
+      i.classList.add("pickable");
+      i.onfocus = () => { document.querySelectorAll("input.pickable.picking").forEach(x => x.classList.remove("picking")); i.classList.add("picking"); CV_PICK = { key, input: i }; };
+      if (CV_PICK && CV_PICK.key === key) { CV_PICK.input = i; i.classList.add("picking"); }
+    }
+    return i;
+  };
+  box.append(lab("Kind", k.help, kinds));
+  if (f.kind === "custom") {
+    const up = el("input", { type: "file", accept: ".py" });
+    up.onchange = async () => {
+      try {
+        const src = await readFile(up), r = await api("/api/cv_functions", { source: src });
+        if (!r.functions.length) { log("no function in " + up.files[0].name, "bad"); return; }
+        sys.cvs = sys.cvs || [];
+        r.functions.forEach(fn => { const name = fn.replace(/^cv_/, ""); sys.cvs = sys.cvs.filter(c => c.name !== name); sys.cvs.push({ name, kind: "custom", source: src, function: fn, file: up.files[0].name }); });
+        log("CVs from " + up.files[0].name + ": " + r.functions.join(", ") + " (check them on the states' structures)", "ok"); CV_CHECK = null; redraw();
+      } catch (e) { log(e.message.split("\n")[0], "bad"); }
+    };
+    box.append(lab("Python file", k.help, up));
+    return box;
+  }
+  box.append(lab("Name", "the column name in the analysis; letters, digits, _ . + -", txt("name", f.kind + "_" + ((sys.cvs || []).length + 1))));
+  if (k.atoms) box.append(lab(k.atoms + " atom numbers", "counted from 1, as in the structure file (oxDNA: the nucleotide numbers); click into the field, then click atoms in the structure or a suggested group", txt("atoms", k.atoms === 2 ? "e.g. 3 48" : k.atoms === 3 ? "e.g. 3 10 48" : "e.g. 3 10 20 48", true)));
+  (k.groups || []).forEach(g => box.append(lab("Group " + g, "atom numbers from 1; ranges allowed: 1-10, 15, 20-22; click into the field, then click atoms in the structure or a suggested group", txt(g, "e.g. 1-24", true))));
+  Object.entries(k.numbers || {}).forEach(([n, d]) => box.append(lab(n, n === "r0" ? "switching distance (engine length units)" : "exponent of the switching function", txt(n, d === null ? "needed" : String(d)))));
+  if (k.state) box.append(lab("State", "its structure is the reference", sel(sys.states.filter(s => s.xyz).map(s => s.name), f.state || (sys.states.find(s => s.xyz) || {}).name, x => { f.state = x; })));
+  if (k.direction) {
+    const withXyz = sys.states.filter(s => s.xyz), d = f.direction && typeof f.direction === "object" && !Array.isArray(f.direction) ? f.direction : null;
+    const fromS = sel(withXyz.map(s => ({ value: s.id, label: s.name })), d ? d.from : (withXyz[0] || {}).id, x => { f.direction = { from: x, to: toS.value }; });
+    const toS = sel(withXyz.map(s => ({ value: s.id, label: s.name })), d ? d.to : (withXyz[1] || withXyz[0] || {}).id, x => { f.direction = { from: fromS.value, to: x }; });
+    if (!f.direction && withXyz.length > 1) f.direction = { from: fromS.value, to: toS.value };
+    const vec = el("input", { type: "text", placeholder: "or a vector x y z" }); vec.value = Array.isArray(f.direction) ? f.direction.join(" ") : (typeof f.direction === "string" ? f.direction : "");
+    vec.oninput = () => { f.direction = vec.value.trim() || { from: fromS.value, to: toS.value }; };
+    box.append(lab("Direction", "the displacement of group a's centre from one state to the other (the hop), or a fixed vector", el("div", { class: "row" }, fromS, "→", toS)), vec);
+  }
+  const add = el("button", { class: "primary", onclick: () => {
+    const { cv, miss } = cvFromForm(f);
+    if (miss) { log("CV " + cv.name + ": fill in every field", "bad"); return; }
+    sys.cvs = (sys.cvs || []).filter(c => c.name !== cv.name); sys.cvs.push(cv); CV_FORM = { kind: f.kind }; CV_CHECK = null;
+    log("CV " + cv.name + " added: Generate / Regenerate writes it into the runs' order data (every path from then on carries it); the predictive power ranks it", "ok"); redraw();
+  } }, "Add CV");
+  const prev = el("button", { title: "draw this CV into the structure on the right and give its value in every state's input frame", onclick: () => {
+    const { cv, miss } = cvFromForm(f);
+    if (miss) { log("CV " + cv.name + ": fill in every field for a preview", "bad"); return; }
+    cvPreview(cv);
+  } }, "Preview");
+  box.append(el("div", { class: "row" }, add, prev));
+  return box;
+}
+function cvKeep(f) { const o = {}; ["atoms", "a", "b"].forEach(k => { if (f[k]) o[k] = f[k]; }); return o; }   // the atoms survive a change of kind
+
+// ---------- suggestions: per arrow the atoms of its order parameter and of the reactive centre, ready CVs by family
+let CV_SUG = null, CV_SUG_T = null, CV_KEY = null;
+// the cached suggestions and structure belong to one project and one drawing: dropped when either changes
+function cvProjectKey() { return (sys.workdir || "") + "|" + (sys.states || []).map(s => s.id + ":" + (s.xyz || "").length).join(",") + "|" + (sys.transitions || []).map(t => t.id + ":" + (typeof t.op === "string" ? t.op.length : JSON.stringify(t.op || "").length) + ":" + (t.targets || []).join("+")).join(","); }
+function cvCheckProject() {
+  const k = cvProjectKey(); if (k === CV_KEY) return;
+  const sameProject = CV_KEY && CV_KEY.split("|")[0] === k.split("|")[0];
+  CV_KEY = k; CV_SUG = null; CV_CHECK = null;
+  if (!sameProject) { CV_SUG_T = null; CV_PICK = null; CV_FORM = { kind: "distance" }; CV_VIEW = { ...CV_VIEW, state: null, data: null, cv: null, highlight: null, zoom: 1 }; }
+  else CV_VIEW.data = null;   // same project, the drawing changed: load the structure again
+}
+function cvSuggestCard(redraw) {
+  const c = card("Suggestions", el("div", { class: "hint" }, "loading ..."));
+  (async () => {
+    try { if (!CV_SUG) { sync(); CV_SUG = await api("/api/cv_suggest", { system: sys }); } } catch (e) { c.lastChild.textContent = e.message.split("\n")[0]; return; }
+    c.lastChild.remove();
+    const ts = CV_SUG.transitions || [];
+    if (!ts.length) { c.append(el("div", { class: "hint" }, "draw an arrow first: the suggestions come from its order parameter and its states' structures")); return; }
+    if (!ts.find(t => t.id === CV_SUG_T)) CV_SUG_T = ts[0].id;
+    const t = ts.find(x => x.id === CV_SUG_T);
+    c.append(el("div", { class: "row" }, sel(ts.map(x => ({ value: x.id, label: x.label })), CV_SUG_T, x => { CV_SUG_T = x; redraw(); }),
+      el("button", { title: "look again (after the drawing or the order parameter changed)", onclick: () => { CV_SUG = null; redraw(); } }, "⟳")));
+    c.append(el("div", { class: "hint" }, "What may trigger the reaction: the CVs are read where a path first crosses λ_c and ranked by how well they tell the paths that go on to the end state from those that fall back (predictive power). They need not tell the states apart. Families as in the CsPbBr3 predictive-power screen: kinematics, bond hand-over, gate, geometry, environment." + (t.op_label ? " Order parameter: " + t.op_label + "." : "")));
+    (t.notes || []).forEach(n => c.append(el("div", { class: "infobox" }, n)));
+    if (t.groups.length) {
+      const gt = el("table", { class: "cvlib" });
+      t.groups.forEach(g => gt.append(el("tr", {}, el("td", {}, g.label), el("td", {}, el("button", { class: "chip", title: "into the atom field that had the focus last (" + g.n + " atoms)", onclick: () => cvInsert(g.atoms) }, g.atoms.length > 40 ? g.atoms.slice(0, 40) + " …" : g.atoms)),
+        el("td", {}, el("button", { title: "show these atoms in the structure", onclick: () => cvPreview(null, { highlight: g.atoms }) }, "show")))));
+      c.append(el("h5", {}, "Atoms (click: into the focused field)"), gt);
+    }
+    if (t.cvs.length) {
+      const fams = [...new Set(t.cvs.map(x => x.family))];
+      const tb = el("table", { class: "cvlib" });
+      fams.forEach(fm => {
+        tb.append(el("tr", {}, el("th", { colspan: "4" }, fm)));
+        t.cvs.filter(x => x.family === fm).forEach(x => {
+          const def = { ...x }; ["family", "why", "in_library", "velocity"].forEach(k => delete def[k]);
+          const use = el("button", { title: "into the form (edit, preview, add)", onclick: () => { CV_FORM = { ...def, direction: def.direction }; CV_PICK = null; redraw(); cvPreview(def); } }, "use");
+          const addb = el("button", { title: "add to the library as it is", onclick: () => { sys.cvs = (sys.cvs || []).filter(c2 => c2.name !== def.name); sys.cvs.push(def); CV_CHECK = null; CV_SUG = null; log("CV " + def.name + " added", "ok"); redraw(); } }, x.in_library ? "in library" : "+ add");
+          addb.disabled = !!x.in_library;
+          tb.append(el("tr", { title: x.why }, el("td", {}, el("b", {}, x.name), x.velocity ? el("span", { class: "pill", title: "uses the velocities" }, "v") : ""), el("td", {}, cvSummary(def)), el("td", { class: "hint" }, x.why), el("td", { style: "white-space:nowrap" }, use, " ", addb)));
+        });
+      });
+      c.append(el("h5", {}, "Ready CVs"), tb);
+    }
+  })();
+  return c;
+}
+
+// ---------- the structure of a state with a CV drawn into it (orthographic, drag = rotate, wheel = zoom,
+// click = the atom into the focused field)
+let CV_VIEW = { on: false, state: null, data: null, cv: null, rot: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], zoom: 1, focus: true, highlight: null };
+const CV_EL_COL = { Cs: "#7c3aed", Pb: "#475569", Br: "#b45309", I: "#9333ea", Cl: "#16a34a", C: "#6b7280", N: "#2563eb", O: "#dc2626", H: "#e5e7eb", S: "#ca8a04", P: "#ea580c",
+  A: "#0072B2", T: "#E69F00", G: "#009E73", U: "#CC79A7", X1: "#0072B2", X2: "#009E73", X3: "#E69F00", X4: "#CC79A7" };
+const CV_GROUP_COL = { atoms: "#D55E00", a: "#E69F00", b: "#0072B2", picked: "#009E73", highlight: "#CC79A7" };
+function cvElColor(n) { const e = String(n).replace(/[^A-Za-z]/g, ""); if (CV_EL_COL[n]) return CV_EL_COL[n]; if (CV_EL_COL[e]) return CV_EL_COL[e]; let h = 0; for (const ch of n) h = (h * 31 + ch.charCodeAt(0)) % 360; return `hsl(${h},45%,55%)`; }
+async function cvPreview(cv, opts) {
+  if (!CV_VIEW.on) { CV_VIEW.on = true; }
+  CV_VIEW.cv = cv === undefined ? CV_VIEW.cv : cv; CV_VIEW.highlight = (opts || {}).highlight || null;
+  try {
+    sync();
+    CV_VIEW.data = await api("/api/cv_preview", { system: sys, cv: CV_VIEW.cv || {}, state: CV_VIEW.state });
+    CV_VIEW.state = CV_VIEW.data.state;
+    if (CV_VIEW.data.error) log("preview: " + CV_VIEW.data.error, "bad");
+  } catch (e) { log(e.message.split("\n")[0], "bad"); return; }
+  cvViewRender();
+}
+function cvViewCard() {
+  const c = card("Structure", el("div", { id: "cv-view" }));
+  setTimeout(() => { if (!CV_VIEW.on) cvViewRender(); else if (!CV_VIEW.data) cvPreview(CV_VIEW.cv || (sys.cvs || []).filter(c => !c.off && c.kind !== "custom").slice(-1)[0] || null); else cvViewRender(); }, 0);
+  return c;
+}
+function cvViewRender() {
+  const host = document.getElementById("cv-view"); if (!host) return;
+  const D = CV_VIEW.data; host.innerHTML = "";
+  if (!CV_VIEW.on) {
+    host.append(el("div", { class: "row" }, el("button", { class: "primary", title: "the input frame of a state with the CV drawn into it; click atoms to fill the fields", onclick: () => cvPreview(CV_VIEW.cv || (sys.cvs || []).filter(c => !c.off && c.kind !== "custom").slice(-1)[0] || null) }, "View structure")),
+      el("div", { class: "hint" }, "Shows a state's input frame with the CV drawn into it (Preview, use, show and a click on a library CV open it too); click atoms to put their numbers into the focused field."));
+    return;
+  }
+  if (!D) { host.append(el("div", { class: "hint" }, "loading ...")); return; }
+  const stSel = sel(D.states, D.state, x => { CV_VIEW.state = x; cvPreview(); });
+  const foc = el("input", { type: "checkbox" }); foc.checked = CV_VIEW.focus; foc.onchange = () => { CV_VIEW.focus = foc.checked; cvViewRender(); };
+  const reset = el("button", { title: "front view, zoom 1", onclick: () => { CV_VIEW.rot = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]; CV_VIEW.zoom = 1; CV_VIEW.pan = [0, 0]; cvViewRender(); } }, "reset view");
+  const clear = el("button", { title: "the structure without a CV", onclick: () => cvPreview(null) }, "clear");
+  const hide = el("button", { title: "close the viewer", onclick: () => { CV_VIEW.on = false; cvViewRender(); } }, "hide");
+  host.append(el("div", { class: "row" }, "state", stSel, el("label", { title: "zoom onto the CV's atoms, the other atoms pale" }, foc, " focus on the CV"), reset, clear, hide));
+  const cvs = el("canvas", { class: "cvcanvas" }); host.append(cvs);
+  const info = el("div", { class: "hint" }); host.append(info);
+  const cv = CV_VIEW.cv;
+  if (cv && D.values && D.values.length) {
+    const vs = D.values.map(v => v.state + ": " + (typeof v.value === "number" ? fmtNum(v.value) : "—"));
+    info.append(el("div", {}, el("b", {}, cv.name + " (" + ((CV_KINDS[cv.kind] || {}).label || cv.kind) + ")"), " in the input frames: " + vs.join(" · ")));
+    const bad = D.values.find(v => typeof v.value !== "number"); if (bad) info.append(el("div", { class: "warn" }, bad.value));
+  }
+  if (cv && (CV_KINDS[cv.kind] || {}).velocity) info.append(el("div", {}, "velocity CV: green arrows = velocities" + (D.velocity_note ? " (" + D.velocity_note + "; in a run every frame has its own velocities)" : "")));
+  info.append(el("div", {}, "drag: rotate · right-drag or Shift+drag: move · wheel: zoom · click an atom: its number into the focused atom field · " + D.names.length + " atoms"));
+  const legend = el("div", { class: "row hint" });
+  [["atoms", "atoms of the CV"], ["a", "group a"], ["b", "group b"], ["picked", "picked atom"], ["highlight", "shown group"]].forEach(([k, t]) => {
+    const has = k === "highlight" ? !!CV_VIEW.highlight : (D.groups || {})[k] && D.groups[k].length;
+    if (has) legend.append(el("span", {}, el("span", { class: "dot", style: "background:" + CV_GROUP_COL[k] }), " " + t));
+  });
+  info.append(legend);
+  cvDraw(cvs, D);
+}
+function cvDraw(canvas, D, V) {
+  V = V || CV_VIEW;
+  const W = canvas.clientWidth || 600, H = Math.round(Math.min(520, Math.max(320, W * 0.75))), dpr = window.devicePixelRatio || 1;
+  // resize only when the size changed (a resize reallocates the canvas: slow during a drag)
+  if (canvas._wh !== W + "x" + H + "x" + dpr) { canvas.style.height = H + "px"; canvas.width = W * dpr; canvas.height = H * dpr; canvas._wh = W + "x" + H + "x" + dpr; }
+  const g = canvas.getContext && canvas.getContext("2d"); if (!g) return; g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const css = getComputedStyle(document.documentElement), ink = css.getPropertyValue("--ink").trim() || "#111", bg = css.getPropertyValue("--panel").trim() || "#fff";
+  g.fillStyle = bg; g.fillRect(0, 0, W, H);
+  const P = D.pos, n = P.length; if (!n) return;
+  const groups = { ...(D.groups || {}) };
+  if (V.highlight) groups.highlight = V.highlight.split(/,\s*/).flatMap(t => { const m = t.match(/^(\d+)-(\d+)$/); if (m) { const o = []; for (let i = +m[1]; i <= +m[2]; i++) o.push(i - 1); return o; } return t.split(/\s+/).filter(Boolean).map(x => +x - 1); });
+  const role = new Array(n).fill(null);
+  ["highlight", "b", "a", "atoms", "picked"].forEach(k => (groups[k] || []).forEach(i => { if (i >= 0 && i < n) role[i] = k; }));
+  const marked = role.map((r, i) => r ? i : -1).filter(i => i >= 0);
+  const useFocus = V.focus && marked.length;
+  // centre and scale: on the marked atoms (focus) or on all
+  const sub = useFocus ? marked.map(i => P[i]).concat((D.lines || []).flatMap(l => [l.from, l.to])) : P;
+  const cen = [0, 1, 2].map(k => sub.reduce((s, p) => s + p[k], 0) / sub.length);
+  const R = V.rot, rot = p => { const d = [p[0] - cen[0], p[1] - cen[1], p[2] - cen[2]]; return [0, 1, 2].map(r => R[r][0] * d[0] + R[r][1] * d[1] + R[r][2] * d[2]); };
+  let ext = 0; sub.forEach(p => { const q = rot(p); ext = Math.max(ext, Math.hypot(q[0], q[1])); });
+  const nn = D.nn || 1, S = V.zoom * 0.45 * Math.min(W, H) / Math.max(ext + (useFocus ? 2.5 * nn : 0.5 * nn), nn);
+  const pan = V.pan || [0, 0];
+  const proj = p => { const q = rot(p); return [W / 2 + pan[0] + S * q[0], H / 2 + pan[1] - S * q[1], q[2]]; };
+  const pr = P.map(proj);
+  canvas._pick = { pr, S, nn, n };
+  // box
+  if (D.box && D.box.length >= 3 && !useFocus) {
+    const L = D.box, cs = [];
+    for (let i = 0; i < 8; i++) cs.push(proj([(i & 1) * L[0], ((i >> 1) & 1) * L[1], ((i >> 2) & 1) * L[2]]));
+    g.strokeStyle = ink; g.globalAlpha = 0.15; g.lineWidth = 1; g.beginPath();
+    [[0, 1], [2, 3], [4, 5], [6, 7], [0, 2], [1, 3], [4, 6], [5, 7], [0, 4], [1, 5], [2, 6], [3, 7]].forEach(([a, b]) => { g.moveTo(cs[a][0], cs[a][1]); g.lineTo(cs[b][0], cs[b][1]); });
+    g.stroke(); g.globalAlpha = 1;
+  }
+  const pale = i => useFocus && !role[i];
+  // bonds
+  g.lineWidth = 1.2; g.strokeStyle = ink;
+  [true, false].forEach(faint => {   // two batched paths instead of a stroke per bond
+    g.globalAlpha = faint ? 0.08 : 0.3; g.beginPath();
+    (D.bonds || []).forEach(([a, b]) => { if ((pale(a) && pale(b)) === faint) { g.moveTo(pr[a][0], pr[a][1]); g.lineTo(pr[b][0], pr[b][1]); } });
+    g.stroke();
+  });
+  g.globalAlpha = 1;
+  // spheres (r0 of a coordination, radius of gyration)
+  (D.spheres || []).forEach(s => { const c = proj(s.at); g.setLineDash([4, 4]); g.strokeStyle = CV_GROUP_COL.a; g.globalAlpha = 0.6; g.beginPath(); g.arc(c[0], c[1], s.r * S, 0, 2 * Math.PI); g.stroke(); g.setLineDash([]); g.globalAlpha = 1; });
+  // atoms, back to front
+  const rad = 0.28 * nn * S;
+  const order = [...Array(n).keys()].sort((a, b) => pr[a][2] - pr[b][2]);
+  order.forEach(i => {
+    const [x, y] = pr[i], r = Math.max(2, role[i] ? rad * 1.15 : pale(i) ? rad * 0.75 : rad);
+    g.globalAlpha = pale(i) ? 0.1 : 1;
+    g.fillStyle = cvElColor(D.names[i]); g.beginPath(); g.arc(x, y, r, 0, 2 * Math.PI); g.fill();
+    g.lineWidth = role[i] ? 3 : 0.8; g.strokeStyle = role[i] ? CV_GROUP_COL[role[i]] : ink; g.globalAlpha = role[i] ? 1 : (pale(i) ? 0.1 : 0.35); g.stroke();
+  });
+  g.globalAlpha = 1;
+  // labels of the marked atoms (a few)
+  g.font = "11px ui-sans-serif, system-ui"; g.fillStyle = ink; g.textAlign = "left";
+  marked.slice(0, 24).forEach(i => g.fillText(D.names[i] + (i + 1), pr[i][0] + rad + 2, pr[i][1] - rad));
+  // the CV: lines, centres, angle arcs, ghosts, velocity arrows
+  (D.lines || []).forEach(l => {
+    const a = proj(l.from), b = proj(l.to);
+    g.strokeStyle = l.style === "contact" ? CV_GROUP_COL.b : l.style === "displacement" ? CV_GROUP_COL.highlight : ink;
+    g.lineWidth = l.style === "cv" ? 2.5 : 1.5; g.globalAlpha = l.style === "contact" ? Math.max(0.15, Math.min(1, l.weight || 0.5)) : 0.9;
+    g.setLineDash(l.style === "axis" || l.style === "contact" ? [5, 4] : []);
+    g.beginPath(); g.moveTo(a[0], a[1]); g.lineTo(b[0], b[1]); g.stroke(); g.setLineDash([]); g.globalAlpha = 1;
+    if (l.label) cvTag(g, (a[0] + b[0]) / 2, (a[1] + b[1]) / 2, l.label, ink, bg);
+  });
+  (D.points || []).forEach(p => {
+    const c = proj(p.at);
+    if (p.kind === "ghost") { g.strokeStyle = CV_GROUP_COL.highlight; g.lineWidth = 1.2; g.beginPath(); g.arc(c[0], c[1], Math.max(2, rad * 0.8), 0, 2 * Math.PI); g.stroke(); return; }
+    if (p.kind === "angle" && p.arms) {
+      const a1 = proj(p.arms[0]), a2 = proj(p.arms[1]);
+      let t1 = Math.atan2(a1[1] - c[1], a1[0] - c[0]), t2 = Math.atan2(a2[1] - c[1], a2[0] - c[0]);
+      let dt = t2 - t1; while (dt > Math.PI) dt -= 2 * Math.PI; while (dt < -Math.PI) dt += 2 * Math.PI;
+      g.strokeStyle = CV_GROUP_COL.atoms; g.lineWidth = 2; g.beginPath(); g.arc(c[0], c[1], 3 * rad, t1, t1 + dt, dt < 0); g.stroke();
+      cvTag(g, c[0] + 4.5 * rad * Math.cos(t1 + dt / 2), c[1] + 4.5 * rad * Math.sin(t1 + dt / 2), p.label, ink, bg);
+      return;
+    }
+    g.strokeStyle = ink; g.lineWidth = 2; const s = Math.max(4, rad * 0.7);
+    g.beginPath(); g.moveTo(c[0] - s, c[1] - s); g.lineTo(c[0] + s, c[1] + s); g.moveTo(c[0] - s, c[1] + s); g.lineTo(c[0] + s, c[1] - s); g.stroke();
+    if (p.label) cvTag(g, c[0], c[1] + 2 * s + 6, p.label, ink, bg);
+  });
+  const arrows = D.arrows || [];
+  if (arrows.length) {
+    const vmax = Math.max(...arrows.map(a => Math.hypot(...a.vec))) || 1, L = 1.6 * nn / vmax;
+    arrows.forEach(a => {
+      const p0 = proj(a.from), p1 = proj([0, 1, 2].map(k => a.from[k] + a.vec[k] * L));
+      g.strokeStyle = g.fillStyle = "#009E73"; g.lineWidth = a.style === "mean" ? 3.5 : 2;
+      g.beginPath(); g.moveTo(p0[0], p0[1]); g.lineTo(p1[0], p1[1]); g.stroke();
+      const t = Math.atan2(p1[1] - p0[1], p1[0] - p0[0]), h = a.style === "mean" ? 10 : 7;
+      g.beginPath(); g.moveTo(p1[0], p1[1]); g.lineTo(p1[0] - h * Math.cos(t - 0.4), p1[1] - h * Math.sin(t - 0.4)); g.lineTo(p1[0] - h * Math.cos(t + 0.4), p1[1] - h * Math.sin(t + 0.4)); g.closePath(); g.fill();
+    });
+  }
+  // interaction (the drag state lives on the canvas: every redraw binds the handlers anew). A drag follows the
+  // mouse also outside the canvas (window listeners) and redraws at most once per screen frame.
+  const st = canvas._st = canvas._st || { drag: null, moved: false, raf: 0 };
+  st.D = D; st.V = V; st.role = role;
+  const later = () => { if (!st.raf) st.raf = requestAnimationFrame(() => { st.raf = 0; cvDraw(canvas, st.D, st.V); }); };
+  if (!st.move) {
+    st.move = e => {
+      if (!st.drag) return;
+      const V = st.V, dx = e.clientX - st.drag.x, dy = e.clientY - st.drag.y; if (Math.abs(dx) + Math.abs(dy) > 2) st.moved = true;
+      st.drag.x = e.clientX; st.drag.y = e.clientY;
+      if (st.drag.pan) { V.pan = [(V.pan || [0, 0])[0] + dx, (V.pan || [0, 0])[1] + dy]; later(); return; }
+      const ay = dx * 0.01, ax = dy * 0.01, cy = Math.cos(ay), sy = Math.sin(ay), cx = Math.cos(ax), sx = Math.sin(ax);
+      const Ry = [[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]], Rx = [[1, 0, 0], [0, cx, -sx], [0, sx, cx]];
+      const mul = (A, B) => A.map(r => [0, 1, 2].map(c => r[0] * B[0][c] + r[1] * B[1][c] + r[2] * B[2][c]));
+      V.rot = mul(Rx, mul(Ry, V.rot)); later();
+    };
+    st.up = e => {
+      window.removeEventListener("mousemove", st.move); window.removeEventListener("mouseup", st.up);
+      const was = st.drag && !st.moved && !st.drag.pan; st.drag = null;
+      if (was && canvas.isConnected) { const i = cvHit(canvas, e); if (i !== null) (st.V.onPick || cvInsert)(String(i + 1), st.D.names[i]); }
+    };
+  }
+  canvas.onmousedown = e => {
+    st.drag = { x: e.clientX, y: e.clientY, pan: e.button === 2 || e.button === 1 || e.shiftKey }; st.moved = false; e.preventDefault();
+    window.addEventListener("mousemove", st.move); window.addEventListener("mouseup", st.up);
+  };
+  canvas.oncontextmenu = e => e.preventDefault();
+  canvas.onmousemove = e => {
+    if (st.drag) return;
+    const i = cvHit(canvas, e); canvas.title = i === null ? "" : st.D.names[i] + " " + (i + 1) + (st.role[i] ? " (" + st.role[i] + ")" : "");
+    canvas.style.cursor = i === null ? "grab" : "pointer";
+  };
+  canvas.onmouseup = null; canvas.onmouseleave = null;
+  canvas.onwheel = e => { e.preventDefault(); st.V.zoom *= e.deltaY < 0 ? 1.15 : 1 / 1.15; later(); };
+}
+function cvHit(canvas, e) {
+  const k = canvas._pick; if (!k) return null;
+  const r = canvas.getBoundingClientRect(), x = e.clientX - r.left, y = e.clientY - r.top;
+  let best = null, bz = -Infinity; const rr = Math.max(4, 0.32 * k.nn * k.S);
+  k.pr.forEach((p, i) => { if (Math.hypot(p[0] - x, p[1] - y) < rr && p[2] > bz) { bz = p[2]; best = i; } });
+  return best;
+}
+function cvTag(g, x, y, text, ink, bg) {
+  g.font = "600 12px ui-sans-serif, system-ui"; const w = g.measureText(text).width + 8;
+  g.fillStyle = bg; g.globalAlpha = 0.85; g.fillRect(x - w / 2, y - 9, w, 18); g.globalAlpha = 1;
+  g.fillStyle = ink; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(text, x, y); g.textAlign = "left"; g.textBaseline = "alphabetic";
+}
+async function renderCvLibrary(body) {
+  cvCheckProject();
+  const redraw = () => { if (PAGE === "cv" && CV_TAB === "lib") renderCvPage(); };
+  const cvs = sys.cvs || [];
+  // the list
+  const list = el("table", { class: "cvlib" }, el("tr", {}, el("th", {}, "on"), el("th", {}, "CV"), el("th", {}, "kind"), el("th", {}, "definition"), el("th", {}, "")));
+  cvs.forEach(c => {
+    const on = el("input", { type: "checkbox" }); on.checked = !c.off; on.title = "off: not written into the runs, not computed (kept in the list)";
+    on.onchange = () => { if (on.checked) delete c.off; else c.off = true; CV_CHECK = null; redraw(); };
+    const rm = el("button", { onclick: () => { if (!confirm("Remove the CV " + c.name + " from the library?\nRuns keep the columns they wrote; Regenerate stops writing it.")) return; sys.cvs = cvs.filter(x => x !== c); CV_CHECK = null; redraw(); } }, "remove");
+    list.append(el("tr", { style: c.off ? "color:#9ca3af" : "" }, el("td", {}, on), el("td", {}, el("b", { class: "cvname", title: "draw it into the structure", style: "cursor:pointer", onclick: () => cvPreview(c) }, c.name)), el("td", {}, (CV_KINDS[c.kind] || {}).label || c.kind), el("td", {}, cvSummary(c)), el("td", {}, rm)));
+  });
+  const check = el("button", { onclick: async () => {
+    try { sync(); CV_CHECK = await api("/api/cv_check", { system: sys }); redraw(); } catch (e) { log(e.message.split("\n")[0], "bad"); }
+  } }, "Check on the states' structures");
+  const checkBox = el("div", {});
+  if (CV_CHECK) {
+    const t2 = el("table", { class: "cvlib" }, el("tr", {}, el("th", {}, "state"), ...CV_CHECK.cvs.map(n => el("th", {}, n))));
+    CV_CHECK.states.forEach(s => t2.append(el("tr", {}, el("td", {}, s.name), ...s.values.map(v => typeof v === "number" ? el("td", { class: "num" }, fmt(v)) : el("td", { class: "bad", title: v }, "error")))));
+    checkBox.append(el("div", { class: "hint" }, "each CV on the input frame of every state (periodic: " + CV_CHECK.periodic.map((p, i) => "xyz"[i] + (p ? "" : " no")).join(", ") + "): a check that it can be computed (atom numbers, velocities) and of its range. Whether a CV is useful is not decided here: it should predict on the paths whether an attempt goes on to the end state (tab CV + predictive power), it need not differ between the states"), t2);
+  }
+  body.append(el("div", { class: "cv-grid" },
+    el("div", { class: "cv-col" }, card("Add a CV", cvForm(redraw)), cvSuggestCard(redraw)),
+    el("div", { class: "cv-col cv-sticky" }, cvViewCard())),
+    card("CV library of the project", cvs.length ? list : el("div", { class: "hint" }, "No CVs yet: add one above (from the suggestions, by hand or your own Python function)."), el("div", { class: "row" }, check), checkBox,
+      el("div", { class: "hint" }, "The CVs are defined on the input frames of the states, so they can be set up before a run exists: Generate (or ▾ Regenerate for a running run) writes them into the order data, and every path carries them from then on. The order parameter λ and the columns its order data already has are scored anyway; the CVs here come on top.")));
+  // per run: where the CVs are
+  const runsCard = card("Where the CVs are computed", el("div", { class: "hint" }, "loading ..."));
+  body.append(runsCard);
+  let st; try { sync(); st = await api("/api/cv_status", { system: sys }); } catch (e) { runsCard.lastChild.textContent = e.message; return; }
+  if (PAGE !== "cv" || CV_TAB !== "lib") return;
+  runsCard.lastChild.remove();
+  if (st.error) runsCard.append(el("div", { class: "bad" }, st.error));
+  runsCard.append(el("div", { class: "hint" }, "While a run samples: ▾ Regenerate (apply the current settings) writes the CVs into the run's order data; every path from then on carries them (the order data is kept for every path; λ and the interfaces do not change). Afterwards: compute them on the stored frames, a job per run (only paths whose frames are still on disk: all of them when the run keeps its frames, setting 'Keep the frames of every path')."));
+  const tb = el("table", { class: "cvlib" }, el("tr", {}, el("th", {}, "run"), el("th", {}, "in the order data"), el("th", { title: "stored paths / of them with their frames on disk" }, "paths (with frames)"), el("th", {}, "computed on the stored frames"), el("th", {}, "")));
+  const names = Object.keys(st.runs);
+  names.forEach(name => {
+    const r = st.runs[name], lay = (r.layouts || []).slice(-1)[0];
+    const inOrder = r.in_order_data.length ? r.in_order_data.join(", ") + (lay && lay.since_pn ? " (paths from " + lay.since_pn + " on)" : "") : "none";
+    const cached = Object.entries(r.cached || {}).map(([n, c]) => n + ": " + c.paths + (c.current ? "" : " (old definition)")).join(" · ") || "—";
+    const job = r.job && r.job.state ? r.job.state.toLowerCase() + (r.job.job ? " (job " + r.job.job + ")" : "") : "";
+    const busyJob = r.job && /PENDING|RUNNING|CONFIG/.test(r.job.state || "");
+    const go = el("button", { title: "submit cv.sh: the CVs of the library on every stored path of this run that still has its frames", onclick: async () => {
+      try { sync(); const x = await api("/api/cv_evaluate", { system: sys, runs: [name] }); log(name + ": " + x.runs[name], "ok"); redraw(); } catch (e) { log(e.message.split("\n")[0], "bad"); }
+    } }, "Compute on the stored frames"); go.disabled = !st.cvs.length || busyJob || !r.with_frames;
+    tb.append(el("tr", {}, el("td", {}, el("b", {}, name)), el("td", {}, inOrder), el("td", { class: "num" }, (r.paths ?? "?") + " (" + (r.with_frames ?? "?") + ")" + (r.keeps_frames ? " · keeps all" : "")), el("td", {}, cached + (job ? " · " + job : "")), el("td", {}, go)));
+  });
+  runsCard.append(names.length ? tb : el("div", { class: "hint" }, "no generated runs yet"));
+  if (names.length > 1 && st.cvs.length) runsCard.append(el("div", { class: "row" }, el("button", { onclick: async () => {
+    try { sync(); const x = await api("/api/cv_evaluate", { system: sys, runs: names.filter(n => st.runs[n].with_frames) }); log(Object.entries(x.runs).map(([n, m]) => n + ": " + m).join("\n"), "ok"); redraw(); } catch (e) { log(e.message.split("\n")[0], "bad"); }
+  } }, "Compute on the stored frames of every run")));
+}
+// CV + predictive power: one sheet per run with paths (cv-profet on the order-data columns; the CV library of step 4 adds more CVs)
+let PP_RUN = null;
+async function renderPredictiveTab(body, status) {
+  const list = retisList().filter(v => (STATUS[v.name] || {}).started);
+  if (!list.length) { body.append(card("CV + predictive power", status)); return; }
+  if (!PP_RUN || !list.some(v => v.name === PP_RUN)) PP_RUN = list[0].name;
+  const runs = el("div", { class: "subtabs" });
+  list.forEach(v => runs.append(el("div", { class: "tab" + (v.name === PP_RUN ? " on" : ""), onclick: () => { PP_RUN = v.name; renderCvPage(); } }, v.name)));
+  const box = el("div", { class: "hint" }, "loading ...");
+  body.append(runs, box);
+  const v = list.find(x => x.name === PP_RUN);
+  let r;
+  try { sync(); r = await api("/api/predictive", { system: sys, run: v.name, read: true }); }
+  catch (e) { box.className = "bad"; box.textContent = e.message; return; }
+  if (PAGE !== "cv" || CV_TAB !== "pp" || PP_RUN !== v.name) return;
+  box.replaceWith(card("", predictivePanel(v, r)));
 }
 function restorePlace(st) {
   const sel = (st && st.selection) || {};

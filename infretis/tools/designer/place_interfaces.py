@@ -235,6 +235,9 @@ def skip_of(mdir: str, default: float = 0.2) -> float:
 def main_orderparameter(config: Dict[str, Any]) -> Dict[str, Any]:
     """The run's order parameter without the safeguard (MD frames of the states are evaluated with it)."""
     op = config.get("orderparameter") or {}
+    if op.get("class") == "WithCVs":     # the CV columns of the CV library: not part of λ
+        op = dict(op.get("op") or {})
+        config = {**config, "orderparameter": op}
     if op.get("class") != "ForbiddenStates":
         return config
     main = op.get("main") or {}

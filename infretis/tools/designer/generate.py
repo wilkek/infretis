@@ -50,6 +50,7 @@ DEFAULTS = {
     "slurm_mem": "4G",
     "env_line": "",
     "run_code": "live",       # live: run.sh uses the designer's checkout; frozen: a frozen copy of the committed code (codepin)
+    "keep_frames": "no",      # [output] delete_old = false: every path keeps its frames (CVs can be computed afterwards)
     "zero_momentum": True,
     "auto_lambda_b": "yes",   # infinit moves lambda_B into B when the paths reaching it are not committed
     "converged_tol": 0.2,     # setup rounds dropped once no interface moves by more than this x its spacing
@@ -98,6 +99,11 @@ SETTINGS_HELP = {
                 "Restart, requeue) takes the code as it is then, uncommitted edits included, and a script still pinned "
                 "to a frozen copy is switched to it when it is submitted. frozen: a copy of the committed infretis / "
                 "inftools made once per commit; later edits never reach a run.",
+    "keep_frames": "Keep the frames of every path ([output] delete_old = false). Default no: a path's frames are "
+                   "released once no ensemble holds it any more, only its order data (λ and the CV columns) stays. "
+                   "With yes the CVs of the CV library can also be computed afterwards on all paths (CV analysis: "
+                   "Compute on the stored frames), at the cost of disk space: every accepted path stays on disk "
+                   "(tens to hundreds of GB for a long run of a large system).",
     "zero_momentum": "tis_set.zero_momentum: remove the total momentum when velocities are drawn (not for 1-D toy systems "
                      "or systems with frozen atoms/walls).",
     "auto_lambda_b": "infinit, after every short round: when the paths that reach lambda_B are not committed "
@@ -1241,6 +1247,17 @@ def write_transition(system: Dict[str, Any], spec: Dict[str, Any], tdir: str) ->
         config["designer"]["safeguard"] = [f"{c['state']}: {c['via']} >= {c['threshold']:.4g}" for c in crit]
         if notes:
             config["designer"]["safeguard_notes"] = notes
+    # the CVs of the CV library: extra columns of the order data (λ and the interfaces stay)
+    from infretis.tools.designer import cvs as cvlib
+
+    config["orderparameter"], cv_files = cvlib.wrap(config["orderparameter"], system)
+    if cvlib.run_cvs(config):
+        config["designer"]["cv_layouts"] = [{"id": 0, "names": [c["name"] for c in cvlib.run_cvs(config)], "since_pn": 0}]
+    for fname, content in cv_files.items():
+        with open(os.path.join(tdir, fname), "w", encoding="utf-8") as fh:
+            fh.write(content)
+    if str(s.get("keep_frames", "no")) == "yes":
+        config["output"]["delete_old"] = False
     with open(os.path.join(tdir, "infretis.toml"), "wb") as fh:
         tomli_w.dump(config, fh)
     partition = f"#SBATCH --partition={s['slurm_partition']}\n" if s.get("slurm_partition") else ""
@@ -1250,6 +1267,18 @@ def write_transition(system: Dict[str, Any], spec: Dict[str, Any], tdir: str) ->
                                        code=code_line(s.get("run_code", "")), rundir=os.path.abspath(tdir)))
     os.chmod(os.path.join(tdir, "run.sh"), 0o755)
     return config
+
+
+def slurm_mem(value: Any) -> str:
+    """The --mem of a job script: a number without a unit is GB (SLURM would take it as MB: '64' killed jobs at 64 MB);
+    K/M/G/T (optionally with B) as given."""
+    v = str(value or "").strip().upper().replace(" ", "")
+    if re.fullmatch(r"\d+(\.\d+)?", v):
+        return f"{v}G"
+    m = re.fullmatch(r"(\d+)([KMGT])B?", v)
+    if m:
+        return m.group(1) + m.group(2)
+    raise ValueError(f"SLURM memory {value!r}: give a number with a unit, e.g. 32G or 4000M")
 
 
 def generate(system: Dict[str, Any], workdir: str) -> List[str]:

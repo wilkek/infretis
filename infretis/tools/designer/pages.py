@@ -316,6 +316,44 @@ def _rows(path: str) -> int:
         return sum(1 for ln in fh if ln.strip() and not ln.startswith("#"))
 
 
+def setup_combination(tdir: str) -> Optional[Dict[str, Any]]:
+    """In the setup rounds of infinit: the rounds so far combined, as infinit does it after each round
+    (combo_<cstep> = rounds 0 .. cstep-1, plus the running round); None in production, before the first round
+    and when lambda_A / lambda_B moved (infinit then starts the combination anew, so does this).
+
+    Returns {tomls, datas, skip, what} for inftools' combine_data."""
+    cur_toml = os.path.join(tdir, "restart.toml")
+    if not os.path.isfile(cur_toml):
+        cur_toml = os.path.join(tdir, "infretis.toml")
+    with open(cur_toml, "rb") as fh:
+        cfg = tomli.load(fh)
+    inf = cfg.get("infinit") or {}
+    rounds = inf.get("steps_per_iter") or []
+    cstep = int(inf.get("cstep", -1))
+    if cstep < 0 or not rounds or cstep >= len(rounds) - 1:
+        return None                                    # not started, or production: that round alone
+    data = os.path.join(tdir, (cfg.get("output") or {}).get("data_file", "infretis_data.txt"))
+    n_cur = _rows(data) if os.path.isfile(data) else 0
+    ctoml, cdata = os.path.join(tdir, f"combo_{cstep}.toml"), os.path.join(tdir, f"combo_{cstep}.txt")
+    tomls, datas, skip, parts = [], [], [], []
+    if os.path.isfile(ctoml) and os.path.isfile(cdata) and _rows(cdata) >= 2:
+        with open(ctoml, "rb") as fh:
+            ci = (tomli.load(fh).get("simulation") or {}).get("interfaces") or []
+        ri = (cfg.get("simulation") or {}).get("interfaces") or []
+        if len(ci) >= 2 and len(ri) >= 2 and abs(ci[0] - ri[0]) < 1e-12 and abs(ci[-1] - ri[-1]) < 1e-12:
+            tomls.append(ctoml); datas.append(cdata); skip.append(0)
+            parts.append(f"rounds 0-{cstep - 1}" if cstep > 1 else "round 0")
+    if n_cur >= 2:
+        tomls.append(cur_toml); datas.append(data)
+        # the start of a round is skipped as infinit does ([infinit] skip x the steps done in it)
+        skip.append(int(int((cfg.get("current") or {}).get("cstep", 0)) * float(inf.get("skip", 0.1))))
+        parts.append(f"running round {cstep} ({n_cur} paths)")
+    if not tomls or (len(tomls) == 1 and tomls[0] == cur_toml):
+        return None                                    # nothing to combine with: the running round alone
+    return {"tomls": tomls, "datas": datas, "skip": skip,
+            "what": "setup rounds combined: " + " + ".join(parts) + f" of {len(rounds) - 1} setup rounds"}
+
+
 def wham_input(tdir: str) -> Optional[Tuple[str, str, str]]:
     """(toml, data file, what) of the round analysed: one round with fixed interfaces."""
     cur_toml = os.path.join(tdir, "restart.toml")
@@ -461,6 +499,24 @@ def _wham_work(tdir: str, toml: str, data: str, work: str) -> Tuple[Dict[str, An
     return cfg, _rows(os.path.join(work, "all.txt"))
 
 
+def _combo_work(tdir: str, combo: Dict[str, Any], work: str) -> Tuple[Dict[str, Any], int]:
+    """all.toml / all.txt in a scratch folder: the setup rounds combined (inftools combine_data, as infinit)."""
+    import contextlib
+    import io
+
+    import tomli_w
+    from inftools.tistools.combine_results import combine_data
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        combine_data(tomls=combo["tomls"], datas=combo["datas"], skip=combo["skip"], out=os.path.join(work, "all"))
+    with open(os.path.join(work, "all.toml"), "rb") as fh:
+        cfg = tomli.load(fh)
+    cfg.setdefault("simulation", {})["load_dir"] = os.path.join(tdir, "load")
+    with open(os.path.join(work, "all.toml"), "wb") as fh:
+        tomli_w.dump(cfg, fh)
+    return cfg, _rows(os.path.join(work, "all.txt"))
+
+
 # ----------------------------------------------------------------------------- 2D free energy
 FE2D_MAX_REL_ERR = 0.2     # the 2D free energy is computed by itself once the rate is this well converged ...
 FE2D_MIN_REACTIVE = 10     # ... from at least this many reactive paths (the button computes it at any time)
@@ -476,6 +532,8 @@ FE2D_PREFERRED = {"BlockOpening": [4, 3, 2]}
 
 def _op_class(cfg: Dict[str, Any]) -> str:
     op = cfg.get("orderparameter") or {}
+    if op.get("class") == "WithCVs":
+        op = op.get("op") or {}
     return (op.get("main") or {}).get("class", "") if op.get("class") == "ForbiddenStates" else op.get("class", "")
 
 
@@ -486,6 +544,12 @@ def order_columns(tdir: str, cfg: Optional[Dict[str, Any]] = None) -> List[Dict[
             cfg = tomli.load(fh)
     arr = _some_order_arrays(tdir, cfg, 1)
     width = arr[0].shape[1] if arr else 0
+    d0 = cfg.get("designer") or {}
+    if d0.get("cv_layouts") and arr:
+        # the CV columns of the CV library are not fixed columns (they differ between older and newer paths)
+        from infretis.tools.designer import cvs as cvlib
+
+        width = min(cvlib.base_width(d0, row) for row in arr[0])
     names = ORDER_COLUMNS.get(_op_class(cfg), [])
     d = cfg.get("designer") or {}
     out = []
@@ -823,10 +887,29 @@ INPLACE_TOML = [("zero_momentum", ("simulation", "tis_set", "zero_momentum")),
                 ("converged_tol", ("infinit", "converged_tol")),
                 ("pL", ("infinit", "pL")), ("skip", ("infinit", "skip")),
                 ("chunk_size", ("output", "chunk_size")),
+                ("delete_old", ("output", "delete_old")),  # setting keep_frames
                 ("stop_when_converged", ("designer", "stop_when_converged")),
                 ("converge_every", ("designer", "converge_every")), ("converge_tol", ("designer", "converge_tol")),
                 ("converge_checks", ("designer", "converge_checks"))]
-KEPT_IN_PLACE = "kept as they are: workers, seed, storage, order parameter/safeguard and interfaces (Start anew for those)"
+KEPT_IN_PLACE = ("kept as they are: workers, seed, storage, order parameter/safeguard and interfaces (Start anew for "
+                 "those); the CV columns of the CV library follow the settings (λ does not change)")
+
+
+def _next_path_number(tdir: str, config: Dict[str, Any]) -> Tuple[int, Optional[Tuple[int, int]]]:
+    """(the path number the next new path gets at least, (pn, order-data width) of the newest stored path)."""
+    load = os.path.join(tdir, config["simulation"].get("load_dir", "load"))
+    try:
+        from infretis.classes.packedstore import PackedStore
+
+        if PackedStore.is_packed(load):
+            store = PackedStore(load, readonly=True)
+            pns = sorted(set(store.records) | set(store.aliases))
+            if pns:
+                last = max(store.records)
+                return pns[-1] + 1, (last, int(np.atleast_2d(store.order_array(last)).shape[1]))
+    except (ImportError, OSError, ValueError, KeyError):
+        pass
+    return 0, None
 
 
 def _get(c: Dict[str, Any], path: Tuple[str, ...]) -> Any:
@@ -928,6 +1011,28 @@ def _regen_run_plan(system: Dict[str, Any], spec: Dict[str, Any], tdir: str, mod
         if a != b:
             item["_toml"][path] = b
             item["changes"].append(f"{key} {a} -> {b}")
+    # the CVs of the CV library: extra order-data columns, λ and the interfaces stay; the paths from the next
+    # path number on carry the new set
+    from infretis.tools.designer import cvs as cvlib
+
+    old_cvs, new_cvs = cvlib.run_cvs(main), cvlib.run_cvs(new)
+    names = lambda cs: ", ".join(c["name"] for c in cs) or "none"   # noqa: E731
+    if old_cvs != new_cvs and not cvlib.code_reads_mixed_rows(tdir):
+        # its paths would mix rows with and without the new columns, and the code it runs with (frozen copy)
+        # cannot reload such a path at a restart
+        item["cv_note"] = (f"CV columns stay {names(old_cvs)}: the code this run runs with cannot reload paths that "
+                           f"mix order rows of different widths; compute the CVs on the stored frames instead "
+                           f"(CV analysis → CV library), or Start anew")
+    elif old_cvs != new_cvs:
+        own = cvlib.unwrap(main.get("orderparameter") or {})
+        next_pn, _sample = _next_path_number(tdir, main)
+        lays, lid = cvlib.new_layout(main.get("designer") or {}, [c["name"] for c in new_cvs], next_pn)
+        sec = ({"class": "WithCVs", "module": cvlib.MODULE, "op": own, "cvs": new_cvs, "periodic": cvlib.periodic(system),
+                "layout_id": lid} if new_cvs else own)
+        item["_toml"][("orderparameter",)] = sec
+        item["_toml"][("designer", "cv_layouts")] = lays
+        item["_files"] = {cvlib.MODULE: cvlib.module_source()} if new_cvs else {}
+        item["changes"].append(f"CV columns {names(old_cvs)} -> {names(new_cvs)} (paths from number {next_pn} on)")
     if _get(new, ("infinit", "auto_lambda_b")) and not _get(main, ("infinit", "lambda_b_guesses")):
         try:
             from infretis.tools.designer.place_interfaces import lambda_b_guesses_of
@@ -959,7 +1064,7 @@ def _regen_run_plan(system: Dict[str, Any], spec: Dict[str, Any], tdir: str, mod
     item["ok"] = bool(item["changes"])
     item["action"] = ("apply, keeping its paths and progress: " + "; ".join(item["changes"])) if item["ok"] \
         else "settings already applied: nothing to change"
-    item["note"] = KEPT_IN_PLACE
+    item["note"] = KEPT_IN_PLACE + ("; " + item["cv_note"] if item.get("cv_note") else "")
     return item
 
 
@@ -1045,11 +1150,16 @@ def regenerate(system: Dict[str, Any], workdir: str, mode: str, names: Optional[
                 if it.get("_run_sh"):
                     with open(os.path.join(d, "run.sh"), "w", encoding="utf-8") as fh:
                         fh.write(it["_run_sh"])
-                with open(os.path.join(d, "adjustments.log"), "a", encoding="utf-8") as fh:
-                    fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  regenerate (settings): " + "; ".join(it["changes"]) + "\n")
+                for fname, content in (it.get("_files") or {}).items():
+                    with open(os.path.join(d, fname), "w", encoding="utf-8") as fh:
+                        fh.write(content)
+                if it["changes"]:
+                    with open(os.path.join(d, "adjustments.log"), "a", encoding="utf-8") as fh:
+                        fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  regenerate (settings): " + "; ".join(it["changes"]) + "\n")
+                it["done"] = ("applied: " + "; ".join(it["changes"])) if it["changes"] else "settings already applied"
                 fail = gen.failure(d)
                 if fail and not fail["inspected"]:
                     mark_inspected(d)
-                it["done"] = "applied: " + "; ".join(it["changes"])
+                    it["done"] += f"; failed job {fail['job']} marked as inspected"
     public = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
     return {"mode": mode, "items": public, "applied": [] if dry else [it["name"] for it in chosen]}

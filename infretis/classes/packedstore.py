@@ -1281,8 +1281,15 @@ class PackedStore:
                 yield stripped.split()
 
     def order_array(self, pn: int) -> np.ndarray:
-        """Return the order parameters of a path, shape (length, ncol)."""
+        """Return the order parameters of a path, shape (length, ncol).
+
+        Rows of different widths (a path made of pieces written before and after the order parameter got more
+        columns, e.g. the CV columns of the designer's CV library) are padded with NaN to the widest one.
+        """
         rows = [[float(i) for i in tok] for tok in self._data_lines(self.order_block(pn))]
+        width = max((len(r) for r in rows), default=0)
+        if any(len(r) != width for r in rows):
+            rows = [r + [np.nan] * (width - len(r)) for r in rows]
         return np.asarray(rows, dtype=np.float64)
 
     def energy_array(self, pn: int) -> np.ndarray:
