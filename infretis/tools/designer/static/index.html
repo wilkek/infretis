@@ -741,7 +741,7 @@
       <button data-what="generate" id="gen-all-temps" hidden>Generate runs in all temperatures (this rate network into each first)</button>
     </div></span>
   <span class="split runall" id="split-md"><button id="btn-md" title="sbatch the MD of every state that has none yet (md/<state>/md.sh); green when every state has its MD">Run MD</button><button id="btn-md-all" class="tall" title="Run MD in every temperature of the series">▾</button>
-    <div id="md-all-menu" class="menu runmenu" hidden><button data-what="md">Run MD in all temperatures (Generate where never generated)</button></div></span>
+    <div id="md-all-menu" class="menu runmenu" hidden><button data-redo="md" title="choose the states; their MD folders are written anew (a finished MD goes to md_old/) and the MD jobs are submitted at once">Redo MD… (written anew and submitted again)</button><button data-what="md" id="md-all-temps">Run MD in all temperatures (Generate where never generated)</button></div></span>
   <span class="split runall" id="split-retis"><button id="btn-submit" title="sbatch every generated run that has not started; a run waits for the MD jobs of its states and places its interfaces from their frames">Run RETIS</button><button id="btn-retis-all" class="tall" title="Run RETIS in every temperature of the series">▾</button>
     <div id="retis-all-menu" class="menu runmenu" hidden><button data-what="retis">Run RETIS in all temperatures (Generate where needed)</button><button data-what="retis+restart">… and restart what stopped</button></div></span>
   <span class="split runall" id="split-restart"><button id="btn-restart" title="restart what stopped, at once: every RETIS run with a restart.toml resumes where it stopped (not queued, running, finished or converged ones), every state MD that stopped before its end continues from its last frame, and queued jobs that can never start (they wait for a job that failed) are queued again. Failed jobs are marked as inspected. Runs that never started are left to Run RETIS. Shows the plan first.">↻ Restart RETIS</button><button id="btn-restart-all" class="tall" title="Restart in every temperature of the series">▾</button>
@@ -1677,7 +1677,7 @@ async function openProject(dir) {
   const name = dir.replace(/\/+$/, "").split("/").pop(); projectParent = dir.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
   $("#sysname").value = name; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo();
   const r = await api("/api/system?workdir=" + encodeURIComponent(dir));
-  if (r.system) { await loadProjectFrom(dir); const nm = String(sys.display_name || "").trim() || name; $("#sysname").value = nm; sys.name = nm; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo(); markSaved(dir); }   // the folder names the project, unless it was renamed (display_name)
+  if (r.system) { await loadProjectFrom(dir, r); const nm = String(sys.display_name || "").trim() || name; $("#sysname").value = nm; sys.name = nm; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo(); markSaved(dir); }   // the folder names the project, unless it was renamed (display_name)
   else { rollPalette(true); SAVE_DIR = dir; LAST_SAVED = null; log("project folder " + dir + ": everything is saved there by itself", "ok"); await autoRead(dir, false); renderEngineForm(); renderTomlInfo(); renderSteps(); }
   listFiles(dir); rememberHere();
 }
@@ -2554,7 +2554,9 @@ $("#btn-regen").onclick = (ev) => { ev.stopPropagation(); const m = $("#regen-me
 window.addEventListener("resize", () => { const m = $("#regen-menu"); if (m) m.hidden = true; });
 document.addEventListener("click", () => { const m = $("#regen-menu"); if (m) m.hidden = true; });
 document.querySelectorAll("#regen-menu button").forEach(b => b.onclick = (ev) => { ev.stopPropagation(); $("#regen-menu").hidden = true; if (b.dataset.what) runAllTemps(b.dataset.what); else regenerateDialog(b.dataset.mode); });
-async function regenerateDialog(mode) {
+// redo (Run MD ▾ Redo MD…): the checked state MDs are written anew and submitted at once (a failed last job counts
+// as inspected); a state whose MD job is queued or running is greyed out: stop it first
+async function regenerateDialog(mode, redo = false) {
   if (!needName()) return; sync(); busy(true, "checking what Regenerate would change");
   let plan; try { plan = await api("/api/regenerate", { system: sys, mode, dry: true }); } catch (e) { log(e.message, "bad"); busy(false); return; }
   busy(false);
@@ -2573,13 +2575,25 @@ async function regenerateDialog(mode) {
   const go = el("button", { class: "primary", onclick: async () => {
     const names = boxes.filter(b => b.checked).map(b => b.dataset.name);
     if (!names.length) { close(); return; }
+    if (redo) {
+      if (!confirm("Redo the MD of " + names.join(", ") + "?\n\nTheir MD folders are written anew with the current settings (a finished MD is kept in md_old/) and the MD jobs are submitted now.")) return;
+      close(); busy(true, "redoing the MD of " + names.join(", "));
+      try {
+        const r = await api("/api/regenerate", { system: sys, mode: "md", names, dry: false });
+        const done = r.items.filter(i => r.applied.includes(i.name)).map(i => i.name);
+        const sub = done.length ? await api("/api/submit_md", { system: sys, states: done, assume_inspected: true }) : {};
+        log("Redo MD:\n" + r.items.filter(i => r.applied.includes(i.name)).map(i => i.name + ": " + (i.done || i.action) + (sub[i.name] ? "; " + sub[i.name].message : "")).join("\n"), "ok");
+      } catch (e) { log(e.message, "bad"); }
+      busy(false); await refreshAll(); renderInspector(); return;
+    }
     if (mode !== "settings" && !confirm(REGEN_TITLE[mode] + ": " + names.join(", ") + "?\n\n" + (mode === "anew" ? "These runs start from zero (their old folders are kept in transitions_failed/)." : "Finished MDs are moved to md_old/ and have to run again."))) return;
     close(); busy(true, "regenerating");
     try { const r = await api("/api/regenerate", { system: sys, mode, names, dry: false }); log(REGEN_TITLE[mode] + ":\n" + r.items.filter(i => r.applied.includes(i.name)).map(i => i.name + ": " + (i.done || i.action)).join("\n") + "\nnext: " + (mode === "md" ? "Run MD" : "Restart the runs (RETIS sheet) or Run RETIS"), "ok"); }
     catch (e) { log(e.message, "bad"); }
     busy(false); await refreshAll(); renderInspector();
-  } }, mode === "settings" ? "Apply to the checked runs" : "Regenerate the checked");
-  ov.append(el("div", { class: "dlg" }, el("h3", {}, REGEN_TITLE[mode]), el("div", { class: "hint" }, REGEN_INTRO[mode]), tb,
+  } }, redo ? "Redo the MD of the checked" : mode === "settings" ? "Apply to the checked runs" : "Regenerate the checked");
+  if (redo) boxes.forEach(b => { b.checked = false; }); if (redo) syncAll();   // redo: nothing checked by default
+  ov.append(el("div", { class: "dlg" }, el("h3", {}, redo ? "Redo MD" : REGEN_TITLE[mode]), el("div", { class: "hint" }, redo ? "The MD of the checked states is written anew with the current settings (ensemble, length, time step, input) and submitted at once; a finished MD is kept in md_old/, a failed last job counts as inspected. States whose MD job is queued or running are greyed out: stop that job first." : REGEN_INTRO[mode]), tb,
     el("div", { class: "row" }, go, el("button", { onclick: close }, "Cancel"))));
   ov.onclick = e => { if (e.target === ov) close(); };
   document.body.append(ov);
@@ -2606,7 +2620,8 @@ $("#btn-md").onclick = async () => {
   busy(false); await refreshAll(); renderInspector();
 };
 // read the system.json of a project folder into the page (openProject: the explorer, Home, the start)
-async function loadProjectFrom(dir) { SAVE_DIR = null; busy(true, "loading"); try { const r = await api("/api/system?workdir=" + encodeURIComponent(dir)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); STATUS_KNOWN = false; VIEW_X = 0; VIEW_Y = 0; markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("opened " + r.workdir + ": everything is saved there by itself (⧉ Copy to… makes a copy in another folder)", "ok"); workdirInfo(); await refreshAll(); if (PAGE === "rates") { renderRatesSide(); draw(); renderInspector(); fitZoom(false); } else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); }
+// pre: the /api/system answer when the caller has it already (openProject); the drawing shows before the status is in
+async function loadProjectFrom(dir, pre = null) { SAVE_DIR = null; busy(true, "loading"); try { const r = pre || await api("/api/system?workdir=" + encodeURIComponent(dir)); if (!r.system) { log("no system.json in " + r.workdir, "warn"); } else { sys = r.system; resetUndo(); STATUS_KNOWN = false; VIEW_X = 0; VIEW_Y = 0; markSaved(r.workdir); sys.workdir = r.workdir; sys.transitions.forEach(targetsOf); $("#sysname").value = sys.name || ""; $("#workdir").value = sys.workdir; renderEngineForm(); renderTomlInfo(); select(null); autoWorkdir = r.workdir; log("opened " + r.workdir + ": everything is saved there by itself (⧉ Copy to… makes a copy in another folder)", "ok"); workdirInfo(); MD = {}; STATUS = null; RATES = {}; renderSteps(); draw(); fitIfOut(); busy(true, "loading the status of the MDs and runs"); await refreshAll(); if (PAGE === "rates") { renderRatesSide(); draw(); renderInspector(); fitZoom(false); } else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); }
 $("#btn-auto").onclick = async () => { sync(); busy(true, "detecting order parameters"); try { const r = await api("/api/auto", { system: sys }); sys = r.system; resetUndo(); log("order parameters chosen for " + r.chosen.length + " transitions", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); draw(); renderInspector(); };
 $("#btn-generate").onclick = async () => { if (!needName()) return; sync(); busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; markSaved(sys.workdir || $("#workdir").value); log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
 $("#btn-submit").onclick = async () => {
@@ -2908,7 +2923,7 @@ function renderOutput() {
     const r = v.rate, es = v.end_states;
     const line = (from, to, rr, share) => rt.append(el("tr", {}, td(from + " → " + to), td(rr ? rr.pp.toExponential(3) : "-", true), td(rr && rr.pt !== undefined ? `${rr.pt.toExponential(3)} /${rr.unit}` : "-", true), td(v.pcross_end !== undefined ? pcText(v, true) : "-", true), td(share), td(rr ? r.source.replace(v.dir + "/", "") : (v.started ? "no WHAM result yet (inft wham)" : runState(v)))));
     if (v.to.length > 1) {
-      line(v.from, "any of " + v.to.join(", "), r ? { pp: r.per_phase_point, pt: r.per_time, unit: r.time_unit } : null, es && es.counts ? `${es.reactive_paths} reactive paths` : "");
+      line(v.from, "any of " + v.to.join(", "), r ? { pp: r.per_phase_point, pt: r.per_time, unit: r.time_unit } : null, es && es.counts ? `${es.reactive_paths} reactive paths` : es && es.pending ? `${es.reactive_paths} reactive paths; split: ${es.pending}` : "");
       v.to.forEach(n => { const f = es && es.weighted_fractions ? es.weighted_fractions[n] : null; const ok = r && f !== null && f !== undefined;
         line("  " + v.from, n, ok ? { pp: r.per_phase_point * f, pt: r.per_time !== undefined ? r.per_time * f : undefined, unit: r.time_unit } : null, f !== null && f !== undefined ? `${(100 * f).toFixed(1)} % (${es.counts[n]} paths)` : (es && es.counts ? "no reactive path yet" : "")); });
     } else line(v.from, v.to[0], r ? { pp: r.per_phase_point, pt: r.per_time, unit: r.time_unit } : null, "");
@@ -2983,7 +2998,7 @@ function shownChanged() {
   return false;
 }
 async function refreshAll() {
-  await refreshMd(); await refreshStatus(); STATUS_AT = new Date(); await refreshStateFE();
+  await Promise.all([refreshMd(), refreshStatus()]); STATUS_AT = new Date(); await refreshStateFE();   // MD and runs side by side
   const lk = engineLocked(); if (lk !== LOCKED) { LOCKED = lk; renderEngineForm(); }
   updateRunButtons(); draw(); renderOutput(); renderInspector(); refreshOutsource(); refreshTemps();
   if (PAGE === "md") { if (shownChanged()) renderMdPage(); else renderMdTabs(); }
@@ -3212,7 +3227,8 @@ function renderTempSel() {
   if (projColor() + pageColor() !== PROJ_APPLIED) draw();   // a temperature added or removed, another palette: the project colour follows
   const st = $("#settings-temps");   // the end of the settings panel: only in a series
   if (st) { st.innerHTML = ""; if (ms.length > 1) st.append(el("button", { style: "margin-top:8px", title: "write the RETIS settings and the engine of this project into the other " + (ms.length - 1) + " temperature(s) of the series (each keeps its temperature); shows what changes first", onclick: () => applySettingsToTemps() }, "Apply settings to all temperatures")); }
-  ["#btn-md-all", "#btn-retis-all", "#btn-restart-all", "#btn-stopall-all"].forEach(q => { const b = $(q); if (b) b.classList.toggle("off", ms.length < 2); });   // the ▾ only in a series
+  ["#btn-retis-all", "#btn-restart-all", "#btn-stopall-all"].forEach(q => { const b = $(q); if (b) b.classList.toggle("off", ms.length < 2); });   // the ▾ only in a series
+  const mt = $("#md-all-temps"); if (mt) mt.hidden = ms.length < 2;   // Run MD's ▾ always (Redo MD), all temperatures only in a series
   const ga = $("#gen-all-temps"); if (ga) ga.hidden = ms.length < 2;
 }
 // ▾ of Run MD / Run RETIS / Restart / Stop all (in a series): the same for every selected temperature (server: api_run_all_temperatures);
@@ -3228,7 +3244,7 @@ function runAllNote(what) {
 }
 ["md", "retis", "restart", "stopall"].forEach(k => { const b = $("#btn-" + k + "-all"), m = $("#" + k + "-all-menu"); if (!b || !m) return;
   b.onclick = ev => { ev.stopPropagation(); document.querySelectorAll(".runmenu").forEach(x => { if (x !== m) x.hidden = true; }); m.hidden = !m.hidden; if (!m.hidden) placeMenu(m, b); };
-  m.querySelectorAll("button").forEach(x => x.onclick = ev => { ev.stopPropagation(); m.hidden = true; runAllTemps(x.dataset.what); }); });
+  m.querySelectorAll("button").forEach(x => x.onclick = ev => { ev.stopPropagation(); m.hidden = true; if (x.dataset.redo) regenerateDialog("md", true); else runAllTemps(x.dataset.what); }); });
 document.addEventListener("click", () => document.querySelectorAll(".runmenu").forEach(x => { x.hidden = true; }));
 // the selection dialog of the multi-temperature actions: one row per temperature (cold to warm, its colour, what would
 // happen), a checkbox each (rows with nothing to do or blocked: unchecked, greyed), all / none; resolves to the chosen
