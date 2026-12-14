@@ -50,6 +50,7 @@ DEFAULTS = {
     "slurm_mem": "4G",
     "env_line": "",
     "run_code": "live",       # live: run.sh uses the designer's checkout; frozen: a frozen copy of the committed code (codepin)
+    "md_ensemble": "nvt",     # the state MDs: nvt (a thermostat is added when the engine input has none); nve only for special cases
     "keep_frames": "no",      # [output] delete_old = false: every path keeps its frames (CVs can be computed afterwards)
     "zero_momentum": True,
     "auto_lambda_b": "yes",   # infinit moves lambda_B into B when the paths reaching it are not committed
@@ -95,6 +96,11 @@ SETTINGS_HELP = {
     "slurm_time": "SLURM time limit of run.sh (hh:mm:ss).",
     "slurm_mem": "SLURM memory of run.sh.",
     "env_line": "Shell line put into run.sh before the run, e.g. 'source /path/env.sh' or 'module load ...'.",
+    "md_ensemble": "Ensemble of the state MDs (they give lambda_A / lambda_B and the starting frames, so they must sample "
+                   "the state at the engine temperature). nvt (default, almost always): an engine input without a "
+                   "thermostat (NVE, as the RETIS paths may use it) gets a Langevin thermostat in the MD folders only; an "
+                   "input with its own thermostat is kept. nve: the engine input as it is, only for special cases (e.g. "
+                   "nonadiabatic dynamics); the MD then does not hold the temperature. npt: not yet.",
     "run_code": "Code the jobs run with. live (default): the designer's own checkout; every job start (Start, "
                 "Restart, requeue) takes the code as it is then, uncommitted edits included, and a script still pinned "
                 "to a frozen copy is switched to it when it is submitted. frozen: a copy of the committed infretis / "
@@ -1090,6 +1096,69 @@ def md_orderparameter(system: Dict[str, Any], state_id: str, first: Dict[str, An
     return {"class": "RunOrderParameters", "module": "md_ops.py", "runs": runs}
 
 
+# fixes that hold the temperature of a LAMMPS run (fix langevin, nvt, nve/dotc/langevin, temp/csvr, ...)
+THERMOSTAT_FIXES = ("langevin", "nvt", "npt", "nph", "temp/berendsen", "temp/rescale", "temp/csvr", "temp/csld", "gld", "gle",
+                    "rigid/nvt", "rigid/npt", "tgnvt", "tgnpt", "nvk")
+MD_THERMOSTAT_ID = "infretissimo_nvt"
+
+
+def _fixes(text: str) -> List[List[str]]:
+    return [w for w in (ln.split("#", 1)[0].split() for ln in text.splitlines()) if len(w) >= 4 and w[0] == "fix"]
+
+
+def has_thermostat(text: str) -> bool:
+    """Whether a LAMMPS input holds the temperature (a fix of THERMOSTAT_FIXES)."""
+    return any(any(k in w[3] for k in THERMOSTAT_FIXES) for w in _fixes(text))
+
+
+def nvt_input(text: str) -> Tuple[str, bool]:
+    """A LAMMPS input for the MD of a state: the state MD is always NVT. An input that holds the temperature already
+    is returned as it is; otherwise (an NVE input, as the RETIS paths of the run use it) a Langevin thermostat at the
+    engine temperature is added before the first ``run``: on the group of the integrator fix (nve, nve/asphere, ...;
+    all without one), damping 100 time steps, seeded from the engine's seed. Returns (text, added)."""
+    if has_thermostat(text):
+        return text, False
+    group = next((w[2] for w in _fixes(text) if "nve" in w[3]), "all")
+    lines = text.splitlines(keepends=True)
+    at = next((i for i, ln in enumerate(lines) if ln.split("#", 1)[0].split()[:1] == ["run"]), len(lines))
+    add = ("# added by InfRETISsimo: the MD of a state is NVT (the input of the RETIS paths has no thermostat)\n"
+           f"variable {MD_THERMOSTAT_ID}_seed equal ${{seed}}%900000000+1\n"
+           f"fix {MD_THERMOSTAT_ID} {group} langevin ${{temperature}} ${{temperature}} $(100.0*dt) ${{{MD_THERMOSTAT_ID}_seed}}\n")
+    if at and lines[at - 1] and not lines[at - 1].endswith("\n"):
+        lines[at - 1] += "\n"
+    lines.insert(at, add)
+    return "".join(lines), True
+
+
+def md_ensemble(system: Dict[str, Any]) -> str:
+    """The ensemble of the state MDs (setting md_ensemble): nvt (default) or nve (special cases such as
+    nonadiabatic dynamics: the engine input as it is); npt is not there yet."""
+    ens = str({**DEFAULTS, **(system.get("settings") or {})}.get("md_ensemble") or "nvt").strip().lower()
+    if ens not in ("nvt", "nve"):
+        raise ValueError(f"md_ensemble = {ens}: nvt (default) or nve so far; npt is not there yet (Settings)")
+    return ens
+
+
+def write_md_input_nvt(system: Dict[str, Any], input_dir: str) -> bool:
+    """The LAMMPS input of a state MD (input/<input file>) in the ensemble of the setting md_ensemble (nvt:
+    nvt_input; nve: as it is); other engines are left as they are. Returns whether a thermostat was added."""
+    if md_ensemble(system) != "nvt" or system["engine"].get("class") != "lammps":
+        return False
+    files = [os.path.join(input_dir, f) for f in sorted(os.listdir(input_dir))] if os.path.isdir(input_dir) else []
+    added = False
+    for f in files:
+        if not (f.endswith((".input", ".in")) or os.path.basename(f).startswith("in.")):
+            continue
+        with open(f, encoding="utf-8") as fh:
+            text = fh.read()
+        new, did = nvt_input(text)
+        if did:
+            with open(f, "w", encoding="utf-8") as fh:
+                fh.write(new)
+            added = True
+    return added
+
+
 def write_md_dir(system: Dict[str, Any], state_id: str, mdir: str) -> str:
     """Write the MD folder of a state (a run-like folder with md.sh); return the SLURM script path.
 
@@ -1111,6 +1180,7 @@ def write_md_dir(system: Dict[str, Any], state_id: str, mdir: str) -> str:
         with open(os.path.join(mdir, fname), "w", encoding="utf-8") as fh:
             fh.write(content)
     write_engine_files(system["engine"], os.path.join(mdir, "input"), state)
+    write_md_input_nvt(system, os.path.join(mdir, "input"))   # the state MD is always NVT
     conf = write_native_conf(system["engine"], state, mdir, basename="conf")
     md_spec = dict(spec)
     md_spec["t"] = {**spec["t"], "probe": {}}

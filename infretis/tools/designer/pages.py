@@ -325,12 +325,8 @@ def cached_md_temperature(mdir: str, fr: Dict[str, Any], engine: Dict[str, Any])
         return _TEMP_CACHE[key]
 
 
-THERMOSTAT_FIXES = ("langevin", "nvt", "npt", "nph", "temp/berendsen", "temp/rescale", "temp/csvr", "temp/csld", "gld", "gle",
-                    "rigid/nvt", "rigid/npt", "tgnvt", "tgnpt", "nvk")
-
-
 def md_thermostat(mdir: str) -> Optional[bool]:
-    """Whether the LAMMPS input of a state MD (input/*.input / *.in) holds the temperature: a fix of THERMOSTAT_FIXES
+    """Whether the LAMMPS input of a state MD (input/*.input / *.in) holds the temperature: a fix of gen.THERMOSTAT_FIXES
     (fix langevin, nvt, nve/dotc/langevin, ...); None when there is no LAMMPS input to read."""
     files = [os.path.join(mdir, "input", f) for f in sorted(os.listdir(os.path.join(mdir, "input")))] \
         if os.path.isdir(os.path.join(mdir, "input")) else []
@@ -340,10 +336,8 @@ def md_thermostat(mdir: str) -> Optional[bool]:
     for f in files:
         try:
             with open(f, encoding="utf-8", errors="replace") as fh:
-                for line in fh:
-                    w = line.split("#", 1)[0].split()
-                    if len(w) >= 4 and w[0] == "fix" and any(k in w[3] for k in THERMOSTAT_FIXES):
-                        return True
+                if gen.has_thermostat(fh.read()):
+                    return True
         except OSError:
             continue
     return False

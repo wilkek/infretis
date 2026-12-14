@@ -1,5 +1,6 @@
 """MD page temperature: frames of a plain dump are found by a seek, never by reading the file from the top."""
 import numpy as np
+import pytest
 
 from infretis.classes.engines.lammps import read_lammpstrj_full
 from infretis.tools.designer import pages
@@ -71,3 +72,19 @@ def test_md_thermostat_from_the_input(tmp_path):
     f.write_text("fix 1 mobile nve/asphere\nfix 2 mobile langevin 0.1 0.1 1 4 angmom 10\n# fix 3 all nvt\n")
     assert pages.md_thermostat(str(tmp_path)) is True
     assert pages.md_thermostat(str(tmp_path / "none")) is None
+
+
+def test_state_md_is_nvt():
+    """An NVE engine input gets a Langevin thermostat for the state MD (before run, on the integrator's group); an
+    input with a thermostat stays as it is; md_ensemble nve keeps the input, npt is not there yet."""
+    from infretis.tools.designer import generate as gen
+
+    nve = "fix 1 mobile nve/asphere\ntimestep ${timestep}\nrun ${nsteps}\n"
+    out, added = gen.nvt_input(nve)
+    assert added and out.index("langevin") < out.index("run ${nsteps}") and "fix infretissimo_nvt mobile langevin" in out
+    assert gen.has_thermostat(out) and gen.nvt_input(out) == (out, False)
+    own = "fix 1 all nve\nfix 2 all langevin 300 300 100 4\nrun 10\n"
+    assert gen.nvt_input(own) == (own, False)
+    assert gen.md_ensemble({"settings": {}}) == "nvt" and gen.md_ensemble({"settings": {"md_ensemble": "NVE"}}) == "nve"
+    with pytest.raises(ValueError):
+        gen.md_ensemble({"settings": {"md_ensemble": "npt"}})
