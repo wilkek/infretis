@@ -2568,9 +2568,10 @@ $("#btn-restart-server").onclick = async () => {
   busy(false); log("the server did not come back within a minute: infretissimo status / log", "bad");
 };
 // the server keeps the code it loaded at its start: mark ⟳ Server once infretis / inftools changed since (F7)
-let STALE_SEEN = "";
+let STALE_SEEN = "", SERVER_START = "";
 async function checkCodeStale() {
   let r; try { r = await api("/api/code_stale", {}); } catch (e) { return; }
+  SERVER_START = r.started || SERVER_START;
   const b = $("#btn-restart-server"), n = (r.stale || []).length;
   if (!b.dataset.title) b.dataset.title = b.title;
   b.classList.toggle("stale", !!n);   // marked by colour and tooltip only: the label, and so the header, stays
@@ -5213,7 +5214,38 @@ async function showHome(reason) {
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
 $("#btn-home").onclick = goHome;
-document.querySelector("header .brand").onclick = goHome;   // the logo leads home as well
+// the logo is an instrument: every press plays the next note of a melody, pressing on plays it through; every start of
+// the server brings the next melody (all public domain), its name in the log when it is complete
+const SONGS = [
+  { name: "Ode to Joy (Beethoven)", n: [4,4,5,7,7,5,4,2,0,0,2,4,4,2,2, 4,4,5,7,7,5,4,2,0,0,2,4,2,0,0], t: 12 },
+  { name: "Minuet in G (Petzold, from Bach's Notebook)", n: [14,7,9,11,12,14,7,7,16,12,14,16,18,19,7,7,12,14,12,11,9,11,12,11,9,7,6,7,9,11,7,9], t: 0 },
+  { name: "Morning Mood (Grieg)", n: [7,4,2,0,2,4,7,4,2,0,2,4,2,4,7,4,7,9,4,9,7,4,2,0], t: 12 },
+  { name: "Für Elise (Beethoven)", n: [16,15,16,15,16,11,14,12,9,0,4,9,11,4,8,11,12,4,16,15,16,15,16,11,14,12,9,0,4,9,11,4,12,11,9], t: 0 },
+  { name: "Eine kleine Nachtmusik (Mozart)", n: [7,2,7,2,7,2,7,11,14,12,9,12,9,12,9,6,9,2], t: 12 },
+  { name: "Lullaby (Brahms)", n: [4,4,7,4,4,7,4,7,12,11,9,9,7,2,4,5,2,2,4,5,2,5,11,9,7,11,12], t: 12 },
+  { name: "Greensleeves (traditional)", n: [-3,0,2,4,5,4,2,-1,-5,-3,-1,0,-3,-3,-4,-3,-1,-4,-8,-3,0,2,4,5,4,2,-1,-5,-3,-1,0,-1,-3,-4,-6,-4,-3,-3], t: 12 },
+  { name: "In the Hall of the Mountain King (Grieg)", n: [9,11,12,14,16,12,16,15,11,15,14,10,14,9,11,12,14,16,12,16,21,19,16,12,16,19], t: 0 },
+  { name: "Frère Jacques (traditional)", n: [0,2,4,0,0,2,4,0,4,5,7,4,5,7,7,9,7,5,4,0,7,9,7,5,4,0,0,-5,0,0,-5,0], t: 12 },
+  { name: "Twinkle, Twinkle, Little Star (traditional)", n: [0,0,7,7,9,9,7,5,5,4,4,2,2,0,7,7,5,5,4,4,2,7,7,5,5,4,4,2,0,0,7,7,9,9,7,5,5,4,4,2,2,0], t: 12 },
+];
+let SONG_POS = 0;
+function songNow() {   // the melody of this server start: the next one each time the server started anew
+  const start = SERVER_START || "page " + PAGE_LOADED; let st = {};
+  try { st = JSON.parse(localStorage.getItem("designer.song") || "{}"); } catch (e) { st = {}; }
+  if (st.start !== start) { st = { start, idx: ((st.idx ?? -1) + 1) % SONGS.length }; localStorage.setItem("designer.song", JSON.stringify(st)); SONG_POS = 0; }
+  return SONGS[st.idx % SONGS.length];
+}
+const PAGE_LOADED = Date.now();
+function logoNote() {
+  if (!soundOn()) return;
+  const song = songNow(), n = song.n[SONG_POS % song.n.length] + song.t;
+  try { bell(NOTE(n), 0, 0.7, 0.1, false, 0.006); bell(NOTE(n - 12), 0, 0.7, 0.025, false, 0.01); } catch (e) { /* silent */ }
+  SONG_POS++;
+  if (SONG_POS % song.n.length === 0) log("♪ " + song.name, "ok");
+}
+const brand = document.querySelector("header .brand");
+brand.onclick = logoNote; brand.style.cursor = "pointer";
+brand.title = "InfRETISsimo: press it for a note, keep pressing for the melody (another one each time the server starts); ⌂ Home is next to it";   // the logo leads home as well
 // ⧉ Copy to…: this project into another folder. Written there: its system.json, as autosave writes it (the drawing:
 // states with their structures, arrows, order parameters, interfaces; the RETIS / infinit / SLURM settings; the engine
 // with its files; the toml it was read from), with project colours of its own and not part of a temperature series.
