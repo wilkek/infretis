@@ -416,7 +416,8 @@ def summarize(out: Dict[str, Any], d: Dict[str, Any]) -> Dict[str, Any]:
         pct = out["keys"]
         op = {"lambda_a": pct["a"]["p50"], "lambda_b": min(pct[k]["p50"] for k in keys_b), "label": d.get("order_parameter", "")}
         try:
-            la, lb, res = gen.interfaces_for(op, pct, 1, float(d.get("interface_margin", 0.2)), ("a", keys_b))
+            la, lb, res = gen.interfaces_for(op, pct, 1, float(d.get("interface_margin", 0.2)), ("a", keys_b),
+                                             mirror=d.get("mirror"))
             out["proposed"] = [la, lb]
             out["lamres"] = res
             a = out["keys"]["a"]
@@ -553,7 +554,7 @@ def place(rundir: str, log=print) -> int:
         try:
             how: Dict[str, Any] = {}
             lam_a, lam_b, lamres = gen.interfaces_for(op, pct, 1, float(d.get("interface_margin", 0.2)), ("a", keys_b),
-                                                      info=how)
+                                                      info=how, mirror=d.get("mirror"))
         except ValueError as exc:
             if d.get("retis_anyway"):   # chosen by hand: no outcome, but no interfaces either
                 log(f"place_interfaces: {exc}\nplace_interfaces: RETIS anyway was chosen, but the MD of the states "
@@ -602,7 +603,12 @@ def place(rundir: str, log=print) -> int:
     if hand_b is not None and float(hand_b) > lam_a:
         log(f"place_interfaces: lambda_B set by hand: {hand_b} (the MD gives {lam_b})")
         lam_b = float(hand_b)
-    guesses = lambda_b_guesses([lams[k] for k in keys_b], lam_b)
+    if how.get("lambda_b_rule") == "mirror":
+        # A -> A': the end state's statistics are the start state's, mirrored (B's own MD wanders on)
+        la_s, lb_s = (float(v) for v in d["mirror"])
+        guesses = lambda_b_guesses([[lb_s - (v - la_s) for v in lams["a"]]], lam_b)
+    else:
+        guesses = lambda_b_guesses([lams[k] for k in keys_b], lam_b)
     if guesses:
         config["infinit"]["lambda_b_guesses"] = guesses
     config["simulation"]["interfaces"] = [lam_a, lam_b]
@@ -622,6 +628,8 @@ def place(rundir: str, log=print) -> int:
     where_b = ("at the edge of the main peak of the end state towards A (a side peak / rare excursion beyond a "
                "valley is not B)" if how.get("lambda_b_main") else
                "at the edge of the end state towards A (lowest lambda of its MD)" if how.get("lambda_b_rule") == "edge"
+               else "the start state's edge mirrored into its symmetry copy (A -> A': lambda of the end structure minus "
+                    "how far the MD of A gets from the start structure towards B)" if how.get("lambda_b_rule") == "mirror"
                else "just below the 20th percentile of the end state")
     where_a = ("just above the 80th percentile of the main peak of the start state (a side peak beyond a valley "
                "held the plain 80th percentile)" if how.get("lambda_a_rule") == "main peak"

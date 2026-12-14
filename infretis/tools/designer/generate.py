@@ -25,7 +25,7 @@ import os
 import re
 import shutil
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import tomli_w
 
@@ -371,7 +371,8 @@ LAMRES = 0.001   # interface resolution: at most 3 decimals
 
 def interfaces_for(op: Dict[str, Any], probe: Dict[str, Any], sign: int, margin: float,
                    keys=("a", ["b0"]), override: Optional[List[float]] = None,
-                   info: Optional[Dict[str, Any]] = None) -> Tuple[float, float, float]:
+                   info: Optional[Dict[str, Any]] = None,
+                   mirror: Optional[Sequence[float]] = None) -> Tuple[float, float, float]:
     """(lambda_A, lambda_B, lamres) of one run.
 
     ``op`` is the candidate of the run (its lambda_a / lambda_b refer to the
@@ -383,8 +384,16 @@ def interfaces_for(op: Dict[str, Any], probe: Dict[str, Any], sign: int, margin:
     lambda the MD of B visits is B), the nearest end state when there are
     several.  When the MD of B already reaches lambda_A (a transition in that
     MD), lambda_B falls back to just below the 20th percentile of B.
-    ``info`` (optional) gets ``lambda_b_rule`` ("edge", "p20" or "margin")
-    and a ``note`` on a fallback.
+    ``info`` (optional) gets ``lambda_b_rule`` ("edge", "p20", "margin" or
+    "mirror") and a ``note`` on a fallback.
+
+    ``mirror`` = (lambda of the start structure, lambda of the end structure)
+    for a transition into a symmetry copy of the start state (A -> A' on
+    another site): the end state is the start state, so its edge towards A
+    comes from the start state's own MD, mirrored, not from the MD of B (that
+    MD wanders on to further copies unseen when they all carry one label):
+    lambda_B = lambda(B structure) - (edge of A's MD towards B - lambda(A
+    structure)).
     """
     la, lb = float(op["lambda_a"]), float(op["lambda_b"])
     for x in op.get("lambda_bs") or []:
@@ -448,6 +457,15 @@ def interfaces_for(op: Dict[str, Any], probe: Dict[str, Any], sign: int, margin:
         lam_b = math.floor(lam_b / lamres) * lamres
     if not from_b and rule != "margin":
         rule = "override"
+    if mirror is not None and from_a and sign > 0 and pa.get("max") is not None:
+        la_s, lb_s = float(mirror[0]), float(mirror[1])
+        edge_a = float(pa.get("max_main", pa["max"]))
+        m = math.floor((lb_s - (edge_a - la_s)) / lamres + 1e-9) * lamres
+        if m > lam_a:
+            lam_b, rule = m, "mirror"
+        else:
+            note = (f"the mirrored edge of the start state ({round(m, 10)}) is not above lambda_A: lambda_B from "
+                    "the MD of the end state")
     if info is not None:
         info.update(lambda_b_rule=rule, note=note,
                     lambda_a_rule="main peak" if (from_a and main_a is not None) else ("p80" if from_a else "margin"),
@@ -461,6 +479,21 @@ def interfaces_for(op: Dict[str, Any], probe: Dict[str, Any], sign: int, margin:
                 "choose another candidate, or set the interfaces by hand.")
         raise ValueError(f"interfaces not increasing for {op.get('label')}: {lam_a} >= {lam_b}")
     return round(lam_a, 10), round(lam_b, 10), lamres
+
+
+def mirror_of(system: Dict[str, Any], spec: Dict[str, Any]) -> Optional[List[float]]:
+    """[lambda of the start structure, lambda of the nearest end structure] when every end state of the run is a
+    symmetry copy of its start state (``equivalent_to``, A -> A' on another site), else None."""
+    from infretis.tools.designer.own_op import root_of
+
+    op = spec.get("op") or {}
+    root = root_of(system, spec["from"])
+    if not spec.get("targets") or any(root_of(system, x) != root for x in spec["targets"]):
+        return None
+    bs = [float(x) for x in (op.get("lambda_bs") or ([op["lambda_b"]] if op.get("lambda_b") is not None else []))]
+    if op.get("lambda_a") is None or not bs:
+        return None
+    return [float(op["lambda_a"]), min(bs)]
 
 
 ROUND_FACTORS = (1, 4, 10, 25, 50)   # auto infinit rounds, in units of the first round (5 x workers)
@@ -701,6 +734,9 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
                 "converge_checks": int(s["converge_checks"])}
     if t.get("lambda_b") not in (None, "") and not spec.get("override"):
         designer["lambda_b_hand"] = float(t["lambda_b"])   # place_interfaces keeps it (lambda_A from the MD)
+    mirror = mirror_of(system, spec)
+    if mirror is not None:
+        designer["mirror"] = mirror   # A -> A' (a symmetry copy): lambda_B from A's statistics (interfaces_for)
     if t.get("retis_anyway"):
         designer["retis_anyway"] = True   # chosen on the state / arrow: no too-fast check at the start
     # where place_interfaces finds the state MD (relative to the run directory) and what the interfaces came from
