@@ -232,6 +232,9 @@
   button.running { background:linear-gradient(180deg, #fde047, #eab308); border-color:#eab308; color:#3b2a05; }
   button.failed { background:linear-gradient(180deg, #ef4444, var(--bad)); border-color:var(--bad); color:#fff; }
   button.done:hover:not(:disabled), button.running:hover:not(:disabled), button.failed:hover:not(:disabled) { filter:brightness(.96); }
+  /* the state of Run MD / Run RETIS also as a sign, not by colour alone (red-green colour blindness: ready and failed look alike) */
+  #btn-md.done::before, #btn-submit.done::before { content:"▶ "; } #btn-md.running::before, #btn-submit.running::before { content:"⏳ "; }
+  #btn-md.failed::before, #btn-submit.failed::before { content:"⚠ "; }
   button:disabled { opacity:.45; }
   .split > button:first-child { border-radius:8px 0 0 8px; } .split > #btn-regen { border-radius:0 8px 8px 0; }
   nav#steps { padding:0 16px; gap:4px; }
