@@ -1171,9 +1171,9 @@ function audioOut() {
   }
   return AUDIO._out;
 }
-function bell(f, at = 0, dur = 0.9, amp = 0.14, shine = false) {
+function bell(f, at = 0, dur = 0.9, amp = 0.14, shine = false, attack = 0.012) {
   const dest = audioOut(), t = AUDIO.currentTime + 0.02 + at, out = AUDIO.createGain();
-  out.gain.setValueAtTime(0.0001, t); out.gain.exponentialRampToValueAtTime(amp, t + 0.012); out.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  out.gain.setValueAtTime(0.0001, t); out.gain.exponentialRampToValueAtTime(amp, t + attack); out.gain.exponentialRampToValueAtTime(0.0001, t + dur);
   out.connect(dest);
   const parts = [[1, 1, "sine", 0], [2, 0.22, "sine", 0], [3, 0.05, "triangle", 0]];
   if (shine) parts.push([1, 0.45, "sine", 6], [2, 0.1, "sine", -5]);   // detuned by a few cents
@@ -1187,13 +1187,14 @@ function playNote(p) {
   try { bell(f); } catch (e) { /* no audio in this browser: silent */ }
 }
 // small tunes in C major that answer what was done, each its own little shape:
-//   home: a doorbell (mi ... do), generate: a rising arpeggio that builds, go (Run MD / Run RETIS / Restart): a
+//   home: a soft rise of a fourth (so → do) that settles on a quiet, warm C-major chord, generate: a rising arpeggio that builds, go (Run MD / Run RETIS / Restart): a
 //   leap up and away, tidy (repair, old folders deleted): a quick sweep down that lands softly, stop: a calm
 //   falling fifth, insight (analysis done): two bright notes, converged: the fanfare of a finished lesson, a run
 //   up the scale into a shimmering full chord with sparkles above it
 const NOTE = n => 261.63 * 2 ** (n / 12);   // semitones from middle C
 const MOTIF = {
-  home:      [[16, 0, 0.7, 0.12], [12, 0.26, 1.3, 0.13], [0, 0.26, 1.3, 0.05]],
+  home:      [[7, 0, 0.6, 0.06, false, 0.03], [12, 0.14, 1.5, 0.075, false, 0.035],
+              [0, 0.14, 1.6, 0.03, true, 0.12], [4, 0.14, 1.6, 0.025, true, 0.12], [-12, 0.14, 1.7, 0.03, false, 0.15]],
   generate:  [[0, 0, 0.5, 0.09], [4, 0.08, 0.5, 0.09], [7, 0.16, 0.5, 0.1], [12, 0.24, 1.0, 0.12, true]],
   go:        [[7, 0, 0.35, 0.08], [12, 0.09, 0.45, 0.1], [19, 0.18, 1.1, 0.12, true]],
   tidy:      [[24, 0, 0.3, 0.05], [19, 0.05, 0.3, 0.055], [16, 0.1, 0.3, 0.06], [12, 0.15, 0.9, 0.1], [7, 0.15, 0.9, 0.05]],
@@ -1205,7 +1206,7 @@ const MOTIF = {
 };
 function playMotif(name) {
   const m = MOTIF[name]; if (!m || !soundOn()) return;
-  try { m.forEach(([n, at, dur, amp, shine]) => bell(NOTE(n), at, dur, amp, !!shine)); } catch (e) { /* silent */ }
+  try { m.forEach(([n, at, dur, amp, shine, attack]) => bell(NOTE(n), at, dur, amp, !!shine, attack)); } catch (e) { /* silent */ }
 }
 // a run that converges is celebrated once (remembered per project in this browser); the runs converged already
 // when a project is first seen here are taken in silently
