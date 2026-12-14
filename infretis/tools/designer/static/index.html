@@ -3833,9 +3833,21 @@ async function showHome(reason) {
   const dlg = el("div", { class: "dlg home", style: "min-width:min(860px, 94vw)" });
   dlg.append(el("div", { class: "row", style: "justify-content:space-between" }, el("h2", {}, "InfRETISsimo"), el("button", { onclick: close, title: "back to the open project" }, "×")));
   if (reason) dlg.append(el("div", { class: "infobox" }, reason));
+  // first: open any folder, start a new project; the recent projects below
+  // open any folder
+  const op = el("input", { type: "text", size: 72, placeholder: "/path/to/a/project/folder" });
+  const go = el("button", { onclick: async () => { const p = op.value.trim(); if (!p) { op.focus(); return; } close(); await openRecent(p); } }, "Open");
+  op.onkeydown = ev => { if (ev.key === "Enter") go.onclick(); };
+  dlg.append(el("h3", {}, "Open a folder"), el("div", { class: "row" }, pathInput(op), go), el("div", { class: "hint" }, "Or double-click a folder in the file browser on the left."));
+  // new project
+  const nm = el("input", { type: "text", size: 26, placeholder: "project name" }), fd = el("input", { type: "text", size: 52, value: h.base });
+  const make = el("button", { class: "primary", onclick: () => { const n = nm.value.trim(); if (!n) { nm.focus(); return; } close(); newProject(n, fd.value.trim() || h.base); } }, "Create");
+  nm.onkeydown = ev => { if (ev.key === "Enter") make.onclick(); };
+  dlg.append(el("h3", {}, "New project"), el("div", { class: "row" }, nm, el("span", { class: "hint" }, "in"), pathInput(fd), make),
+    el("div", { class: "hint" }, "Its folder is <folder>/<name>; it is made at once, and everything is saved there by itself."));
   // recent projects
   dlg.append(el("h3", {}, "Recent projects"));
-  if (!h.recent.length) dlg.append(el("div", { class: "hint" }, "none yet: start a new project below, or open a folder"));
+  if (!h.recent.length) dlg.append(el("div", { class: "hint" }, "none yet: open a folder or start a new project above"));
   else {
     const tb = el("table", {});
     h.recent.forEach(r => {
@@ -3847,17 +3859,6 @@ async function showHome(reason) {
     });
     dlg.append(tb);
   }
-  // new project
-  const nm = el("input", { type: "text", size: 26, placeholder: "project name" }), fd = el("input", { type: "text", size: 52, value: h.base });
-  const make = el("button", { class: "primary", onclick: () => { const n = nm.value.trim(); if (!n) { nm.focus(); return; } close(); newProject(n, fd.value.trim() || h.base); } }, "Create");
-  nm.onkeydown = ev => { if (ev.key === "Enter") make.onclick(); };
-  dlg.append(el("h3", {}, "New project"), el("div", { class: "row" }, nm, el("span", { class: "hint" }, "in"), pathInput(fd), make),
-    el("div", { class: "hint" }, "Its folder is <folder>/<name>; it is made at once, and everything is saved there by itself."));
-  // open any folder
-  const op = el("input", { type: "text", size: 72, placeholder: "/path/to/a/project/folder" });
-  const go = el("button", { onclick: async () => { const p = op.value.trim(); if (!p) { op.focus(); return; } close(); await openRecent(p); } }, "Open");
-  op.onkeydown = ev => { if (ev.key === "Enter") go.onclick(); };
-  dlg.append(el("h3", {}, "Open a folder"), el("div", { class: "row" }, pathInput(op), go), el("div", { class: "hint" }, "Or double-click a folder in the file browser on the left."));
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
 $("#btn-home").onclick = () => showHome();
