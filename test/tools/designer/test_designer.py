@@ -1109,6 +1109,12 @@ def test_regenerate(tmp_path, monkeypatch):
     # from scratch: the old folder goes aside
     P.regenerate(s, str(tmp_path), "anew", names=["bound_to_free"], dry=False)
     assert not (run / "load").exists() and os.listdir(tmp_path / "transitions_failed")
+    # a run whose job failed before it started (no load/) is written anew in its own folder, where the old log
+    # stays: writing it anew counts as the inspection, so Run RETIS takes it at once
+    other = tmp_path / "transitions" / "free_to_bound"
+    assert not G.failure(str(other))["inspected"]
+    done = next(i for i in P.regenerate(s, str(tmp_path), "anew", names=["free_to_bound"], dry=False)["items"] if i["name"] == "free_to_bound")
+    assert "written anew" in done["done"] and "77 marked as inspected" in done["done"] and G.failure(str(other))["inspected"]
     # MD: a done MD goes to md_old/, its skip is kept
     mdir = tmp_path / "md" / "bound"
     os.makedirs(mdir, exist_ok=True)

@@ -1371,9 +1371,11 @@ def regenerate(system: Dict[str, Any], workdir: str, mode: str, names: Optional[
                     with open(os.path.join(d, "adjustments.log"), "a", encoding="utf-8") as fh:
                         fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  regenerate (settings): " + "; ".join(it["changes"]) + "\n")
                 it["done"] = ("applied: " + "; ".join(it["changes"])) if it["changes"] else "settings already applied"
-                fail = gen.failure(d)
-                if fail and not fail["inspected"]:
-                    mark_inspected(d)
-                    it["done"] += f"; failed job {fail['job']} marked as inspected"
+            # written anew or with new settings: that answers a failed last job (the old log can stay in a folder
+            # written anew in place), so Run RETIS / Run MD take it at once, without a separate inspection
+            fail = gen.failure(d) if os.path.isdir(d) else None
+            if fail and not fail["inspected"]:
+                mark_inspected(d)
+                it["done"] += f"; failed job {fail['job']} marked as inspected"
     public = [{k: v for k, v in it.items() if not k.startswith("_")} for it in items]
     return {"mode": mode, "items": public, "applied": [] if dry else [it["name"] for it in chosen]}
