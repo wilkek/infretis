@@ -373,8 +373,8 @@
   aside { background:linear-gradient(180deg, var(--proj-side, #f8f9fd), var(--proj-side2, #f3f4f9)); }
   #overlay .dlg, #output .win { background:var(--proj-dlg, #fff); }
   /* header: nothing in it changes its width while working, so the buttons stay where they are. Status texts have a
-     fixed width (full text in the tooltip), the busy text floats under the header, the temperature selector keeps its
-     slot, ⟳ Server marks new code by colour only, the inputs take what is left */
+     fixed width (full text in the tooltip), the busy text floats under the header, the temperature selector is there
+     in a series only (it changes with the project, never while working), ⟳ Server marks new code by colour only, the inputs take what is left */
   header > * { flex:none; }
   header > input[type=text] { flex:1 1 150px; min-width:110px; width:auto; }
   #workdir-info { width:170px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -386,7 +386,25 @@
   .wdshow .wd-head { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; } .wdshow .wd-tail { flex:none; color:var(--ink); }
   .wdshow:empty::before, .wdshow.none .wd-head::before { content:"no project folder yet"; font-style:italic; }
   header .wdbtn { padding:5px 7px; }
-  #tsel { width:150px; visibility:hidden; } #tsel.on { visibility:visible; }
+  #tsel { width:150px; display:none; } #tsel.on { display:inline-block; }   /* only in a temperature series */
+  /* ⌂ Home: da capo (back to the start), a house with a note for a door, a larger target than the other buttons
+     (the ::after reaches into the gaps next to it); the RETISsimo logo leads home as well */
+  #btn-home { position:relative; display:inline-flex; align-items:center; gap:7px; min-height:38px; padding:4px 15px 4px 10px; border:0; border-radius:999px;
+    background:linear-gradient(135deg, var(--accent), var(--accent2) 65%, #db2777); color:#fff; font-weight:700; letter-spacing:.01em;
+    box-shadow:0 2px 8px rgba(79,70,229,.35), inset 0 1px 0 rgba(255,255,255,.25); transition:transform .12s, box-shadow .12s, filter .12s; }
+  #btn-home::after { content:""; position:absolute; inset:-6px -5px; border-radius:999px; }
+  #btn-home:hover:not(:disabled) { background:linear-gradient(135deg, var(--accent), var(--accent2) 65%, #db2777); border:0; filter:brightness(1.1);
+    transform:translateY(-1px); box-shadow:0 5px 16px rgba(124,58,237,.45), inset 0 1px 0 rgba(255,255,255,.3); }
+  #btn-home:active:not(:disabled) { transform:translateY(0); filter:brightness(.97); }
+  #btn-home svg { width:24px; height:24px; flex:none; background:none; border:0; fill:none; stroke:currentColor; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; overflow:visible; }
+  #btn-home svg ellipse { fill:currentColor; stroke:none; }
+  #btn-home .note { transform-box:fill-box; transform-origin:50% 100%; }
+  #btn-home:hover .note { animation:homeHop .55s ease-out; }
+  @keyframes homeHop { 0%, 100% { transform:translateY(0) rotate(0); } 35% { transform:translateY(-3px) rotate(-8deg); } 70% { transform:translateY(.5px) rotate(3deg); } }
+  #btn-home .hl { display:flex; flex-direction:column; align-items:flex-start; line-height:1.05; font-size:14.5px; }
+  #btn-home .hl small { font-size:10px; font-style:italic; font-weight:500; opacity:.85; letter-spacing:.03em; }
+  header .brand { cursor:pointer; }
+  @media (prefers-reduced-motion: reduce) { #btn-home, #btn-home:hover .note { transition:none; animation:none; } }
   #btn-restart-server.stale { background:linear-gradient(180deg, #fbbf24, #f59e0b); border-color:#d97706; color:#111; }
   #btn-outsource { min-width:158px; }
   #jobmode { white-space:nowrap; }
@@ -649,10 +667,10 @@
 <body>
 <header>
   <span class="brand" role="img" aria-label="InfRETISsimo" title="InfRETISsimo: the rate-system designer of infretis"><svg class="clef" viewBox="-16 -23 32 46" aria-hidden="true"><defs><linearGradient id="clefgrad" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#4f46e5"/><stop offset="1" stop-color="#7c3aed"/></linearGradient></defs><g fill="none" stroke="url(#clefgrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path transform="rotate(-60)" d="M0,0 C5,-7.5 13.5,-7.5 13.5,0 C13.5,7.5 5,7.5 0,0 C-5,-7.5 -13.5,-7.5 -13.5,0 C-13.5,7.5 -5,7.5 0,0"/><path d="M4.5,-21 C2,-9 -1,7 -2.5,16 C-3.2,20.5 -8.5,20.5 -8,16.5"/></g><circle cx="-7.2" cy="16.8" r="2.3" fill="#7c3aed"/></svg><strong>RETISsimo</strong></span><svg class="tagline" viewBox="0 0 200 36" role="img" aria-label="compose your rate network"><title>compose your rate network: a reactive path from λ_A (lowest line) across the interfaces to λ_B (top line)</title><g class="staff"><line x1="0" x2="186" y1="6" y2="6" class="edge"/><line x1="0" x2="186" y1="12" y2="12"/><line x1="0" x2="186" y1="18" y2="18"/><line x1="0" x2="186" y1="24" y2="24"/><line x1="0" x2="186" y1="30" y2="30" class="edge"/></g><path id="tagpath" d="M2,34 C20,35 26,26 42,28 S62,20 78,23 S100,13 116,16 S140,6 162,6" fill="none"/><text dominant-baseline="central"><textPath href="#tagpath" startOffset="0">compose your rate network</textPath></text><ellipse cx="174" cy="6" rx="4" ry="2.8" transform="rotate(-22 174 6)" class="note"/><line x1="177.6" x2="177.6" y1="6" y2="24" class="stem"/></svg>
-  <button id="btn-home" title="the start page: recent projects, a new project, open a folder">⌂ Home</button>
+  <button id="btn-home" title="da capo: back to the start page (recent projects, a new project, open a folder)"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="roof" d="M2.5,11.5 L12,3.5 L21.5,11.5"/><path d="M5.5,9.5 V20.5 H18.5 V9.5"/><g class="note"><ellipse cx="10.4" cy="17.2" rx="2.2" ry="1.6" transform="rotate(-22 10.4 17.2)"/><path d="M12.4,16.6 V9.8 C13.6,11 15.4,11.4 15.6,13.4"/></g></svg><span class="hl">Home<small>da capo</small></span></button>
+  <button id="btn-colors" title="project colours: the colour of every state box, a new random palette (picked when a project is set up, so projects are not confused)"><span class="pdot"></span></button>
   <button id="btn-temps" title="temperature series: the same rate network at several temperatures (each temperature is a project of its own), Arrhenius fits on the Rates page">🌡 Temperatures…</button>
   <select id="tsel" title="switch to another temperature of this series"></select>
-  <button id="btn-colors" title="project colours: the colour of every state box, a new random palette (picked when a project is set up, so projects are not confused)"><span class="pdot"></span></button>
   <input type="text" id="sysname" placeholder="project name" size="30" title="the name of the project (shown here; saved in its system.json). Renaming changes the name only, never the folder (⧉ Copy to… makes a copy elsewhere). A new drawing: its first name (Enter) makes its folder inside the folder the designer was started in">
   <input type="hidden" id="workdir">
   <span id="workdir-show" class="wdshow" title="the project folder"><span class="wd-head"></span><span class="wd-tail"></span></span>
@@ -4563,6 +4581,7 @@ async function showHome(reason) {
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
 $("#btn-home").onclick = () => showHome();
+document.querySelector("header .brand").onclick = () => showHome();   // the logo leads home as well
 // ⧉ Copy to…: this project into another folder. Written there: its system.json, as autosave writes it (the drawing:
 // states with their structures, arrows, order parameters, interfaces; the RETIS / infinit / SLURM settings; the engine
 // with its files; the toml it was read from), with project colours of its own and not part of a temperature series.
