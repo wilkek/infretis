@@ -519,7 +519,7 @@
   nav#steps .pgroup .step, nav#steps .pgroup .step.current { align-self:center; padding:4px 8px 4px 6px; border-bottom:none; border-radius:7px; box-shadow:none; background:none; }
   nav#steps .pgroup .step:hover { background:rgba(255,255,255,.7); }
   nav#steps .pgroup .step.current { font-weight:600; color:var(--ink); }
-  /* the page bar as a score: the pages are its movements (I Scheme, II MD, III RETIS, IV Rates, V CV analysis) on a
+  /* the page bar as a score: the pages are its movements (1 Scheme, 2 MD, 3 RETIS, 4 Rates, 5 CV analysis) on a
      staff, tied together; the active one in the colours of the logo, the one with the next step breathes */
   nav#steps { height:62px; padding:0 18px; position:relative; background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, var(--panel)), var(--panel) 85%); }
   nav#steps::before { content:""; position:absolute; left:0; right:0; top:50%; height:25px; transform:translateY(-50%); pointer-events:none;
@@ -532,7 +532,7 @@
   nav#steps .plabel { gap:8px; font-size:12px; letter-spacing:.08em; padding:0 13px 0 9px; }
   nav#steps .pgroup.folded .plabel { padding:0 6px 0 9px; } nav#steps .pgroup.folded.bare .plabel { padding:0 14px 0 9px; }
   nav#steps .plabel .pnum { display:inline-flex; align-items:center; justify-content:center; min-width:24px; height:24px; padding:0 5px; box-sizing:border-box; border-radius:999px;
-    font:italic 700 13px/1 Georgia, "Times New Roman", serif; letter-spacing:0; text-transform:none;
+    font-size:12.5px; font-weight:700; line-height:1; font-variant-numeric:tabular-nums; letter-spacing:0; text-transform:none;
     background:color-mix(in srgb, var(--muted) 14%, transparent); color:var(--muted); transition:background .2s, color .2s; }
   nav#steps .pgroup.done .plabel .pnum { background:var(--ok); color:#fff; }
   nav#steps .pgroup.on, html[data-theme=dark] nav#steps .pgroup.on { border-color:transparent; background:var(--panel); box-shadow:0 0 0 2px var(--accent), 0 6px 20px rgba(79,70,229,.28); }
@@ -1044,9 +1044,9 @@ function renderSteps() {
   };
   const anim = [];
   groups.forEach((g, gi) => {
-    // the pages as the movements of a piece: I Scheme, II MD, ... (a numeral each; green when all its steps are done)
+    // the pages as the movements of a piece: 1 Scheme, 2 MD, ... (a number each; green when all its steps are done)
     const box = el("div", { class: "pgroup" + (g.page === PAGE ? " on" : "") + (g.idx.every(i => steps[i].done) ? " done" : ""), title: PAGE_HELP[g.page] + (g.idx.length > 1 ? "\nsteps " + (g.idx[0] + 1) + "–" + (g.idx[g.idx.length - 1] + 1) + " are all done on this page" : "") },
-      el("span", { class: "plabel", onclick: () => { if (PAGE !== g.page) showPage(g.page); } }, el("span", { class: "pnum", "aria-hidden": "true" }, ["I", "II", "III", "IV", "V", "VI", "VII"][gi] || String(gi + 1)), PAGE_NAME[g.page]));
+      el("span", { class: "plabel", onclick: () => { if (PAGE !== g.page) showPage(g.page); } }, el("span", { class: "pnum", "aria-hidden": "true" }, String(gi + 1)), PAGE_NAME[g.page]));
     if (g.page !== PAGE) {
       // folded: only the page name and how far its steps are (the active page shows its steps)
       const nd = g.idx.filter(i => steps[i].done).length, all = nd === g.idx.length, here = g.idx.includes(cur), warn = g.idx.some(i => (steps[i].warn || []).length);
