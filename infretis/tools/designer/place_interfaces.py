@@ -89,6 +89,57 @@ def all_frame_lambdas(rundir: str, config: Dict[str, Any], mdir: str, frames: Li
         os.chdir(cwd)
 
 
+def frame_codes(rundir: str, config: Dict[str, Any], mdir: str, frames: List[Any], log=print):
+    """The end-state code of the run's order parameter on every frame of an MD (one pass when missing), or None."""
+    from infretis.tools.designer import md_lambdas as ML
+
+    cwd = os.getcwd()
+    try:
+        code = ML.codes(mdir, rundir, len(frames), config)
+        if code is None:
+            ML.evaluate(mdir, [rundir], log=log, need_codes=True)
+            code = ML.codes(mdir, rundir, len(frames), config)
+        return code
+    except Exception:  # pylint: disable=broad-except
+        return None
+    finally:
+        os.chdir(cwd)
+
+
+def excursions_of(rundir: str, config: Dict[str, Any], mdir: str, frames: List[Any],
+                  log=print) -> Optional[List[Tuple[int, int, int]]]:
+    """The stretches [a, b) of an MD's frames outside the state it was set up in, with the end-state code c they go
+    to: (a, b, c), by the run's end-state codes (a defect on another site, e.g. one that hopped at a high
+    temperature, for good or for a while); they belong to another state and are not used. None when the order
+    parameter gives no codes."""
+    from infretis.tools.designer import md_lambdas as ML
+
+    code = frame_codes(rundir, config, mdir, frames, log)
+    if code is None or not np.isfinite(code).any():
+        return None
+    return [(a, b, int(code[a])) for a, b in ML.excursions(code)]
+
+
+def count_exits(ex, n0: int, n_heads: int) -> Tuple[int, int]:
+    """(into an end state of the run, into another state) of the excursions that start at frame n0 or later."""
+    late = [x for x in ex or [] if x[0] >= n0]
+    heads = sum(1 for x in late if len(x) < 3 or 1 <= x[2] <= n_heads)
+    return heads, len(late) - heads
+
+
+def used_frames(n: int, n0: int, ex) -> Tuple[List[int], bool]:
+    """(frames used, from_setup): the frames after the skipped start (n0) that are in the state the MD was set up
+    in; when fewer than MIN_USED of them are, the frames before it first left (from the setup frame on): the run
+    then starts from the setup frame (it equilibrates in the run anyway)."""
+    m = np.ones(n, dtype=bool)
+    for a, b, *_ in ex or []:
+        m[a:b] = False
+    idx = [i for i in range(n0, n) if m[i]]
+    if ex and len(idx) < MIN_USED:
+        return list(range(0, ex[0][0])) or [0], True
+    return idx or list(range(n)), False
+
+
 def first_valley(arr: np.ndarray, direction: int, depth: float = 0.2, rise: float = 2.0, floor: float = 0.002,
                  min_mass: float = 0.01) -> Optional[float]:
     """Lambda of the density minimum between the main peak of ``arr`` and the nearest further cluster in
@@ -228,6 +279,7 @@ def md_signature(rundir: str) -> str:
     with open(os.path.join(rundir, "infretis.toml"), "rb") as fh:
         config = tomli.load(fh)
     h = hashlib.sha1(json.dumps(config.get("orderparameter", {}), sort_keys=True, default=str).encode())
+    h.update(STATS_VERSION.encode())   # what the statistics hold (a new field makes the cached ones stale)
     mod = config.get("orderparameter", {}).get("module")
     if mod and os.path.isfile(os.path.join(rundir, mod)):
         h.update(str(os.path.getmtime(os.path.join(rundir, mod))).encode())
@@ -307,6 +359,7 @@ def stats(rundir: str) -> Dict[str, Any]:
     try:
         for key, (mdir, frames) in found.items():
             full = all_frame_lambdas(rundir, config, mdir, frames, log=lambda *a: None)
+            ex = excursions_of(rundir, config, mdir, frames, log=lambda *a: None) if full is not None else None
             if full is not None:
                 # every frame: a thinned trace to draw, with the lowest and highest lambda of each bin (exact edges)
                 step = max(1, len(full) // PLOT_POINTS)
@@ -317,6 +370,10 @@ def stats(rundir: str) -> Dict[str, Any]:
                 out["keys"][key] = {"state": names.get(key, key), "dir": mdir, "frames_total": len(frames), "every": step,
                                     "trace": [float(x) for x in bins[:, 0]], "tmin": [float(x) for x in tmin],
                                     "tmax": [float(x) for x in tmax], "all_frames": True}
+                if ex is not None:
+                    # frames of the MD outside its state (frame numbers, and as indices of the thinned trace)
+                    out["keys"][key].update(excursions=[list(x) for x in ex],
+                                            excursions_trace=[[a // step, -(-b // step), c] for a, b, c in ex])
                 continue
             if engine is None:
                 engine = make_engine(rundir, config)
@@ -338,11 +395,18 @@ def summarize(out: Dict[str, Any], d: Dict[str, Any]) -> Dict[str, Any]:
         lam = v["trace"]
         v["skip"] = skip_of(v["dir"], default_skip)
         i0 = int(v["skip"] * len(lam))
-        used = lam[i0:] or lam
+        # frames outside the state the MD was set up in (a defect on another site) belong to another state
+        ex = v.get("excursions_trace")
+        idx, v["from_setup"] = used_frames(len(lam), i0, ex)
+        if ex is not None:
+            v["exits"], v["exits_other"] = count_exits(v.get("excursions"), int(v["skip"] * v["frames_total"]),
+                                                       len(d.get("to") or []))
+        used = [lam[i] for i in idx]
+        v["used"] = idx[0] if idx else 0
         v.update(hist=histogram(used), **percentiles(used))
         if v.get("tmin"):
             # lambda on every frame: the extremes from the bins, not from the thinned trace
-            lo, hi = np.asarray(v["tmin"][i0:] or v["tmin"]), np.asarray(v["tmax"][i0:] or v["tmax"])
+            lo, hi = np.asarray([v["tmin"][i] for i in idx]), np.asarray([v["tmax"][i] for i in idx])
             if np.isfinite(lo).any():
                 v["min"], v["max"] = float(np.nanmin(lo)), float(np.nanmax(hi))
     for k in ("proposed", "lamres", "too_fast", "proposed_error"):
@@ -355,7 +419,10 @@ def summarize(out: Dict[str, Any], d: Dict[str, Any]) -> Dict[str, Any]:
             la, lb, res = gen.interfaces_for(op, pct, 1, float(d.get("interface_margin", 0.2)), ("a", keys_b))
             out["proposed"] = [la, lb]
             out["lamres"] = res
-            fast = too_fast(out["keys"]["a"], lb)
+            a = out["keys"]["a"]
+            fast = too_fast(dict(a, skip=0, trace=[a["trace"][i] for i in
+                                                    used_frames(len(a["trace"]), int(a["skip"] * len(a["trace"])),
+                                                                a.get("excursions_trace"))[0]]), lb)
             if fast:
                 out["too_fast"] = fast
         except ValueError as exc:
@@ -364,8 +431,37 @@ def summarize(out: Dict[str, Any], d: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+STATS_VERSION = "excursions-1"   # md_stats.json: the frames of an MD outside its state (excursions)
+MIN_USED = 20   # frames after the skipped start (before the defect leaves its state) needed to use the MD frames
+
+
+def setup_conf(rundir: str, current: str) -> str:
+    """The run's setup frame as Generate wrote it (initial.<ext>, the start state's structure)."""
+    if not current.startswith("initial_md"):
+        return current
+    for name in sorted(os.listdir(rundir)):
+        if name.startswith("initial.") and os.path.isfile(os.path.join(rundir, name)):
+            return name
+    return current
+
+
+TOO_FAST_EXITS = 3   # the start state's MD leaving it this often: the rate can be taken from the MD
+
+
 def too_fast(a: Dict[str, Any], lam_b: float) -> str:
-    """Why RETIS is not needed: the start state's own MD (after the skipped start) already reaches lambda_B."""
+    """Why RETIS is not needed: the start state's own MD (after the skipped start) leaves it again and again, by the
+    end-state codes of the order parameter (TOO_FAST_EXITS: one or two transitions seen in the MD, e.g. a defect
+    hopping at a high temperature, do not make RETIS needless); without codes: it reaches lambda_B."""
+    if a.get("exits") is not None:
+        if int(a["exits"]) >= TOO_FAST_EXITS:
+            return (f"the plain MD of the start state reaches an end state of the run {a['exits']} times (after its "
+                    "skipped start): the transition is fast compared with the MD, RETIS is not needed (take the rate "
+                    "from MD)")
+        if int(a.get("exits_other") or 0) >= TOO_FAST_EXITS:
+            return (f"the plain MD of the start state goes {a['exits_other']} times into a state this run rejects "
+                    "(after its skipped start): the two are not separate states in this MD (e.g. a dimer orientation "
+                    "the force field does not hold), RETIS from it is not possible")
+        return ""
     lam = [x for x in a["trace"][int(a.get("skip", 0) * len(a["trace"])):]] or a["trace"]
     hits = sum(1 for x in lam if x >= lam_b)
     if hits:
@@ -424,14 +520,22 @@ def place(rundir: str, log=print) -> int:
         # the start of every MD (equilibration) is skipped: md_skip.json of the state, else [designer] md_skip
         # lambda on every frame (md_lambdas: made while the MD ran, else now in one pass through it), after the
         # skipped start; frames[k] belongs to lams[k]
-        lams, picked = {}, {}
+        lams, picked, left, from_setup, n_exits = {}, {}, {}, {}, {}
         for k, (mdir, frames) in list(found.items()):
             n0 = int(skip_of(mdir, default_skip) * len(frames))
             full = all_frame_lambdas(rundir, config, mdir, frames, log)
             if full is not None:
-                lams[k], picked[k] = [float(x) for x in full[n0:]], frames[n0:]
-                if not lams[k]:
-                    lams[k], picked[k] = [float(x) for x in full], frames
+                # the MD's frames in the state it was set up in (not those of a defect on another site)
+                ex = excursions_of(rundir, config, mdir, frames, log)
+                idx, from_setup[k] = used_frames(len(frames), n0, ex)
+                if ex is not None:
+                    n_exits[k] = count_exits(ex, n0, len(d.get("to") or []))
+                if ex:
+                    left[k] = ex[0][0]
+                    log(f"place_interfaces: the MD of {os.path.basename(mdir)} leaves its state {len(ex)} time(s), first "
+                        f"at frame {ex[0][0]} of {len(frames)}; {len(idx)} frames in the state are used"
+                        + (" (from the setup frame: it left before the skipped start ended)" if from_setup[k] else ""))
+                lams[k], picked[k] = [float(full[i]) for i in idx], [frames[i] for i in idx]
             else:
                 use = frames[n0:] or frames
                 step = max(1, len(use) // MAX_FRAMES)
@@ -453,7 +557,9 @@ def place(rundir: str, log=print) -> int:
             write_outcome(rundir, "too_fast", f"the MD ranges of the states overlap: {exc}")
             log(f"place_interfaces: {exc}\nplace_interfaces: the transition does not need RETIS (outcome.json); no run")
             return 3
-        fast = too_fast({"trace": lams["a"], "skip": 0}, lam_b)
+        ea = n_exits.get("a")
+        fast = too_fast({"trace": lams["a"], "skip": 0, "exits": ea[0] if ea else None,
+                         "exits_other": ea[1] if ea else 0}, lam_b)
         if fast and d.get("retis_anyway"):
             log(f"place_interfaces: {fast}; RETIS anyway (chosen by hand)")
             fast = ""
@@ -472,12 +578,19 @@ def place(rundir: str, log=print) -> int:
         fname, idx = frames_a[k]
         old = config["infinit"].get("initial_conf", "initial")
         start = "initial_md" + os.path.splitext(fname)[1]
-        try:
-            engine._extract_frame(os.path.join(mdir_a, fname), int(idx), os.path.join(rundir, start))
+        if from_setup.get("a"):
+            # the start state's MD left it before its equilibration ended: the setup frame starts the run
+            start = setup_conf(rundir, old)
             config["infinit"]["initial_conf"] = start
-        except Exception as exc:  # pylint: disable=broad-except
-            log(f"place_interfaces: could not extract the starting frame ({exc}): {old} is kept")
-            start = old
+            fname, idx = None, -1
+            log(f"place_interfaces: the run starts from the setup frame ({start})")
+        else:
+            try:
+                engine._extract_frame(os.path.join(mdir_a, fname), int(idx), os.path.join(rundir, start))
+                config["infinit"]["initial_conf"] = start
+            except Exception as exc:  # pylint: disable=broad-except
+                log(f"place_interfaces: could not extract the starting frame ({exc}): {old} is kept")
+                start = old
     finally:
         shutil.rmtree(exe_dir, ignore_errors=True)
     hand_b = d.get("lambda_b_hand")
@@ -497,7 +610,7 @@ def place(rundir: str, log=print) -> int:
               "lambda_a_rule": how.get("lambda_a_rule"), "lambda_b_main": how.get("lambda_b_main", False),
               "lambda_b_note": how.get("note", ""), "lambda_b_guesses": guesses,
               "lambda_b_hand": hand_b, "percentiles": pct, "initial_conf": start,
-              "initial_frame": [fname, int(idx)], "initial_lambda": lams["a"][k],
+              "initial_frame": [fname, int(idx)], "initial_lambda": lams["a"][k], "left_at": left,
               "md": {k: v[0] for k, v in found.items()}}
     with open(os.path.join(rundir, "md_interfaces.json"), "w", encoding="utf-8") as fh:
         json.dump(result, fh, indent=1)

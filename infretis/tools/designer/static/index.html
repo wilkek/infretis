@@ -3783,6 +3783,8 @@ function linePlot(o) {
   g.append(svgEl("rect", { x: L, y: T, width: pw, height: ph, fill: "none", stroke: "#d1d5db" }));
   if (o.xlabel) g.append(svgEl("text", { x: L + pw / 2, y: H - 3, "text-anchor": "middle" }, o.xlabel));
   if (o.ylabel) g.append(svgEl("text", { x: 11, y: T + ph / 2, "text-anchor": "middle", transform: `rotate(-90 11 ${T + ph / 2})` }, o.ylabel));
+  // bands: stretches of x shaded behind the data (frames of an MD outside its state)
+  (o.bands || []).forEach(b => { const a = X(Math.max(x0, b.x0)), z = X(Math.min(x1, b.x1)); if (!(z > a)) return; const r = svgEl("rect", { x: a, y: T, width: z - a, height: ph, fill: b.color || "#e9a17c", "fill-opacity": 0.22 }); if (b.title) r.append(svgEl("title", {}, b.title)); g.append(r); });
   let shade = null; if (o.skip) { shade = svgEl("rect", { x: L, y: T, width: 0, height: ph, fill: "#94a3b8", "fill-opacity": 0.2 }); g.append(shade); }
   const clip = v => Math.max(T, Math.min(T + ph, v));
   // horizontal lines (interfaces, thresholds) behind the data
@@ -3828,13 +3830,22 @@ function linePlot(o) {
 let skipDragging = false;
 function card(title, ...children) { return el("div", { class: "card" }, title ? el("h4", {}, title) : "", ...children); }
 function pctl(arr, p) { const a = arr.filter(Number.isFinite).sort((x, y) => x - y); if (!a.length) return null; const k = (a.length - 1) * p / 100, lo = Math.floor(k), hi = Math.ceil(k); return a[lo] + (a[hi] - a[lo]) * (k - lo); }
+// the trace points place_interfaces uses after skipping the fraction f: not those outside the state the MD was set up
+// in (excursions_trace: a defect on another site); when fewer than 20 are left, the ones before it first left
+function usedIdx(st, f) {
+  const n = st.trace.length, i0 = Math.floor(f * n), ex = st.excursions_trace || [], out = [];
+  const away = new Uint8Array(n); ex.forEach(([a, b]) => { for (let k = a; k < Math.min(b, n); k++) away[k] = 1; });
+  for (let k = i0; k < n; k++) if (!away[k]) out.push(k);
+  if (ex.length && out.length < 20) return Array.from({ length: Math.max(1, ex[0][0]) }, (_, k) => k);
+  return out.length ? out : Array.from({ length: n }, (_, k) => k);
+}
 // λ_A (start state) or this state's λ_B (end state) from its MD after skipping the fraction f: as place_interfaces does it
 function liveLam(st, key, f, lamres) {
-  const used = st.trace.slice(Math.floor(f * st.trace.length)), u = used.length ? used : st.trace;
+  const idx = usedIdx(st, f), u = idx.map(k => st.trace[k]);
   if (key === "a") { const p = pctl(u, 80); return lamres ? (Math.floor(p / lamres + 1e-9) + 1) * lamres : p; }
   // λ_B: the edge of the end state towards A = the lowest λ of its MD after the skip (on the lamres grid, at or below it);
   // with λ on every frame the lowest of each bin (tmin), not of the thinned trace
-  const lows = (st.tmin && st.tmin.length === st.trace.length ? st.tmin.slice(Math.floor(f * st.tmin.length)) : u).filter(Number.isFinite);
+  const lows = (st.tmin && st.tmin.length === st.trace.length ? idx.map(k => st.tmin[k]) : u).filter(Number.isFinite);
   const m = lows.length ? Math.min(...lows) : NaN; return lamres ? Math.floor(m / lamres + 1e-9) * lamres : m;
 }
 
@@ -3918,13 +3929,17 @@ function drawMdBody(pg) {
     const color = MDCOL[i % MDCOL.length], n = st.trace.length;
     const plot = linePlot({ title: "λ " + (r.order_parameter || ""), subtitle: name + " · " + role, series: [{ pts: st.trace.map((v, k) => [k * pg.frames / n, v]), color }], xrange: [0, pg.frames], xlabel: "frame", ylabel: "λ",
       hlines: inUse !== null ? [{ y: inUse, label: (key === "a" ? "λ_A" : "λ_B") + " in use " + fmt(inUse) + (r.interfaces_source === "md" ? " (placed)" : " (provisional)") }] : [],
+      bands: (st.excursions_trace || []).map(([a, b]) => ({ x0: a * pg.frames / n, x1: b * pg.frames / n, title: "not in " + pg.state + " here (the order parameter's end-state code): not used" })),
       dyn: { fn: f => liveLam(st, key, f, r.lamres), label: key === "a" ? "λ_A from MD" : "λ_B from this MD", color: "#15803d" }, skip: skipOpt() });
     plots.push(plot);
     const extra = [];
+    const nEx = (st.excursions || []).length;
+    if (nEx) extra.push(el("div", { class: "hint" }, "Shaded: the MD is not in " + pg.state + " there (" + (nEx === 1 ? "it leaves once" : "it leaves " + nEx + " times") + ", e.g. the defect on another site); those frames are not used for λ." +
+      (st.from_setup ? " It leaves before the skipped start ends: λ comes from the frames before it left, and the run starts from the setup frame." : "")));
     if (key === "a" && r.too_fast) extra.push(el("div", { class: "infobox" }, "⚡ " + r.too_fast));
     cards.append(card("", plot, ...extra));
     const cLive = el("td", {}), c20 = el("td", {}), c80 = el("td", {}), cN = el("td", {});
-    rowsLive.push(f => { const used = st.trace.slice(Math.floor(f * n)); cLive.textContent = fmt(liveLam(st, key, f, r.lamres)); c20.textContent = fmt(pctl(used, 20)); c80.textContent = fmt(pctl(used, 80)); cN.textContent = used.length + " of " + n; });
+    rowsLive.push(f => { const used = usedIdx(st, f).map(k => st.trace[k]); cLive.textContent = fmt(liveLam(st, key, f, r.lamres)); c20.textContent = fmt(pctl(used, 20)); c80.textContent = fmt(pctl(used, 80)); cN.textContent = used.length + " of " + n; });
     tb.append(el("tr", {}, el("td", {}, name), el("td", {}, role), el("td", {}, inUse !== null ? fmt(inUse) : "-"), cLive, c20, c80, cN));
   });
   rowsLive.forEach(fn => fn(skip));

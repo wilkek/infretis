@@ -16,6 +16,10 @@ Stored in the MD folder: ``md_lambdas.npz`` (one array per run, sign of the
 run included) and ``md_lambdas.json`` (``{"n": frames, "runs": {name:
 {"signature": ..., "key": ...}}}``).  A column is used only while its
 signature (the run's order parameter and module) matches the run.
+
+Next to lambda, the pass afterwards keeps the end-state code of every frame (the order parameter's second
+value, ``<key>_code``; NaN when it gives none): where a defect leaves the state its MD was set up in
+(``left_at``), e.g. a vacancy hopping to another site at a high temperature.
 """
 
 from __future__ import annotations
@@ -120,8 +124,8 @@ def load(mdir: str) -> Tuple[Dict[str, Any], Dict[str, np.ndarray]]:
         return {"n": 0, "runs": {}}, {}
 
 
-def save(mdir: str, n: int, columns: Dict[str, Tuple[str, np.ndarray]]) -> None:
-    """Merge columns {run: (signature, array)} into the MD folder's store (other runs' columns are kept).
+def save(mdir: str, n: int, columns: Dict[str, Tuple]) -> None:
+    """Merge columns {run: (signature, array[, codes])} into the MD folder's store (other runs' columns are kept).
 
     Under a lock (md_lambdas.lock): evaluations of different runs on the same MD may finish at the same
     time (several requests of the page, RETIS runs placing their interfaces); each one merges into what
@@ -135,14 +139,17 @@ def save(mdir: str, n: int, columns: Dict[str, Tuple[str, np.ndarray]]) -> None:
             meta, arrays = load(mdir)
             if meta.get("n") != n:
                 meta, arrays = {"n": n, "runs": {}}, {}
-            for name, (sig, arr) in columns.items():
+            for name, (sig, arr, *rest) in columns.items():
                 if name in meta["runs"] and meta["runs"][name]["key"] in arrays:
                     key = meta["runs"][name]["key"]
                 else:
                     key = "c%d" % (len(arrays) + 1)
-                    while key in arrays:
+                    while key in arrays or key + "_code" in arrays:
                         key = "c%d" % (int(key[1:]) + 1)
                 arrays[key] = np.asarray(arr, dtype=float)
+                arrays.pop(key + "_code", None)          # codes of an older order parameter are not kept
+                if rest and rest[0] is not None:
+                    arrays[key + "_code"] = np.asarray(rest[0], dtype=float)
                 meta["runs"][name] = {"signature": sig, "key": key}
             # the arrays first, then the index that points into them (a reader without the lock sees an old
             # index with new arrays at worst: keys are never reused for another run)
@@ -169,6 +176,64 @@ def column(mdir: str, rundir: str, n_frames: int, config: Optional[Dict[str, Any
     return arrays[ent["key"]]
 
 
+def codes(mdir: str, rundir: str, n_frames: int, config: Optional[Dict[str, Any]] = None) -> Optional[np.ndarray]:
+    """The end-state code of the run's order parameter on every frame (NaN where it gives none), if stored and
+    still valid; None when not stored (an MD whose columns were made while it ran: evaluate(need_codes=True))."""
+    if column(mdir, rundir, n_frames, config) is None:
+        return None
+    meta, arrays = load(mdir)
+    key = meta["runs"][os.path.basename(os.path.abspath(rundir))]["key"] + "_code"
+    return arrays.get(key)
+
+
+def excursions(code: Optional[np.ndarray], settle: int = 10) -> List[Tuple[int, int]]:
+    """The stretches [a, b) of frames in which the MD is not in the state it was set up in: from a frame whose
+    end-state code is neither that of the first frame (the setup frame) nor 0 (start state or undefined, e.g. in
+    transit) until ``settle`` frames in a row are back in it (b = the first of them; the end of the MD when it does
+    not come back, e.g. a defect that hopped to another site for good). Empty without codes."""
+    if code is None or not len(code) or not np.isfinite(code).any():
+        return []
+    ref = code[0] if np.isfinite(code[0]) else 0.0
+    out: List[Tuple[int, int]] = []
+    a, back = None, 0
+    for k, c in enumerate(code):
+        if not np.isfinite(c):
+            continue
+        away = c != ref and c != 0
+        if a is None:
+            if away:
+                a, back = k, 0
+        elif away:
+            back = 0
+        else:
+            back += 1
+            if back >= settle:
+                out.append((a, k - settle + 1))
+                a = None
+    if a is not None:
+        out.append((a, len(code)))
+    return out
+
+
+def left_at(code: Optional[np.ndarray]) -> Optional[int]:
+    """The first frame on which the MD has left the state it was set up in, or None."""
+    ex = excursions(code)
+    return ex[0][0] if ex else None
+
+
+def exits(code: Optional[np.ndarray], n0: int = 0) -> int:
+    """How often the MD leaves the state it was set up in, from frame n0 on."""
+    return sum(1 for a, _ in excursions(code) if a >= n0)
+
+
+def inside(n: int, ex: List[Tuple[int, int]]) -> np.ndarray:
+    """Mask of the frames in the state the MD was set up in (outside the excursions)."""
+    m = np.ones(n, dtype=bool)
+    for a, b in ex:
+        m[a:b] = False
+    return m
+
+
 # ---------- afterwards: one pass through the trajectory
 
 def _lammps_frames(path: str, n_atoms: int) -> Iterator[Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[np.ndarray]]]:
@@ -191,8 +256,9 @@ def _lammps_frames(path: str, n_atoms: int) -> Iterator[Tuple[np.ndarray, np.nda
             yield pos, vel, (box[:, 1] - box[:, 0]).flatten(), extra
 
 
-def evaluate(mdir: str, rundirs: List[str], log=print) -> Dict[str, Any]:
-    """Lambda of the given runs on every frame of the MD in ``mdir`` (only the ones missing or out of date)."""
+def evaluate(mdir: str, rundirs: List[str], log=print, need_codes: bool = False) -> Dict[str, Any]:
+    """Lambda (and the end-state code) of the given runs on every frame of the MD in ``mdir`` (only the ones missing
+    or out of date; with ``need_codes`` also the ones stored without codes)."""
     import tomli
 
     from infretis.classes.system import System
@@ -209,7 +275,8 @@ def evaluate(mdir: str, rundirs: List[str], log=print) -> Dict[str, Any]:
         fr = gen.md_frames(mdir, config["engine"]["class"])
         if not fr or not fr.get("frames"):
             raise ValueError(f"no MD frames in {mdir}")
-        if column(mdir, rd, len(fr["frames"]), config) is None:
+        if column(mdir, rd, len(fr["frames"]), config) is None or (
+                need_codes and codes(mdir, rd, len(fr["frames"]), config) is None):
             todo.append((rd, config, fr))
     if not todo:
         return {"computed": []}
@@ -223,6 +290,13 @@ def evaluate(mdir: str, rundirs: List[str], log=print) -> Dict[str, Any]:
         names.append(os.path.basename(rd))
     engine = make_engine(todo[0][0], todo[0][1])   # reads the frames; its own order parameter is not used
     out = np.full((len(ops), n), np.nan)
+    code = np.full((len(ops), n), np.nan)
+
+    def put(j: int, k: int, vals) -> None:
+        out[j, k] = float(vals[0])
+        if len(vals) > 1:
+            code[j, k] = float(vals[1])
+
     try:
         oxdna = bool(getattr(engine, "oxdna", False))
         if config["engine"]["class"] == "lammps":
@@ -240,7 +314,7 @@ def evaluate(mdir: str, rundirs: List[str], log=print) -> Dict[str, Any]:
                         system.quat, system.angmom = extra[:, :4], extra[:, 4:7]
                     for j, op in enumerate(ops):
                         try:
-                            out[j, k] = float(op.calculate(system)[0])
+                            put(j, k, op.calculate(system))
                         except Exception:  # pylint: disable=broad-except
                             pass
                     k += 1
@@ -258,7 +332,7 @@ def evaluate(mdir: str, rundirs: List[str], log=print) -> Dict[str, Any]:
                 for j, op in enumerate(ops):
                     engine.order_function = op
                     try:
-                        out[j, k] = float(engine.calculate_order(system)[0])
+                        put(j, k, engine.calculate_order(system))
                     except Exception:  # pylint: disable=broad-except
                         pass
     finally:
@@ -266,7 +340,7 @@ def evaluate(mdir: str, rundirs: List[str], log=print) -> Dict[str, Any]:
 
         shutil.rmtree(engine.exe_dir, ignore_errors=True)
         os.chdir(cwd)
-    save(mdir, n, {nm: (sig, out[j]) for j, (nm, sig) in enumerate(zip(names, sigs))})
+    save(mdir, n, {nm: (sig, out[j], code[j]) for j, (nm, sig) in enumerate(zip(names, sigs))})
     return {"computed": names, "n": n}
 
 
