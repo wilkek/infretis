@@ -191,6 +191,25 @@ def _op(t: Dict[str, Any]) -> Dict[str, Any]:
     return op if isinstance(op, dict) else {}
 
 
+def _op_full(system: Dict[str, Any], t: Dict[str, Any]) -> Dict[str, Any]:
+    """The arrow's order parameter with the settings a run gets: an own module's section completed as Generate does
+    (end states and whatever the class's ``designer_kwargs`` adds from the start structure, e.g. the atoms it follows).
+    Unchanged when that fails (no structure, a broken module)."""
+    op = _op(t)
+    if op.get("kind") != "custom" or not isinstance(op.get("section"), dict):
+        return op
+    try:
+        from infretis.tools.designer import generate as gen
+        from infretis.tools.designer import own_op
+
+        spec = {"from": t.get("from"), "targets": list(t.get("targets") or ([t["to"]] if t.get("to") else [])),
+                "op": op, "t": t}
+        files = own_op.complete(system, spec, gen.custom_op_files(op))
+        return dict(op, section=files["section"])
+    except Exception:  # pylint: disable=broad-except
+        return op
+
+
 # ---------- the atoms of an order parameter
 
 def op_groups(op: Dict[str, Any], natoms: int) -> List[Dict[str, Any]]:
@@ -317,7 +336,7 @@ def centre(system: Dict[str, Any], t: Dict[str, Any], structs: Dict[str, Dict[st
         return {}
     pos_a, box, el = np.asarray(sa["pos"], float), sa["pbox"], sa["names"]
     n = len(pos_a)
-    groups = op_groups(_op(t), n)
+    groups = op_groups(_op_full(system, t), n)
     cut = _nn_cutoff(pos_a, box)
     # atom-by-atom comparison with the end states
     disp, tb, match = np.zeros(n), None, False
@@ -332,9 +351,14 @@ def centre(system: Dict[str, Any], t: Dict[str, Any], structs: Dict[str, Dict[st
     sections = [g for g in groups if g["role"] == "section"]
     section = None
     if sections:
-        # the element the order parameter follows: the one its label names (e.g. "d_min of Br"), else the largest
+        # the element the order parameter follows: the one its label names first (e.g. "d_min of Br", "Br_i flip:
+        # dimer angle about Pb-Pb" follows Br), else the largest
         label = str(_op(t).get("label") or "")
-        named = [g for g in sections if re.search(r"\b" + re.escape(el[g["atoms"][0]]) + r"\b", label)]
+
+        def named_at(g):
+            m = re.search(r"(?<![A-Za-z])" + re.escape(el[g["atoms"][0]]) + r"(?![a-z])", label)
+            return m.start() if m else None
+        named = sorted((g for g in sections if named_at(g) is not None), key=named_at)
         section = (named or sorted(sections, key=lambda g: -len(g["atoms"])))[0]
     small = [g for g in groups if g["role"] in ("op", "mover", "site_a", "site_b", "partners") and len(g["atoms"]) <= 8]
     follow = {el[a] for a in section["atoms"]} if section else set()
@@ -619,7 +643,8 @@ def preview(system: Dict[str, Any], raw: Dict[str, Any], state: Optional[str] = 
         if not res["groups"]["atoms"] and small:
             res["groups"]["atoms"] = ok(small[0]["atoms"])
         res["op_label"] = _op(t).get("label", "")
-        res["op_groups"] = [{"label": g["label"], "atoms": compress([i + 1 for i in g["atoms"]])} for g in c.get("groups", [])]
+        res["op_groups"] = [{"label": g["label"], "atoms": compress([i + 1 for i in g["atoms"]])}
+                            for g in (c.get("groups") or op_groups(_op_full(system, t), n))]
         if res["groups"]["atoms"] and res["groups"]["b"]:
             m, site = res["groups"]["atoms"], res["groups"]["b"]
             cs_ = _unwrap(pos[site], box).mean(0)

@@ -177,3 +177,34 @@ def test_velocity_preview_takes_the_last_md_frame(tmp_path):
     assert "dir" in styles and None in styles                        # direction and the velocity arrow of Br 65
     assert r["value"] == pytest.approx(cvlib._module().make_cv(dict(cvlib.normalize(dict(s, cvs=[cv]))[0]))(   # noqa: SLF001
         np.asarray(r["pos"]), np.array([12.0, 12.0, 12.0]), vel))
+
+
+OWN_OP = """
+from infretis.classes.orderparameter import OrderParameter
+
+
+class HopOP(OrderParameter):
+    END_STATES = ["A", "B"]
+
+    def __init__(self, pb, pb_first, pb_last, br_first, br_last, end_states=None, start=None):
+        super().__init__(description="hop")
+
+    @classmethod
+    def designer_kwargs(cls, structure, kwargs):
+        return dict(kwargs, pb=[0, 16], pb_first=0, pb_last=63, br_first=64, br_last=64)
+
+    def calculate(self, system):
+        return [0.0, 0.0]
+"""
+
+
+def test_preview_of_an_own_op_shows_the_atoms_designer_kwargs_adds():
+    """An own order parameter whose atoms come from designer_kwargs (as Generate fills them in): the structure view
+    marks them, the element the label names first is the one that moves (Br_i, not the Pb-Pb of the site)."""
+    sysd = _system()
+    sysd["transitions"][0]["op"] = {"kind": "custom", "label": "Br_i flip: angle about Pb-Pb",
+                                    "section": {"class": "HopOP", "module": "op_hop.py"}, "source": OWN_OP}
+    r = cs.preview(sysd, {"kind": "op", "transition": "t"}, "A")
+    assert r["error"] is None
+    assert r["groups"]["atoms"] == [64] and r["groups"]["b"] == [0, 16]
+    assert any(g["label"].startswith("pb") for g in r["op_groups"])
