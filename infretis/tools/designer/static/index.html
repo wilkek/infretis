@@ -5168,8 +5168,15 @@ function newProject(name, folder) {
   playMotif("generate"); log("new project " + name + " in " + $("#workdir").value + ": pick the engine, draw the states and arrows (saved there by itself)", "ok");
   commitProjectName(true);
 }
+// Home opens once, however often ⌂ or the logo is clicked: a click while it loads or is open does nothing
+let HOME_LOADING = false;
+function homeOpen() { return HOME_LOADING || !!document.querySelector("#overlay .dlg.home"); }
+function goHome() { if (homeOpen()) return; playMotif("home"); showHome(); }
 async function showHome(reason) {
-  let h; try { h = await api("/api/home", {}); } catch (e) { log(e.message, "bad"); return; }
+  if (homeOpen()) return;
+  HOME_LOADING = true;
+  let h; try { h = await api("/api/home", {}); } catch (e) { HOME_LOADING = false; log(e.message, "bad"); return; }
+  HOME_LOADING = false;
   const ov = el("div", { id: "overlay" }), close = () => ov.remove();
   const dlg = el("div", { class: "dlg home", style: "min-width:min(860px, 94vw)" });
   dlg.append(el("div", { class: "row", style: "justify-content:space-between" }, el("h2", {}, "InfRETISsimo"), el("button", { onclick: close, title: "back to the open project" }, "×")));
@@ -5202,8 +5209,8 @@ async function showHome(reason) {
   }
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
-$("#btn-home").onclick = () => { playMotif("home"); showHome(); };
-document.querySelector("header .brand").onclick = () => { playMotif("home"); showHome(); };   // the logo leads home as well
+$("#btn-home").onclick = goHome;
+document.querySelector("header .brand").onclick = goHome;   // the logo leads home as well
 // ⧉ Copy to…: this project into another folder. Written there: its system.json, as autosave writes it (the drawing:
 // states with their structures, arrows, order parameters, interfaces; the RETIS / infinit / SLURM settings; the engine
 // with its files; the toml it was read from), with project colours of its own and not part of a temperature series.
