@@ -932,7 +932,54 @@ def api_apply_settings_temperatures(body: Dict[str, Any], default_workdir: str) 
             "changed": sum(1 for x in out if x["changes"])}
 
 
-RUN_ALL_WHAT = ("md", "retis", "retis+restart", "restart", "stop")
+NETWORK_KEYS = ("states", "transitions", "layout", "cvs")   # the drawing: the same rate network at every temperature
+
+
+def network_into(src: Dict[str, Any], sysd: Dict[str, Any]) -> List[str]:
+    """The rate network of ``src`` (NETWORK_KEYS: states with their structures, arrows with their order parameters,
+    label positions, CV library) into the system ``sysd`` of another temperature, in place. An arrow keeps its own
+    ``probe`` (measured at that temperature) when it is still drawn; the interfaces are placed per temperature
+    from its own state MDs anyway. Returns the changes, one short line each (names of states and arrows)."""
+    import copy
+
+    def names(d):
+        return {s["id"]: s.get("name", s["id"]) for s in d.get("states") or []}
+
+    def arrow(d, t):
+        n = names(d)
+        return f"{n.get(t.get('from'), t.get('from'))} → {'/'.join(n.get(x, x) for x in gen.targets_of(t))}"
+
+    out: List[str] = []
+    old_s, new_s = {s["id"]: s for s in sysd.get("states") or []}, {s["id"]: s for s in src.get("states") or []}
+    out += [f"+ state {new_s[k].get('name', k)}" for k in new_s if k not in old_s]
+    out += [f"− state {old_s[k].get('name', k)}" for k in old_s if k not in new_s]
+    out += [f"state {new_s[k].get('name', k)} changed" + (f" (was {old_s[k].get('name')})" if old_s[k].get("name") != new_s[k].get("name") else "")
+            for k in new_s if k in old_s and old_s[k] != new_s[k]]
+    old_t, new_t = {t["id"]: t for t in sysd.get("transitions") or []}, {t["id"]: t for t in src.get("transitions") or []}
+    strip = lambda t: {k: v for k, v in t.items() if k != "probe"}   # noqa: E731
+    out += [f"+ arrow {arrow(src, new_t[k])}" for k in new_t if k not in old_t]
+    out += [f"− arrow {arrow(sysd, old_t[k])}" for k in old_t if k not in new_t]
+    out += [f"arrow {arrow(src, new_t[k])} changed" for k in new_t if k in old_t and strip(old_t[k]) != strip(new_t[k])]
+    for k in ("layout", "cvs"):
+        if (sysd.get(k) or None) != (src.get(k) or None):
+            out.append(f"{'label positions' if k == 'layout' else 'CV library'} changed")
+    if out:
+        trans = copy.deepcopy(src.get("transitions") or [])
+        for t in trans:
+            if t["id"] in old_t:
+                t["probe"] = copy.deepcopy(old_t[t["id"]].get("probe") or {})
+            else:
+                t["probe"] = {}
+        sysd["states"], sysd["transitions"] = copy.deepcopy(src.get("states") or []), trans
+        for k in ("layout", "cvs"):
+            if src.get(k) is None:
+                sysd.pop(k, None)
+            else:
+                sysd[k] = copy.deepcopy(src[k])
+    return out
+
+
+RUN_ALL_WHAT = ("md", "retis", "retis+restart", "restart", "stop", "generate")
 
 
 def _never_generated(system: Dict[str, Any], workdir: str) -> bool:
@@ -1012,6 +1059,30 @@ def _run_all_member(system: Dict[str, Any], workdir: str, what: str, dry: bool, 
     return res
 
 
+def _generate_member(src: Dict[str, Any], system: Dict[str, Any], workdir: str, here: bool, dry: bool, progress,
+                     label: str) -> Dict[str, Any]:
+    """Generate runs of one temperature with the rate network of the open project ``src`` (network_into: the other
+    temperatures get its states, arrows, order parameters and CVs first, keeping their own temperature, settings and
+    probes), as the Generate button does: missing folders are written, started runs are left as they are."""
+    res: Dict[str, Any] = {"actions": [], "blockers": _generate_blockers(src), "submitted": [], "error": None}
+    if res["blockers"]:
+        return res
+    changes = [] if here else network_into(src, system)
+    if changes:
+        res["actions"].append(f"rate network: {len(changes)} change{'s' if len(changes) != 1 else ''}")
+        res["details"] = changes
+    res["actions"].append("generate")
+    if dry:
+        return res
+    progress(f"{label}: Generate")
+    made = gen.generate(gen.normalize(system), workdir)
+    res["submitted"].append((f"rate network updated ({len(changes)} change{'s' if len(changes) != 1 else ''}), " if changes else "")
+                            + f"generated ({len(made)} folders)")
+    if here:
+        res["system"] = system
+    return res
+
+
 def _stop_member(system: Dict[str, Any], workdir: str, dry: bool, progress, label: str) -> Dict[str, Any]:
     """■ Stop all of one temperature: api_stop_all with its own rules (linked runs by the stop command of their
     linked_runs.toml, linked runs without one left to their own scripts, everything else scancel). Dry: the queued and
@@ -1063,7 +1134,9 @@ def _restart_member(system: Dict[str, Any], workdir: str, dry: bool, progress, l
 def api_run_all_temperatures(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
     """Run MD / Run RETIS / Restart / Stop all in every (selected) temperature of the series of the open project (the ▾
     of those buttons). ``what`` "restart" / "stop": ↻ Restart RETIS (_restart_member) / ■ Stop all (_stop_member) of
-    each temperature, with the rules of the single-project buttons.
+    each temperature, with the rules of the single-project buttons. ``what`` "generate" (▾ of Generate runs): the
+    rate network of the open project into the other temperatures, then Generate in each (_generate_member); the
+    open one comes back with its ``system``.
 
     ``what``: "md" (Generate where never generated, then the MDs that have none), "retis" (that, then the runs not
     started, after the MDs of their states) or "retis+restart" (and Restart what stopped). Everything else is left
@@ -1098,8 +1171,11 @@ def api_run_all_temperatures(body: Dict[str, Any], default_workdir: str, progres
             system = src if here else gen.normalize(TS._load(m["workdir"]))     # pylint: disable=protected-access
             system["workdir"] = m["workdir"]
             one, label = {"stop": _stop_member, "restart": _restart_member}.get(what), f"T = {m['T']:g}"
-            ent.update(one(system, m["workdir"], dry, progress, label) if one
-                       else _run_all_member(system, m["workdir"], what, dry, progress, label))
+            if what == "generate":
+                ent.update(_generate_member(src, system, m["workdir"], here, dry, progress, label))
+            else:
+                ent.update(one(system, m["workdir"], dry, progress, label) if one
+                           else _run_all_member(system, m["workdir"], what, dry, progress, label))
         except Exception as err:  # pylint: disable=broad-except
             ent.update({"actions": ent.get("actions", []), "blockers": ent.get("blockers", []),
                         "submitted": ent.get("submitted", []), "error": str(err).split("\n")[0]})

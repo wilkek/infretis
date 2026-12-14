@@ -228,10 +228,14 @@ def md_temperature(mdir: str, fr: Dict[str, Any], engine: Dict[str, Any]) -> Tup
     if not oxdna and str(settings.get("units", "lj")).lower() != "lj":
         return None, "no temperature: velocities in non-reduced units are not converted"
     from infretis.classes.engines.lammps import read_lammpstrj_full
+    from infretis.classes.packedstore import idx_file_of
 
     mass = float(settings.get("mass", 3.1575 if oxdna else 1.0))
     temps: List[Optional[float]] = []
     natoms: Dict[str, int] = {}
+    in_file: Dict[str, int] = {}
+    for fname, idx in fr["frames"]:
+        in_file[fname] = max(in_file.get(fname, 0), int(idx) + 1)
     for fname, idx in fr["frames"][::every]:
         path = os.path.join(mdir, fname)
         if fname not in natoms:
@@ -239,14 +243,68 @@ def md_temperature(mdir: str, fr: Dict[str, Any], engine: Dict[str, Any]) -> Tup
                 head = [fh.readline() for _ in range(4)]
             natoms[fname] = int(head[3])
         try:
-            _, _, vel, _, _ = read_lammpstrj_full(path, int(idx), natoms[fname])
+            if os.path.isfile(idx_file_of(path)):   # a packed chunk: one seek through its .idx table
+                _, _, vel, _, _ = read_lammpstrj_full(path, int(idx), natoms[fname])
+            else:   # a plain dump: never read it from the top for every frame (an 11 GB MD took hours)
+                vel = _velocities_near(path, int(idx), in_file[fname], natoms[fname])
             temps.append(float(mass * np.sum(vel ** 2) / (3 * vel.shape[0])))
         except Exception:  # pylint: disable=broad-except
             temps.append(None)
     return temps, f"translational kinetic temperature from the velocities (mass {mass:g}, k_B = 1)"
 
 
+def _frame_at(fh: Any, start: int, n_atoms: int) -> Tuple[int, List[bytes]]:
+    """The first frame (``ITEM: TIMESTEP``) at or after byte ``start`` of an open dump: (its byte offset, its lines)."""
+    fh.seek(start)
+    if start:
+        fh.seek(start - 1)
+        if fh.read(1) != b"\n":
+            fh.readline()   # the rest of a line cut by the seek
+    while True:
+        pos = fh.tell()
+        line = fh.readline()
+        if not line:
+            raise IndexError(f"no frame after byte {start}")
+        if line.startswith(b"ITEM: TIMESTEP"):
+            break
+    lines = [line] + [fh.readline() for _ in range(n_atoms + 8)]
+    if not lines[-1]:
+        raise IndexError(f"frame at byte {pos} is incomplete")
+    return pos, lines
+
+
+def _velocities_near(path: str, idx: int, nframes: int, n_atoms: int) -> np.ndarray:
+    """The velocities of frame idx of a plain LAMMPS dump without reading it from the top: a seek to idx / nframes of
+    the file, then the time step of the frame found tells which frame it is (steps go up by the dump interval of the
+    first two frames) and the seek is corrected; a file whose steps are not regular gives the frame next to idx.
+    Atoms sorted by id, columns id type x y z vx vy vz as read_lammpstrj_full."""
+    size = os.path.getsize(path)
+    with open(path, "rb") as fh:
+        _, first = _frame_at(fh, 0, n_atoms)
+        step0 = int(first[1])
+        try:
+            dstep = int(_frame_at(fh, len(b"".join(first)), n_atoms)[1][1]) - step0
+        except IndexError:
+            dstep = 0
+        width = len(b"".join(first))
+        pos, lines = _frame_at(fh, min(int(size * idx / max(nframes, 1)), max(size - width, 0)), n_atoms)
+        for _ in range(12):
+            if dstep <= 0:
+                break
+            here, rem = divmod(int(lines[1]) - step0, dstep)
+            if rem or here == idx:
+                break
+            width = len(b"".join(lines))
+            if 0 < idx - here <= 4:   # a few frames short: walk on
+                pos, lines = _frame_at(fh, pos + width, n_atoms)
+            else:
+                pos, lines = _frame_at(fh, max(0, pos + (idx - here) * width - width // 2), n_atoms)
+    data = np.loadtxt([x.decode() for x in lines[9:]], ndmin=2)
+    return data[np.argsort(data[:, 0]), 5:8]
+
+
 _TEMP_CACHE: Dict[Any, Tuple[Optional[List[float]], str]] = {}
+_TEMP_LOCKS: Dict[str, Any] = {}   # one computation per MD folder at a time: open pages that ask again wait for it
 
 
 def cached_md_temperature(mdir: str, fr: Dict[str, Any], engine: Dict[str, Any]) -> Tuple[Optional[List[float]], str]:
@@ -256,11 +314,15 @@ def cached_md_temperature(mdir: str, fr: Dict[str, Any], engine: Dict[str, Any])
     key = (os.path.abspath(mdir), int(fr.get("n") or 0),
            tuple((os.path.getmtime(f), os.path.getsize(f)) if os.path.isfile(f) else None for f in files),
            json.dumps(engine.get("settings") or {}, sort_keys=True, default=str))
-    if key not in _TEMP_CACHE:
-        if len(_TEMP_CACHE) > 64:
-            _TEMP_CACHE.clear()
-        _TEMP_CACHE[key] = md_temperature(mdir, fr, engine)
-    return _TEMP_CACHE[key]
+    import threading
+
+    lock = _TEMP_LOCKS.setdefault(key[0], threading.Lock())
+    with lock:
+        if key not in _TEMP_CACHE:
+            if len(_TEMP_CACHE) > 64:
+                _TEMP_CACHE.clear()
+            _TEMP_CACHE[key] = md_temperature(mdir, fr, engine)
+        return _TEMP_CACHE[key]
 
 
 def md_page(system: Dict[str, Any], workdir: str, state_id: str) -> Dict[str, Any]:

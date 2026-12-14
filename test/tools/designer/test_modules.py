@@ -1014,3 +1014,43 @@ def test_codepin_unpin_at_submit(tmp_path):
     assert text == "#!/bin/bash\nsource env.sh\n" + live + "\nexport OMP_NUM_THREADS=1\n"
     assert "switched from the frozen copy infretis-aa_inftools-bb" in (tmp_path / "adjustments.log").read_text()
     assert C.unpin_file(str(script), live) is None          # nothing pinned any more
+
+
+def test_generate_in_all_temperatures_takes_the_rate_network(tmp_path):
+    """▾ Generate runs in all temperatures: the drawing of the open project into every member (each keeps its
+    temperature, settings and the probes of its arrows), then Generate in each; a dry run writes nothing."""
+    import copy
+    import json
+
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+
+    base, cold, warm = _runall_series(tmp_path)
+    m = TS._load(cold)
+    m["settings"]["workers"] = 4
+    m["transitions"][0]["probe"] = {"note": {"measured_at": 0.8}}
+    with open(os.path.join(cold, "system.json"), "w", encoding="utf-8") as fh:
+        json.dump(m, fh)
+    src = TS._load(base)                                       # the open project: a third state, an arrow less, CVs
+    src["states"].append({**copy.deepcopy(src["states"][1]), "id": "s3", "name": "other", "x": 2})
+    src["states"][1]["name"] = "unbound"
+    src["transitions"] = [src["transitions"][0]]
+    src["cvs"] = [{"name": "d12", "kind": "distance", "atoms": "1 2"}]
+    plan = S.api_run_all_temperatures({"system": src, "what": "generate", "dry": True}, base)
+    by_T = {x["T"]: x for x in plan["members"]}
+    assert by_T[1.0]["actions"] == ["generate"]                                   # the open one: as it is
+    assert by_T[0.8]["actions"] == ["rate network: 4 changes", "generate"]
+    assert set(by_T[0.8]["details"]) == {"+ state other", "state unbound changed (was free)", "− arrow free → bound",
+                                         "CV library changed"}                   # bound → unbound: only its probe differs
+    assert len(TS._load(cold)["states"]) == 2 and not os.path.isdir(os.path.join(warm, "transitions"))   # dry: nothing
+    r = S.api_run_all_temperatures({"system": src, "what": "generate", "members": [base, cold]}, base)
+    assert [x["T"] for x in r["members"]] == [0.8, 1.0] and [x["error"] for x in r["members"]] == [None, None]
+    c = TS._load(cold)
+    assert [s["name"] for s in c["states"]] == ["bound", "unbound", "other"] and len(c["transitions"]) == 1
+    assert c["transitions"][0]["probe"] == {"note": {"measured_at": 0.8}} and c["settings"]["workers"] == 4 and c["cvs"] == src["cvs"]
+    assert c["engine"]["settings"]["temperature"] == 0.8 and c["temperature_of"]
+    assert os.path.isfile(os.path.join(cold, "transitions", "bound_to_unbound", "infretis.toml"))
+    assert next(x for x in r["members"] if x["open"])["system"]["cvs"] == src["cvs"]
+    assert len(TS._load(warm)["states"]) == 2                                     # not selected: untouched
+    again = S.api_run_all_temperatures({"system": src, "what": "generate", "dry": True, "members": [cold]}, base)
+    assert again["members"][0]["actions"] == ["generate"]                          # nothing left to copy

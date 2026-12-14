@@ -670,6 +670,7 @@
       <button data-mode="settings">Regenerate runs: apply the current settings (keep paths and progress)</button>
       <button data-mode="anew">Regenerate runs from scratch (old folders to transitions_failed/)</button>
       <button data-mode="md">Regenerate MD (done MDs to md_old/; Run MD runs them again)</button>
+      <button data-what="generate" id="gen-all-temps" hidden>Generate runs in all temperatures (this rate network into each first)</button>
     </div></span>
   <span class="split runall" id="split-md"><button id="btn-md" title="sbatch the MD of every state that has none yet (md/<state>/md.sh); green when every state has its MD">Run MD</button><button id="btn-md-all" class="tall" title="Run MD in every temperature of the series">▾</button>
     <div id="md-all-menu" class="menu runmenu" hidden><button data-what="md">Run MD in all temperatures (Generate where never generated)</button></div></span>
@@ -2438,7 +2439,7 @@ function placeMenu(m, btn) {
 $("#btn-regen").onclick = (ev) => { ev.stopPropagation(); const m = $("#regen-menu"); m.hidden = !m.hidden; if (!m.hidden) placeMenu(m, $("#btn-regen")); };
 window.addEventListener("resize", () => { const m = $("#regen-menu"); if (m) m.hidden = true; });
 document.addEventListener("click", () => { const m = $("#regen-menu"); if (m) m.hidden = true; });
-document.querySelectorAll("#regen-menu button").forEach(b => b.onclick = (ev) => { ev.stopPropagation(); $("#regen-menu").hidden = true; regenerateDialog(b.dataset.mode); });
+document.querySelectorAll("#regen-menu button").forEach(b => b.onclick = (ev) => { ev.stopPropagation(); $("#regen-menu").hidden = true; if (b.dataset.what) runAllTemps(b.dataset.what); else regenerateDialog(b.dataset.mode); });
 async function regenerateDialog(mode) {
   if (!needName()) return; sync(); busy(true, "checking what Regenerate would change");
   let plan; try { plan = await api("/api/regenerate", { system: sys, mode, dry: true }); } catch (e) { log(e.message, "bad"); busy(false); return; }
@@ -3094,13 +3095,15 @@ function renderTempSel() {
   const st = $("#settings-temps");   // the end of the settings panel: only in a series
   if (st) { st.innerHTML = ""; if (ms.length > 1) st.append(el("button", { style: "margin-top:8px", title: "write the RETIS settings and the engine of this project into the other " + (ms.length - 1) + " temperature(s) of the series (each keeps its temperature); shows what changes first", onclick: () => applySettingsToTemps() }, "Apply settings to all temperatures")); }
   ["#btn-md-all", "#btn-retis-all", "#btn-restart-all", "#btn-stopall-all"].forEach(q => { const b = $(q); if (b) b.classList.toggle("off", ms.length < 2); });   // the ▾ only in a series
+  const ga = $("#gen-all-temps"); if (ga) ga.hidden = ms.length < 2;
 }
 // ▾ of Run MD / Run RETIS / Restart / Stop all (in a series): the same for every selected temperature (server: api_run_all_temperatures);
 // a plan first, shown in the temperature selection dialog, then the run as a background job, then the report
 const RUN_ALL_LABEL = { md: "Run MD in all temperatures", retis: "Run RETIS in all temperatures", "retis+restart": "Run RETIS in all temperatures and restart what stopped",
-  restart: "Restart in all temperatures", stop: "Stop all in all temperatures" };
-const RUN_ALL_VERB = { restart: "Restart in", stop: "Stop jobs in" };
+  restart: "Restart in all temperatures", stop: "Stop all in all temperatures", generate: "Generate runs in all temperatures" };
+const RUN_ALL_VERB = { restart: "Restart in", stop: "Stop jobs in", generate: "Generate in" };
 function runAllNote(what) {
+  if (what === "generate") return "The rate network of this project (states, structures, arrows, order parameters, CVs, label positions) goes into each selected temperature first; each keeps its temperature, settings, engine, colours and the probes of its arrows. Then Generate runs as its button: missing MD and run folders are written, runs that have started are left as they are (Regenerate for those). Interfaces are placed per temperature from its own state MDs when a run starts.";
   if (what === "stop") return "■ Stop all of each temperature: its queued and running jobs (state MDs and runs) are cancelled; linked runs with the stop command of their linked_runs.toml, linked runs without one are left to their own scripts. Runs resume from their last saved move with Restart or Run RETIS.";
   if (what === "restart") return "↻ Restart RETIS of each temperature: runs with a restart.toml resume where they stopped, state MDs that stopped early continue from their last frame, failed jobs are marked as inspected. Queued, running, finished and converged runs and runs that never started are left alone.";
   return "Each temperature as its own buttons would do: Generate only where it was never generated, then the state MDs that have none" + (what === "md" ? "" : ", then the runs that have not started (after the MD of their states)") + (what === "retis+restart" ? ", then Restart what stopped" : "") + ". Queued, running, finished and converged jobs are left alone.";
@@ -3140,7 +3143,7 @@ async function runAllTemps(what) {
   busy(false);
   const rows = plan.members.map(m => { const n = m.actions.length, has = n > 0, blocked = !!m.error || (what !== "stop" && m.blockers.length > 0 && !has);
     const summary = what === "stop" ? n + " job" + (n === 1 ? "" : "s") + " to stop" : n + " to resume";
-    return { m, enabled: has && !m.error, checked: has && !blocked, details: one ? m.actions : [],
+    return { m, enabled: has && !m.error, checked: has && !blocked, details: one ? m.actions : (m.details || []),
       text: m.error ? "error: " + m.error : blocked ? "blocked: " + m.blockers.join("; ") : (has ? (one ? summary : m.actions.join(", ")) : "nothing to do") + (m.blockers.length ? " (" + held + ": " + m.blockers.join("; ") + ")" : ""),
       cls: blocked ? "bad" : has ? "" : "hint" }; });
   const chosen = await tempSelectDialog({ title: label + "?", rows, verb: RUN_ALL_VERB[what] || "Run in", note: runAllNote(what) });
@@ -3148,6 +3151,8 @@ async function runAllTemps(what) {
   let r; busy(true, label);
   try { r = await runJob("/api/run_all_temperatures", { system: sys, what, dry: false, members: chosen }, label); } catch (e) { busy(false); log(label + ": " + e.message.split("\n")[0], "bad"); return; }
   busy(false);
+  const mine = r.members.find(m => m.open && m.system);   // Generate in the open one: as the Generate button, the page takes the written system
+  if (mine) { sys = mine.system; resetUndo(); markSaved(sys.workdir || $("#workdir").value); renderInspector(); }
   log(label + ":\n" + r.members.map(m => "T = " + m.T + ": " + (m.error ? "ERROR " + m.error : (m.submitted.length ? m.submitted.join("; ") : what === "stop" ? "nothing stopped" : "nothing submitted") + (m.blockers.length ? " — " + held + ": " + m.blockers.join("; ") : ""))).join("\n"), r.members.some(m => m.error) ? "bad" : "ok");
   await refreshAll();
 }
