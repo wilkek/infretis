@@ -458,10 +458,35 @@
   nav#steps .pgroup.folded { cursor:pointer; padding-right:0; }
   nav#steps .pgroup.folded .plabel { border-right:none; padding-right:4px; }
   nav#steps .pgroup.folded:hover { border-color:var(--accent); }
-  nav#steps .pgroup .fold { font-size:11px; color:var(--muted); padding:0 9px 0 2px; white-space:nowrap; font-variant-numeric:tabular-nums; }
-  nav#steps .pgroup .fold.done { color:var(--ok); font-weight:700; }
-  nav#steps .pgroup .fold.current { color:var(--accent); font-weight:700; }
-  nav#steps .pgroup.folded:has(.fold.current) { border-color:var(--accent); }
+  nav#steps .pgroup .pfold { font-size:11px; color:var(--muted); padding:0 9px 0 2px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  nav#steps .pgroup .pfold.done { color:var(--ok); font-weight:700; }
+  nav#steps .pgroup .pfold.current { color:var(--accent); font-weight:700; }
+  nav#steps .pgroup.folded.next { border-color:var(--accent); }
+  /* centred content: label, badge and steps share one height and sit in the middle of their frame */
+  nav#steps .pgroup { min-height:32px; box-sizing:border-box; }
+  nav#steps .pgroup .plabel { justify-content:center; line-height:1; }
+  nav#steps .pgroup.folded { padding:0; }
+  nav#steps .pgroup.folded .plabel { padding:0 6px 0 12px; }
+  nav#steps .pgroup.folded.bare .plabel { padding:0 12px; }
+  nav#steps .pgroup .pfold { display:inline-flex; align-items:center; justify-content:center; align-self:stretch; min-width:18px; padding:0 12px 0 0; line-height:1; }
+  nav#steps .psteps { display:flex; align-items:center; align-self:stretch; overflow:hidden; white-space:nowrap; }
+  nav#steps .psteps .chev { display:inline-flex; align-items:center; }
+  nav#steps .psteps .step { display:inline-flex; align-items:center; line-height:1; }
+  nav#steps .psteps .step .n { line-height:1; }
+  nav#steps .psteps.opening { animation:pstepsOpen .3s cubic-bezier(.2,.7,.3,1) both; }
+  nav#steps .psteps.closing { animation:pstepsClose .24s ease-in both; pointer-events:none; }
+  nav#steps .pfold.appear { animation:foldIn .3s ease-out .12s both; }
+  @keyframes pstepsOpen { from { max-width:0; opacity:0; } to { max-width:var(--w, 900px); opacity:1; } }
+  @keyframes pstepsClose { from { max-width:var(--w, 900px); opacity:1; } to { max-width:0; opacity:0; } }
+  @keyframes foldIn { from { opacity:0; transform:scale(.6); } }
+  @media (prefers-reduced-motion: reduce) { nav#steps .psteps.opening, nav#steps .pfold.appear { animation:none; } nav#steps .psteps.closing { display:none; } }
+  /* the next step: fixed width, » for the whole text */
+  nav#steps .todo-text { flex:0 0 380px; max-width:380px; display:flex; align-items:center; gap:6px; margin-left:auto; overflow:hidden; }
+  nav#steps .todo-text .todo-line { flex:1 1 auto; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  nav#steps .todo-more { flex:none; border:none; background:none; padding:0 2px; font-size:15px; line-height:1; color:inherit; cursor:pointer; opacity:.75; }
+  nav#steps .todo-more:hover, nav#steps .todo-more:focus-visible { opacity:1; }
+  .todo-pop { position:fixed; z-index:60; background:var(--panel); color:var(--ink); border:1px solid var(--line); border-radius:10px; padding:10px 14px; font-size:13px; line-height:1.45; box-shadow:0 8px 24px rgba(15,23,42,.18); animation:foldIn .15s ease-out both; }
+  .todo-pop.pinned { border-color:var(--accent); }
   nav#steps .chev { color:#94a3b8; font-size:14px; padding:0 1px; }
   nav#steps .pgroup .step, nav#steps .pgroup .step.current { align-self:center; padding:4px 8px 4px 6px; border-bottom:none; border-radius:7px; box-shadow:none; background:none; }
   nav#steps .pgroup .step:hover { background:rgba(255,255,255,.7); }
@@ -948,31 +973,59 @@ function progress() {
     { name: "CV analysis", done: false, todo: "CV analysis page: predictive power of the order-data columns per run (cv-profet); the CV library and the CV free energy are still being built (roadmap steps 4 and 5)" },
   ];
 }
+let STEPS_PAGE = null;   // the page the bar was last drawn for: a change of page animates the groups
 function renderSteps() {
   const nav = $("#steps"), scroll = nav.scrollLeft; nav.innerHTML = "";
+  const prev = STEPS_PAGE, changed = prev !== null && prev !== PAGE; STEPS_PAGE = PAGE;
   const steps = progress(); const cur = steps.findIndex(x => !x.done);
   // the steps grouped by page: Engine ... Generate are steps on one page (the drawing), MD, RETIS and Rates pages of their own
   const groups = [];
   steps.forEach((x, i) => { const p = STEP_PAGE[i]; let g = groups[groups.length - 1]; if (!g || g.page !== p) groups.push(g = { page: p, idx: [] }); g.idx.push(i); });
+  const stepRow = g => {
+    const row = el("span", { class: "psteps" });
+    g.idx.forEach((i, k) => { const x = steps[i]; if (k) row.append(el("span", { class: "chev" }, "›")); row.append(el("div", { class: "step" + (x.done ? " done" : "") + (i === cur ? " current" : ""), title: PAGE_HELP[STEP_PAGE[i]] + "\n" + (x.done ? "done" : "to do: " + x.todo) + ((x.warn || []).length ? "\nnot clearly committed before λ_B: " + x.warn.join(", ") : ""), onclick: () => stepAction(i) }, el("span", { class: "n" }, x.done ? "✓" : String(i + 1)), x.name + ((x.warn || []).length ? " ⚠" : ""))); });
+    return row;
+  };
+  const anim = [];
   groups.forEach(g => {
     const box = el("div", { class: "pgroup" + (g.page === PAGE ? " on" : ""), title: PAGE_HELP[g.page] + (g.idx.length > 1 ? "\nsteps " + (g.idx[0] + 1) + "–" + (g.idx[g.idx.length - 1] + 1) + " are all done on this page" : "") },
       el("span", { class: "plabel", onclick: () => { if (PAGE !== g.page) showPage(g.page); } }, PAGE_NAME[g.page]));
     if (g.page !== PAGE) {
       // folded: only the page name and how far its steps are (the active page shows its steps)
       const nd = g.idx.filter(i => steps[i].done).length, all = nd === g.idx.length, here = g.idx.includes(cur), warn = g.idx.some(i => (steps[i].warn || []).length);
-      box.classList.add("folded"); box.onclick = () => showPage(g.page);
+      box.classList.add("folded"); if (here && !all) box.classList.add("next"); box.onclick = () => showPage(g.page);
       box.title += "\n" + g.idx.map(i => (steps[i].done ? "✓ " : i === cur ? "→ " : "· ") + (i + 1) + " " + steps[i].name).join("\n");
-      box.append(el("span", { class: "fold" + (all ? " done" : here ? " current" : "") }, (all ? "✓" : g.idx.length > 1 ? nd + "/" + g.idx.length : here ? "→" : "·") + (warn ? " ⚠" : "")));
+      if (changed && g.page === prev) { const row = stepRow(g); box.append(row); anim.push([row, "closing"]); }   // the page just left folds up
+      const badge = el("span", { class: "pfold" + (all ? " done" : here ? " current" : "") + (changed && g.page === prev ? " appear" : "") }, (all ? "✓" : g.idx.length > 1 ? nd + "/" + g.idx.length : here ? "→" : "·") + (warn ? " ⚠" : ""));
+      if (badge.textContent === "·") box.classList.add("bare"); else box.append(badge);   // nothing to tell: the name alone, centred
       nav.append(box);
       return;
     }
-    g.idx.forEach((i, k) => { const x = steps[i]; if (k) box.append(el("span", { class: "chev" }, "›")); box.append(el("div", { class: "step" + (x.done ? " done" : "") + (i === cur ? " current" : ""), title: PAGE_HELP[STEP_PAGE[i]] + "\n" + (x.done ? "done" : "to do: " + x.todo) + ((x.warn || []).length ? "\nnot clearly committed before λ_B: " + x.warn.join(", ") : ""), onclick: () => stepAction(i) }, el("span", { class: "n" }, x.done ? "✓" : String(i + 1)), x.name + ((x.warn || []).length ? " ⚠" : ""))); });
+    const row = stepRow(g); box.append(row); if (changed) anim.push([row, "opening"]);
     nav.append(box);
   });
+  // what to do next: a box of fixed width, » shows the whole text (hover; a click keeps it open)
   const todo = cur < 0 ? "all done: the rates are in the scheme and in Status" : "next: " + steps[cur].todo;
-  nav.append(el("div", { class: "todo-text", title: todo }, todo));
+  const more = el("button", { class: "todo-more", type: "button", title: "show the whole text", "aria-label": "show the whole text" }, "»");
+  const tbox = el("div", { class: "todo-text" }, el("span", { class: "todo-line" }, todo), more);
+  more.onmouseenter = () => todoPop(more, todo, false); more.onmouseleave = () => { if (!TODO_POP_PINNED) todoPop(null); };
+  more.onclick = ev => { ev.stopPropagation(); if (TODO_POP_PINNED) { todoPop(null); } else todoPop(more, todo, true); };
+  nav.append(tbox);
+  requestAnimationFrame(() => { const line = tbox.firstChild; more.hidden = !(line.scrollWidth > line.clientWidth + 1); });
+  // the animations run over the measured width of each step row
+  anim.forEach(([row, cls]) => { row.style.setProperty("--w", row.scrollWidth + "px"); row.classList.add(cls); if (cls === "closing") row.addEventListener("animationend", () => row.remove(), { once: true }); });
   nav.scrollLeft = scroll;   // rebuilding the bar must not scroll it back to the start
 }
+let TODO_POP_PINNED = false;
+function todoPop(anchor, text, pin) {
+  let p = document.getElementById("todo-pop");
+  if (!anchor) { if (p) p.remove(); TODO_POP_PINNED = false; return; }
+  if (!p) { p = el("div", { id: "todo-pop", class: "todo-pop", role: "tooltip" }); document.body.append(p); }
+  p.textContent = text; TODO_POP_PINNED = !!pin; p.classList.toggle("pinned", !!pin);
+  const r = anchor.getBoundingClientRect(), w = Math.min(520, window.innerWidth - 16);
+  p.style.width = w + "px"; p.style.left = Math.max(8, Math.min(r.right - w, window.innerWidth - w - 8)) + "px"; p.style.top = (r.bottom + 6) + "px";
+}
+document.addEventListener("click", ev => { if (TODO_POP_PINNED && !ev.target.closest("#todo-pop, .todo-more")) todoPop(null); });
 // the step bar works like the sheets of a workbook: Engine ... Generate share the drawing, MD, RETIS and Rates are pages of their own
 let PAGE = "scheme";
 const STEP_PAGE = ["scheme", "scheme", "scheme", "scheme", "scheme", "md", "retis", "retis", "rates", "cv"];
@@ -1139,11 +1192,14 @@ function arrowPath(a, b, bend, insetA = true, insetB = true) {
 // every arrow head in the colour of its arrow (run state, selection): one marker per colour, made on first use
 function colorArrowHeads(root) {
   const defs = $("#svg defs"), base = document.getElementById("arrow");
-  root.querySelectorAll("path[marker-end]").forEach(p => {
-    const c = getComputedStyle(p).stroke; if (!c || c === "none") return;
+  // read every colour first, then write: a write between two reads makes the browser restyle the whole page
+  // for each arrow (slow dragging)
+  const paths = [...root.querySelectorAll("path[marker-end]")], cols = paths.map(p => getComputedStyle(p).stroke);
+  paths.forEach((p, i) => {
+    const c = cols[i]; if (!c || c === "none") return;
     const id = "ah-" + c.replace(/[^0-9a-zA-Z]/g, "");
     if (!document.getElementById(id)) { const m = base.cloneNode(true); m.id = id; m.querySelector("path").setAttribute("fill", c); defs.append(m); }
-    p.setAttribute("marker-end", "url(#" + id + ")");
+    if (p.getAttribute("marker-end") !== "url(#" + id + ")") p.setAttribute("marker-end", "url(#" + id + ")");
   });
 }
 // a point beside the arc at parameter s, ``off`` px on its outer (bent) side; for a straight line: above it
@@ -1467,13 +1523,15 @@ $("#svg").addEventListener("mousedown", ev => {
   if (ev.target.id !== "svg" || mode !== "lasso" || ev.button !== 0) return;
   const p = svgPoint(ev); lasso = { x0: p.x, y0: p.y, x1: p.x, y1: p.y }; ev.preventDefault();
 });
+let DRAW_RAF = 0;   // a drag redraws at most once per screen frame, not at every mouse event
+function drawSoon() { if (!DRAW_RAF) DRAW_RAF = requestAnimationFrame(() => { DRAW_RAF = 0; draw(); }); }
 $("#svg").addEventListener("mousemove", ev => {
   const p = svgPoint(ev);
   if (drag && drag.label) {
     sys.layout = sys.layout || {}; sys.layout.labels = sys.layout.labels || {};
-    sys.layout.labels[drag.label] = [Math.round(p.x + drag.ox), Math.round(p.y + drag.oy)]; drag.moved = true; draw();
+    sys.layout.labels[drag.label] = [Math.round(p.x + drag.ox), Math.round(p.y + drag.oy)]; drag.moved = true; drawSoon();
   }
-  else if (drag) { drag.items.forEach(it => { it.s.x = p.x + it.ox; it.s.y = p.y + it.oy; }); drag.moved = true; draw(); }
+  else if (drag) { drag.items.forEach(it => { it.s.x = p.x + it.ox; it.s.y = p.y + it.oy; }); drag.moved = true; drawSoon(); }
   else if (lasso) { lasso.x1 = p.x; lasso.y1 = p.y; drawLasso(); }
 });
 window.addEventListener("mouseup", () => {
