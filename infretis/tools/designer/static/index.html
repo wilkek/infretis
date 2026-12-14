@@ -1213,7 +1213,7 @@ function playNote(p) {
 //   home: mi re do over IV – V – I (coming home), generate: an arpeggio that builds up to the full chord,
 //   go (Run MD / Run RETIS / Restart): a pickup that climbs to the fifth over I – V, tidy (repair, old folders
 //   deleted): a pentatonic run down that lands on I, stop: a calm amen cadence (IV – I), insight (analysis done):
-//   a turn up to the octave, converged: the fanfare of a finished lesson, IV – V – I under a run up to the
+//   a turn up to the octave, open (another project): so do mi over I, a step higher per warmer temperature of a series, converged: the fanfare of a finished lesson, IV – V – I under a run up to the
 //   octave, a full chord with a chorus and a sparkling arpeggio above it
 const NOTE = n => 261.63 * 2 ** (n / 12);   // semitones from middle C
 const E8 = 0.12;
@@ -1227,15 +1227,16 @@ const MOTIF = {
   tidy:      [[21, 0, 0.35, 0.045], [19, E8 / 2, 0.35, 0.05], [16, E8, 0.35, 0.05], [14, 1.5 * E8, 0.35, 0.055], [12, 2 * E8, 1.2, 0.075],
               ...chord([-12, -5, 0, 4], 2 * E8, 1.3, 0.022)],
   stop:      [[9, 0, 0.6, 0.055], [7, 2 * E8, 1.3, 0.06], ...chord([-7, -3, 0], 0, 0.7, 0.022), ...chord([-12, -5, 0, 4], 2 * E8, 1.4, 0.022)],
+  open:      [[7, 0, 0.35, 0.06], [12, E8, 0.35, 0.065], [16, 2 * E8, 0.9, 0.075], ...chord([-12, -5, 4], 2 * E8, 1.0, 0.02)],
   insight:   [[16, 0, 0.4, 0.055], [19, E8, 0.4, 0.06], [24, 2 * E8, 1.1, 0.07], ...chord([-12, 4, 7], 0, 1.4, 0.02)],
   converged: [...chord([-7, -3, 0, 5], 0, 0.4, 0.024), [12, 0, 0.3, 0.07], [16, E8 / 2, 0.3, 0.07],
               ...chord([-5, -1, 2, 7], E8, 0.4, 0.024), [19, E8, 0.3, 0.075], [23, 1.5 * E8, 0.3, 0.07],
               [24, 2 * E8, 2.0, 0.1, true], ...chord([-24, -12, -5, 4, 7, 12, 16], 2 * E8, 2.2, 0.026),
               [28, 3 * E8, 0.9, 0.03], [31, 3.5 * E8, 0.9, 0.03], [36, 4 * E8, 1.2, 0.032], [40, 4.5 * E8, 1.4, 0.026]],
 };
-function playMotif(name) {
+function playMotif(name, shift = 0) {
   const m = MOTIF[name]; if (!m || !soundOn()) return;
-  try { m.forEach(([n, at, dur, amp, shine, attack]) => bell(NOTE(n), at, dur, amp, !!shine, attack)); } catch (e) { /* silent */ }
+  try { m.forEach(([n, at, dur, amp, shine, attack]) => bell(NOTE(n + shift), at, dur, amp, !!shine, attack)); } catch (e) { /* silent */ }
 }
 // a run that converges is celebrated once (remembered per project in this browser); the runs converged already
 // when a project is first seen here are taken in silently
@@ -1880,14 +1881,14 @@ $("#files-old").onclick = async () => {
 };
 // a folder double-clicked in the file browser becomes the project: its name is the project name, its parent
 // the place where a new project name makes a sibling folder; system.json in it is loaded, else its toml / engine files are read
-async function openProject(dir) {
+async function openProject(dir, shift = 0) {
   SAVE_DIR = null;   // nothing is saved while the other project is read in
   const name = dir.replace(/\/+$/, "").split("/").pop(); projectParent = dir.replace(/\/+$/, "").split("/").slice(0, -1).join("/") || "/";
   $("#sysname").value = name; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo();
   const r = await api("/api/system?workdir=" + encodeURIComponent(dir));
   if (r.system) { await loadProjectFrom(dir, r); const nm = String(sys.display_name || "").trim() || name; $("#sysname").value = nm; sys.name = nm; autoWorkdir = dir; $("#workdir").value = dir; workdirInfo(); markSaved(dir); }   // the folder names the project, unless it was renamed (display_name)
   else { rollPalette(true); SAVE_DIR = dir; LAST_SAVED = null; log("project folder " + dir + ": everything is saved there by itself", "ok"); await autoRead(dir, false); renderEngineForm(); renderTomlInfo(); renderSteps(); }
-  listFiles(dir); rememberHere();
+  listFiles(dir); rememberHere(); playMotif("open", shift);
 }
 $("#files-refresh").onclick = () => listFiles(filesDir);
 $("#files-use").onclick = () => { if (filesDir) openProject(filesDir); };
@@ -5150,11 +5151,13 @@ async function openRecent(path) {
 }
 // clicking through a temperature series keeps the place: the other temperature opens on the same page, with the same
 // run, state and CV tab as the one before (not where it was left last time)
+function tOf(wd) { const m = ((TEMPS || {}).members || []).find(x => x.workdir === wd); return m ? +m.T : 0; }
 async function openTemp(path) {
   const page = PAGE, run = RETIS_TAB, state = MD_TAB, cv = CV_TAB, pp = PP_RUN;
   busy(true, "opening " + path); REMEMBER_ON = false;
   try {
-    await openProject(path); await refreshAll();
+    const Ts = ((TEMPS || {}).members || []).map(m => m.workdir).slice().sort((a, b) => tOf(a) - tOf(b)), i = Math.max(0, Ts.indexOf(path));
+    await openProject(path, [0, 2, 4, 5, 7, 9, 11, 12][i % 8]); await refreshAll();
     RETIS_TAB = run; MD_TAB = state; CV_TAB = cv; PP_RUN = pp; showPage(page);
   } catch (e) { log(e.message, "bad"); }
   REMEMBER_ON = true; rememberHere(); busy(false);
