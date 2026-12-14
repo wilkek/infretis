@@ -13,6 +13,12 @@ Both also cover the data: a row of infretis_data*.txt whose path is not valid in
 (check_data: first / last order from the packed store's order.txt, interfaces from the file's #intf header)
 loses that weight; a row left without weight is removed (backup <file>.before_repair_<time>).
 
+And the rows a restart makes wrong (check_rows / fix_rows; also done by every start of the run, place_interfaces):
+a run that stops between writing a row and saving restart.toml (a crash, a full disk: the KeyError of
+write_to_pathens until 2026-12-14) repeats that step when it restarts. Rows of paths that restart.toml still lists
+as active were written too early (the row is written again when the path leaves); of a path written more than once
+only the last row counts (the history the run went on with); a row cut off (no line end, too few columns) is removed.
+
 Command line: ``python -m infretis.tools.designer.repair RUN_DIR [--fix]``.
 """
 
@@ -224,6 +230,86 @@ def fix_data(tdir: str, stamp: str) -> List[str]:
     return notes
 
 
+def check_rows(tdir: str) -> List[Dict[str, Any]]:
+    """Rows of infretis_data*.txt that a restart makes wrong: [{file, line, path, problem}] (see the module doc)."""
+    active: set = set()
+    try:
+        with open(os.path.join(tdir, "restart.toml"), "rb") as fh:
+            active = {int(x) for x in (tomli.load(fh).get("current") or {}).get("active") or []}
+    except (OSError, tomli.TOMLDecodeError, ValueError, TypeError):
+        pass
+    rows: List[Dict[str, Any]] = []
+    for name in data_files(tdir):
+        n = 0
+        with open(os.path.join(tdir, name), encoding="utf-8", errors="replace") as fh:
+            for k, line in enumerate(fh):
+                if line.startswith("#intf:"):
+                    n = len([x for x in line.split(":", 1)[1].split(",") if x.strip()])
+                    continue
+                if line.startswith("#") or not line.strip():
+                    continue
+                tok = line.rstrip("\n").split("\t")
+                try:
+                    pn = int(tok[1])
+                except (IndexError, ValueError):
+                    pn = -1
+                rows.append({"file": name, "line": k, "path": pn,
+                             "cut": not line.endswith("\n") or pn < 0 or (n and len(tok) < 4 + 2 * n)})
+    out: List[Dict[str, Any]] = []
+    last: Dict[int, Dict[str, Any]] = {}
+    for r in rows:
+        if r["cut"]:
+            out.append(dict(r, problem="row cut off (a full disk while it was written)"))
+        elif r["path"] in active:
+            out.append(dict(r, problem="its path is still active in restart.toml: written by a step the run did not "
+                                       "save (it is written again when the path leaves)"))
+        else:
+            if r["path"] in last:
+                out.append(dict(last[r["path"]], problem="written again later (a step repeated after a restart): "
+                                                         "only the last row counts"))
+            last[r["path"]] = r
+    for r in out:
+        r.pop("cut", None)
+    return sorted(out, key=lambda r: (data_files(tdir).index(r["file"]), r["line"]))
+
+
+def fix_rows(tdir: str, stamp: str) -> List[str]:
+    """Remove the rows check_rows finds (backup <file>.before_repair_<stamp>). Returns notes for adjustments.log."""
+    found = check_rows(tdir)
+    notes: List[str] = []
+    for name in sorted({r["file"] for r in found}):
+        drop = {r["line"]: r for r in found if r["file"] == name}
+        path = os.path.join(tdir, name)
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+        keep = [line for k, line in enumerate(lines) if k not in drop]
+        backup = f"{path}.before_repair_{stamp}"
+        if not os.path.exists(backup):
+            shutil.copy2(path, backup)
+        tmp = path + ".repair_tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.writelines(keep)
+        os.replace(tmp, path)
+        notes += [f"{name}: row of path {r['path']} (line {k + 1}) removed: {r['problem']}" for k, r in sorted(drop.items())]
+    return notes
+
+
+def fix_rows_at_start(tdir: str, log=print) -> List[str]:
+    """fix_rows when the run (re)starts (place_interfaces, before infinit): noted in adjustments.log."""
+    try:
+        notes = fix_rows(tdir, time.strftime("%Y%m%d_%H%M%S"))
+    except OSError as exc:
+        log(f"repair: the rows of infretis_data could not be checked ({exc})")
+        return []
+    if notes:
+        with open(os.path.join(tdir, "adjustments.log"), "a", encoding="utf-8") as fh:
+            for note in notes:
+                fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + f"  repair (start): {note}\n")
+        for note in notes:
+            log(f"repair: {note}")
+    return notes
+
+
 def check(tdir: str) -> Dict[str, Any]:
     """The broken active paths of a run: [{ensemble, path, problem}] (empty: all fine)."""
     from infretis.core.tis import path_end_problem
@@ -247,6 +333,12 @@ def check(tdir: str) -> Dict[str, Any]:
                                     "which are not active: a restart cannot pick it"})
     msg = (f"{len(problems)} broken active path(s)" if problems else
            f"all {len(paths)} active paths start and end in a state")
+    rows = check_rows(tdir)
+    for r in rows:
+        problems.append({"ensemble": "data", "path": r["path"], "data": True, "rows": True,
+                         "problem": f"{r['file']} line {r['line'] + 1}: {r['problem']} (the repair removes the row)"})
+    if rows:
+        msg += f"; {len(rows)} row(s) of infretis_data written twice or too early (restarts, full disk)"
     data = check_data(tdir)
     for f in data:
         problems.append({"ensemble": f"{'/'.join(f['ensembles'])} data", "path": f["path"], "data": True,
@@ -295,15 +387,18 @@ def repair(tdir: str) -> Dict[str, Any]:
         with open(tmp, "wb") as fh:
             tomli_w.dump(config, fh)
         os.replace(tmp, os.path.join(tdir, "restart.toml"))
-    # rows of infretis_data written by invalid paths (their weight would bias the rates)
+    # rows of infretis_data a restart made wrong, then those written by invalid paths (both would bias the rates)
+    notes += [n + f"; backup <file>.before_repair_{stamp}" for n in fix_rows(tdir, stamp)]
     notes += [n + f"; backup <file>.before_repair_{stamp}" for n in fix_data(tdir, stamp)]
     with open(os.path.join(tdir, "adjustments.log"), "a", encoding="utf-8") as fh:
         for note in notes:
             fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + f"  repair (Check paths): {note}\n")
     after = check(tdir)
     n_paths = sum(1 for p in before["problems"] if not p.get("data"))
-    n_rows = len(before["problems"]) - n_paths
+    n_twice = sum(1 for p in before["problems"] if p.get("rows"))
+    n_rows = len(before["problems"]) - n_paths - n_twice
     done = ([f"{n_paths} broken active path(s) replaced"] if n_paths else []) + \
+           ([f"{n_twice} data row(s) written twice or too early removed"] if n_twice else []) + \
            ([f"{n_rows} data row(s) of invalid paths dropped"] if n_rows else [])
     return {"repaired": before["problems"], "notes": notes, "backup": os.path.basename(backup) if backup else "",
             "remaining": after["problems"], "message": "; ".join(done) + "; " + after["message"]}

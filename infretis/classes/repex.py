@@ -1335,35 +1335,58 @@ class REPEX_state:
         self.ensembles = pensembles
 
 
+def _pathens_row(entry, pn, size):
+    """One row of infretis_data.txt for the archived path ``pn``."""
+    string = ""
+    string += f"\t{pn:3.0f}\t"
+    string += f"{entry['length']:5.0f}" + "\t"
+    string += f"{entry['max_op'][0]:8.5f}" + "\t"
+    frac = []
+    weight = []
+    if len(entry["weights"]) == 1:
+        f0 = entry["frac"][0]
+        w0 = entry["weights"][0]
+        frac.append("----" if f0 == 0.0 else str(f0))
+        weight.append("----" if f0 == 0.0 else str(w0))
+        frac += ["----"] * (size - 2)
+        weight += ["----"] * (size - 2)
+    else:
+        frac.append("----")
+        weight.append("----")
+        for w0, f0 in zip(entry["weights"][:-1], entry["frac"][1:-1]):
+            frac.append("----" if f0 == 0.0 else str(f0))
+            weight.append("----" if f0 == 0.0 else str(w0))
+    return string + "\t".join(frac) + "\t" + "\t".join(weight) + "\t\n"
+
+
 def write_to_pathens(state, pn_archive):
-    """Write data to infretis_data.txt."""
+    """Write data to infretis_data.txt.
+
+    All or nothing, so that a retry after a full disk (DiskSpace.run) writes every row once: the rows are written
+    together, the file is cut back to its old length when that fails (a flush at close can fail after the rows
+    were buffered), and the paths leave traj_data only once their rows are on disk. A path no longer in traj_data
+    (its row written by an earlier try) is skipped with a warning instead of stopping the run (KeyError)."""
     traj_data = state.traj_data
     size = state.n
-
-    with open(state.data_file, "a") as fp:
-        for pn in pn_archive:
-            string = ""
-            string += f"\t{pn:3.0f}\t"
-            string += f"{traj_data[pn]['length']:5.0f}" + "\t"
-            string += f"{traj_data[pn]['max_op'][0]:8.5f}" + "\t"
-            frac = []
-            weight = []
-            if len(traj_data[pn]["weights"]) == 1:
-                f0 = traj_data[pn]["frac"][0]
-                w0 = traj_data[pn]["weights"][0]
-                frac.append("----" if f0 == 0.0 else str(f0))
-                weight.append("----" if f0 == 0.0 else str(w0))
-                frac += ["----"] * (size - 2)
-                weight += ["----"] * (size - 2)
-            else:
-                frac.append("----")
-                weight.append("----")
-                for w0, f0 in zip(
-                    traj_data[pn]["weights"][:-1], traj_data[pn]["frac"][1:-1]
-                ):
-                    frac.append("----" if f0 == 0.0 else str(f0))
-                    weight.append("----" if f0 == 0.0 else str(w0))
-            fp.write(
-                string + "\t".join(frac) + "\t" + "\t".join(weight) + "\t\n"
-            )
-            traj_data.pop(pn)
+    rows = []
+    for pn in pn_archive:
+        if pn not in traj_data:
+            logger.warning("infretis_data: path %s has no data to write (already written?): skipped", pn)
+            continue
+        rows.append(_pathens_row(traj_data[pn], pn, size))
+    if rows:
+        try:
+            old = os.path.getsize(state.data_file)
+        except OSError:
+            old = 0
+        try:
+            with open(state.data_file, "a") as fp:
+                fp.write("".join(rows))
+        except OSError:
+            try:
+                os.truncate(state.data_file, old)
+            except OSError:
+                pass
+            raise
+    for pn in pn_archive:
+        traj_data.pop(pn, None)

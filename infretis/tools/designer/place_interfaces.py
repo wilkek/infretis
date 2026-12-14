@@ -493,6 +493,11 @@ def place(rundir: str, log=print) -> int:
         with open(toml_file, "wb") as fh:
             tomli_w.dump(config, fh)
         log(f"place_interfaces: production round of {prod} steps added after the infinit rounds {rounds}")
+    if os.path.isfile(os.path.join(rundir, "restart.toml")):
+        # rows of infretis_data a stop between a row and restart.toml left behind (written twice or too early)
+        from infretis.tools.designer import repair
+
+        repair.fix_rows_at_start(rundir, log=lambda m: log("place_interfaces: " + m))
     if os.path.isdir(os.path.join(rundir, "load")):
         log(f"place_interfaces: the run has started (load/): interfaces kept; infinit continues at round "
             f"{config['infinit'].get('cstep')} of {len(planned)}")
