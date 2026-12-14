@@ -397,10 +397,11 @@
   .dtcheck > b { display:block; margin-bottom:3px; }
   .dtcheck .dtl { display:flex; gap:7px; margin-top:2px; } .dtcheck .dti { flex:none; width:12px; text-align:center; font-weight:700; }
   .dtcheck .dtl.ok .dti { color:var(--ok); } .dtcheck .dtl.warn .dti { color:var(--warn); } .dtcheck .dtl.bad .dti { color:var(--bad); } .dtcheck .dtl.info { color:var(--muted); }
-  /* the colours of the logo (indigo, violet, pink), the same in both themes (shades that read on white and on the
-     dark page): --logo-1..3 for the name, the clef and the note, --logo-f1..3 for the filled surfaces with white
-     text (Home, the active page); the dark theme takes its accent from the logo as the light one does (end of style) */
-  :root, html[data-theme=dark] { --logo-1:#6366f1; --logo-2:#8b5cf6; --logo-3:#ec4899; --logo-f1:#6366f1; --logo-f2:#8b5cf6; --logo-f3:#ec4899; --logo-glow:99,102,241; }
+  /* the colours of the logo (warm: amber, orange, red), the same in both themes (shades that read on white and on
+     the dark page): --logo-1..3 for the name, the clef and the note, --logo-f1..3 for the filled surfaces with white
+     text (Home, the active page), a bit deeper so the white text stays readable */
+  :root, html[data-theme=dark] { --logo-1:#f59e0b; --logo-2:#ea580c; --logo-3:#dc2626; --logo-f1:#f97316; --logo-f2:#ea580c; --logo-f3:#dc2626; --logo-glow:234,88,12; }
+  #btn-home, nav#steps .pgroup.on .plabel { text-shadow:0 1px 1px rgba(124,45,18,.35); }
   header .brand svg.clef #clefgrad stop:first-child { stop-color:var(--logo-1); } header .brand svg.clef #clefgrad stop:last-child { stop-color:var(--logo-2); }
   header .brand svg.clef circle { fill:var(--logo-2); }
   #tsel { width:150px; display:none; } #tsel.on { display:inline-block; }   /* only in a temperature series */
