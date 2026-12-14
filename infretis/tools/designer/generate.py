@@ -55,6 +55,11 @@ DEFAULTS = {
     "slurm_extra": "",        # uploaded file: extra #SBATCH lines and shell lines (modules, CUDA MPS, ...)
     "env_line": "",
     "run_code": "live",       # live: run.sh uses InfRETISsimo's checkout; frozen: a frozen copy of the committed code (codepin)
+    "reference_structure": "",        # uploaded LAMMPS data file of the defect-free material: NPT cell per state MD
+    "reference_structure_name": "",
+    "reference_npt_steps": "10000 10000 10000",   # NVT, NPT, NPT averaged (MD steps)
+    "reference_barostat": "aniso",    # iso, aniso, tri
+    "reference_pressure": 1.0,        # in the units of the LAMMPS input (real: atm, metal: bar)
     "md_ensemble": "nvt",     # the state MDs: nvt (a thermostat is added when the engine input has none); nve only for special cases
     "keep_frames": "no",      # [output] delete_old = false: every path keeps its frames (CVs can be computed afterwards)
     "zero_momentum": True,
@@ -157,6 +162,14 @@ SETTINGS_HELP = {
                 "furthest that MD gets back towards A; its 20th percentile if it reaches lambda_A, i.e. has a transition "
                 "already), and starts from a frame near lambda_A.",
     "md_time": "SLURM time limit of a state MD job (md.sh).",
+    "reference_structure": "Reference structure (optional, LAMMPS): a data file of the defect-free material. When "
+                           "set, every state MD first runs an NPT of it at the MD's temperature (md/<state>/reference/: "
+                           "minimise, NVT, NPT, NPT averaged) and scales the state's start structure to the averaged "
+                           "box, so that each temperature runs at the force field's own volume (thermal expansion). "
+                           "Uses the force field lines of the engine's LAMMPS input. Applies to MDs generated from now on.",
+    "reference_npt_steps": "MD steps of the reference run: NVT, NPT equilibration, NPT averaged (three numbers).",
+    "reference_barostat": "Barostat of the reference NPT: aniso (each box length on its own, default), iso or tri.",
+    "reference_pressure": "Pressure of the reference NPT in the units of the LAMMPS input (real: atm, metal: bar).",
     "md_skip": "Fraction of every state MD skipped at its start (equilibration) before lambda_A / lambda_B are taken "
                "from it; per state it can be dragged in the MD page of the state.",
     "stop_when_converged": "Stop a run by itself once the relative block error of its rate does not move anymore (yes, "
@@ -253,7 +266,7 @@ MD_TEMPLATE = """#!/bin/bash
 {extra_setup}{code}
 export OMP_NUM_THREADS={threads}
 cd "{mddir}"
-python -m infretis.tools.designer.probe . {conf} {nsteps} probe.json {seed} --keep
+{refcell}python -m infretis.tools.designer.probe . {conf} {nsteps} probe.json {seed} --keep
 """
 
 # trajectory files of an MD put into md/<state>/ by hand, per engine; the
@@ -1502,12 +1515,34 @@ def write_md_dir(system: Dict[str, Any], state_id: str, mdir: str) -> str:
     partition = f"#SBATCH --partition={s['slurm_partition']}\n" if s.get("slurm_partition") else ""
     res = slurm_resources(s, s.get("workers") or DEFAULTS["workers"])
     res.pop("cpus")
+    refline = write_md_reference(system, mdir, config, conf)
     with open(script, "w", encoding="utf-8") as fh:
-        fh.write(MD_TEMPLATE.format(job=slug(state["name"]), partition=partition, time=s.get("md_time") or s["slurm_time"],
+        fh.write(MD_TEMPLATE.format(refcell=refline, job=slug(state["name"]), partition=partition, time=s.get("md_time") or s["slurm_time"],
                                     mem=slurm_mem(s["slurm_mem"]), env=s.get("env_line", ""), code=code_line(s.get("run_code", "")), mddir=os.path.abspath(mdir),
                                     conf=os.path.basename(conf), nsteps=frames, seed=int(s["seed"]), **res))
     os.chmod(script, 0o755)
     return script
+
+
+def write_md_reference(system: Dict[str, Any], mdir: str, config: Dict[str, Any], conf: str) -> str:
+    """The reference NPT of a state MD (setting reference_structure, refcell.py): its folder and the md.sh line
+    that runs it before the MD; "" without a reference structure."""
+    s = {**DEFAULTS, **system.get("settings", {})}
+    if not str(s.get("reference_structure") or "").strip():
+        return ""
+    if system["engine"].get("class") != "lammps":
+        raise ValueError("reference structure: only with the LAMMPS engine so far (Settings)")
+    from infretis.tools.designer import refcell
+
+    inp = os.path.join(mdir, "input")
+    names = [f for f in sorted(os.listdir(inp)) if f.endswith((".input", ".in")) or f.startswith("in.")]
+    if not names:
+        raise ValueError("reference structure: no LAMMPS input in " + inp)
+    with open(os.path.join(inp, "lammps.input" if "lammps.input" in names else names[0]), encoding="utf-8") as fh:
+        text = fh.read()
+    eng = config["engine"]
+    refcell.write_reference_dir(mdir, s, text, float(eng["temperature"]), float(eng["timestep"]), int(s["seed"]))
+    return f"python -m infretis.tools.designer.refcell . {os.path.basename(conf)}\n"
 
 
 def md_status(system: Dict[str, Any], workdir: str) -> Dict[str, Any]:

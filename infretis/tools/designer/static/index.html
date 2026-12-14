@@ -995,6 +995,31 @@ function fieldInput(f, value) {
   if (note) lab.dataset.mdnote = "1", lab._note = () => { note.textContent = f.note(); };
   return lab;
 }
+// reference structure: an uploaded LAMMPS data file of the defect-free material (an NPT cell per state MD, refcell.py)
+function referenceField(label) {
+  const lab = el("label", { class: "f" }); lab.title = SETTINGS_HELP.reference_structure || "";
+  lab.append(label, el("i", { class: "info" }, "ⓘ"));
+  const inp = document.createElement("input"); inp.type = "file";
+  const st = el("span"), clear = el("button", { type: "button" }, "remove");
+  const show = () => {
+    const txt = sys.settings.reference_structure || "", m = txt.match(/^\s*(\d+)\s+atoms\s*$/m);
+    st.textContent = txt ? (sys.settings.reference_structure_name || "reference") + (m ? " (" + m[1] + " atoms)" : "") + ": every state MD starts with its NPT" : "none: the MDs keep the box of their structures";
+    clear.hidden = !txt;
+  };
+  const take = async file => {
+    const txt = await readFile(file);
+    if (!/\batoms\b/.test(txt) || !/xlo\s+xhi/.test(txt)) { log("reference structure: " + file.name + " is not a LAMMPS data file", "bad"); return; }
+    sys.settings.reference_structure = txt; sys.settings.reference_structure_name = file.name; show();
+    log("reference structure: " + file.name + " (applies to the MDs generated from now on)", "ok");
+  };
+  inp.onchange = () => take(inp.files[0]);
+  clear.onclick = ev => { ev.preventDefault(); sys.settings.reference_structure = ""; sys.settings.reference_structure_name = ""; inp.value = ""; show(); };
+  lab.ondragover = ev => { if (ev.dataTransfer && hasDrop(ev.dataTransfer)) { ev.preventDefault(); ev.stopPropagation(); ev.dataTransfer.dropEffect = "copy"; lab.classList.add("dropping"); } };
+  lab.ondragleave = () => lab.classList.remove("dropping");
+  lab.ondrop = async ev => { ev.preventDefault(); ev.stopPropagation(); lab.classList.remove("dropping"); try { const fs = await filesFromDrop(ev.dataTransfer); if (fs.length) await take(fs[0]); } catch (e) { log(e.message, "bad"); } };
+  lab.append(inp, el("div", { class: "row" }, st, clear)); show();
+  return lab;
+}
 // advanced SLURM options: an uploaded text file (#SBATCH lines into the header, other lines before the run)
 function slurmExtraField(label) {
   const lab = el("label", { class: "f" }); lab.title = SETTINGS_HELP.slurm_extra || "";
@@ -1068,12 +1093,13 @@ function renderEngineForm() {
     lab.append(inp, st); files.append(lab);
   });
   const form2 = $("#settings-form"); form2.innerHTML = "";
-  const BASIC = new Set(["workers", "omp_threads", "slurm_cpus", "slurm_gpus", "slurm_extra", "slurm_partition", "slurm_time", "slurm_mem", "env_line", "run_code", "md_steps", "md_time", "md_skip", "md_ensemble", "forbid_other_states", "probe_subcycles", "stop_when_converged"]);
+  const BASIC = new Set(["workers", "omp_threads", "slurm_cpus", "slurm_gpus", "slurm_extra", "slurm_partition", "slurm_time", "slurm_mem", "env_line", "run_code", "md_steps", "md_time", "md_skip", "md_ensemble", "reference_structure", "reference_npt_steps", "reference_barostat", "reference_pressure", "forbid_other_states", "probe_subcycles", "stop_when_converged"]);
   const adv = el("details", { class: "adv" }, el("summary", {}, "Advanced RETIS / infinit settings (path length, infinit rounds, seed, ...)"));
-  const labels = { workers: "Workers", omp_threads: "Threads per worker (OMP)", slurm_cpus: "CPU cores per run", slurm_gpus: "GPUs per job", slurm_extra: "Advanced SLURM options (file)", worker_dir: "Worker folders", keep_frames: "Keep the frames of every path", maxlength: "Max path length (phase points)", steps_per_iter: "infinit steps per iteration (JSON list)", steps: "Production steps", pL: "infinit pL", skip: "infinit skip fraction", md_steps: "State MD length (MD steps)", md_time: "SLURM time of a state MD", md_skip: "Skipped start of every state MD (equilibration; per state on the MD page)", forbid_other_states: "Safeguard: reject paths entering another state", stop_when_converged: "Stop a run once its rate's block error does not move", converge_every: "Convergence check every (minutes)", converge_tol: "Block error counts as stable below this relative change", converge_checks: "Stable checks in a row before the stop", probe_nsteps: "Probe length", probe_subcycles: "MD subcycles (MD steps between recorded frames)", interface_margin: "Provisional interface margin (fraction of A->B, before the MD)", n_jumps: "n_jumps", seed: "Seed", chunk_mib: "Packed chunk size (MiB)", slurm_partition: "SLURM partition", slurm_time: "SLURM time", slurm_mem: "SLURM memory (GB if no unit)", env_line: "Environment line for run.sh (e.g. source env.sh)", run_code: "Code the runs use: live (current code, default) or frozen (copy per commit)", zero_momentum: "Zero total momentum", interface_cap: "interface_cap (optional)", auto_lambda_b: "Move λ_B into B when the paths reaching it are not committed", extra_rounds: "Extra setup rounds while P_cross does not reach λ_B (at most)", converged_tol: "Drop the remaining setup rounds once the interfaces move less than (× spacing)" };
+  const labels = { workers: "Workers", omp_threads: "Threads per worker (OMP)", slurm_cpus: "CPU cores per run", slurm_gpus: "GPUs per job", slurm_extra: "Advanced SLURM options (file)", worker_dir: "Worker folders", keep_frames: "Keep the frames of every path", maxlength: "Max path length (phase points)", steps_per_iter: "infinit steps per iteration (JSON list)", steps: "Production steps", pL: "infinit pL", skip: "infinit skip fraction", md_steps: "State MD length (MD steps)", md_time: "SLURM time of a state MD", md_skip: "Skipped start of every state MD (equilibration; per state on the MD page)", reference_structure: "Reference structure for the cell (defect-free, NPT per state MD)", reference_npt_steps: "Reference NPT steps: NVT NPT averaged", reference_barostat: "Reference NPT barostat", reference_pressure: "Reference NPT pressure (input units)", forbid_other_states: "Safeguard: reject paths entering another state", stop_when_converged: "Stop a run once its rate's block error does not move", converge_every: "Convergence check every (minutes)", converge_tol: "Block error counts as stable below this relative change", converge_checks: "Stable checks in a row before the stop", probe_nsteps: "Probe length", probe_subcycles: "MD subcycles (MD steps between recorded frames)", interface_margin: "Provisional interface margin (fraction of A->B, before the MD)", n_jumps: "n_jumps", seed: "Seed", chunk_mib: "Packed chunk size (MiB)", slurm_partition: "SLURM partition", slurm_time: "SLURM time", slurm_mem: "SLURM memory (GB if no unit)", env_line: "Environment line for run.sh (e.g. source env.sh)", run_code: "Code the runs use: live (current code, default) or frozen (copy per commit)", zero_momentum: "Zero total momentum", interface_cap: "interface_cap (optional)", auto_lambda_b: "Move λ_B into B when the paths reaching it are not committed", extra_rounds: "Extra setup rounds while P_cross does not reach λ_B (at most)", converged_tol: "Drop the remaining setup rounds once the interfaces move less than (× spacing)" };
   Object.entries(labels).forEach(([k, label]) => {
     if (k === "maxlength") return;   // in the engine block, next to the subcycles
     if (k === "slurm_extra") { form2.append(slurmExtraField(label)); return; }
+    if (k === "reference_structure") { form2.append(referenceField(label)); return; }
     const def = DEFAULTS[k];
     let f;
     if (k === "slurm_partition" && PARTITIONS.length) {
@@ -1085,6 +1111,9 @@ function renderEngineForm() {
     else if (k === "md_steps") f = { key: k, label, type: "int", min: 1, placeholder: String(mdDefaultSteps()), default: "", note: () => mdStepsNote() };
     else if (k === "md_skip") f = { key: k, label, type: "select", options: [0, 0.1, 0.2, 0.3, 0.4, 0.5].map(n => ({ value: String(n), label: (100 * n).toFixed(0) + " % of the frames" })), default: String(def ?? 0.2) };
     else if (k === "md_ensemble") f = { key: k, label, type: "select", options: [{ value: "nvt", label: "NVT (default): a thermostat when the engine input has none" }, { value: "nve", label: "NVE: the input as it is (special cases, e.g. nonadiabatic; does not hold T)" }, { value: "npt", label: "NPT (not yet)", disabled: true }], default: String(def ?? "nvt") };
+    else if (k === "reference_barostat") f = { key: k, label, type: "select", options: [{ value: "aniso", label: "aniso (default): each box length on its own" }, { value: "iso", label: "iso: one scale for the box" }, { value: "tri", label: "tri: with tilts" }], default: String(def ?? "aniso") };
+    else if (k === "reference_npt_steps") f = { key: k, label, type: "text", placeholder: String(def), default: "" };
+    else if (k === "reference_pressure") f = { key: k, label, type: "text", placeholder: String(def), default: "" };
     else if (k === "stop_when_converged") f = { key: k, label, type: "select", options: [{ value: "yes", label: "yes (default)" }, { value: "no", label: "no: run all rounds" }], default: String(def ?? "yes") };
     else if (k === "converge_checks") f = { key: k, label, type: "int", min: 1, placeholder: String(def), default: "" };
     else if (k === "forbid_other_states") f = { key: k, label, type: "select", options: [{ value: "yes", label: "yes (default)" }, { value: "no", label: "no" }], default: String(def ?? "yes") };
