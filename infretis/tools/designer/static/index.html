@@ -455,6 +455,13 @@
   nav#steps .plabel { align-self:stretch; display:flex; align-items:center; padding:0 10px; margin-right:2px; border-right:1px solid var(--line); font-size:10.5px; font-weight:700; letter-spacing:.07em; text-transform:uppercase; color:var(--muted); cursor:pointer; white-space:nowrap; border-radius:10px 0 0 10px; }
   nav#steps .pgroup.on .plabel { color:var(--accent); border-right-color:#c7d2fe; }
   nav#steps .plabel:hover { color:var(--accent); }
+  nav#steps .pgroup.folded { cursor:pointer; padding-right:0; }
+  nav#steps .pgroup.folded .plabel { border-right:none; padding-right:4px; }
+  nav#steps .pgroup.folded:hover { border-color:var(--accent); }
+  nav#steps .pgroup .fold { font-size:11px; color:var(--muted); padding:0 9px 0 2px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  nav#steps .pgroup .fold.done { color:var(--ok); font-weight:700; }
+  nav#steps .pgroup .fold.current { color:var(--accent); font-weight:700; }
+  nav#steps .pgroup.folded:has(.fold.current) { border-color:var(--accent); }
   nav#steps .chev { color:#94a3b8; font-size:14px; padding:0 1px; }
   nav#steps .pgroup .step, nav#steps .pgroup .step.current { align-self:center; padding:4px 8px 4px 6px; border-bottom:none; border-radius:7px; box-shadow:none; background:none; }
   nav#steps .pgroup .step:hover { background:rgba(255,255,255,.7); }
@@ -950,6 +957,15 @@ function renderSteps() {
   groups.forEach(g => {
     const box = el("div", { class: "pgroup" + (g.page === PAGE ? " on" : ""), title: PAGE_HELP[g.page] + (g.idx.length > 1 ? "\nsteps " + (g.idx[0] + 1) + "–" + (g.idx[g.idx.length - 1] + 1) + " are all done on this page" : "") },
       el("span", { class: "plabel", onclick: () => { if (PAGE !== g.page) showPage(g.page); } }, PAGE_NAME[g.page]));
+    if (g.page !== PAGE) {
+      // folded: only the page name and how far its steps are (the active page shows its steps)
+      const nd = g.idx.filter(i => steps[i].done).length, all = nd === g.idx.length, here = g.idx.includes(cur), warn = g.idx.some(i => (steps[i].warn || []).length);
+      box.classList.add("folded"); box.onclick = () => showPage(g.page);
+      box.title += "\n" + g.idx.map(i => (steps[i].done ? "✓ " : i === cur ? "→ " : "· ") + (i + 1) + " " + steps[i].name).join("\n");
+      box.append(el("span", { class: "fold" + (all ? " done" : here ? " current" : "") }, (all ? "✓" : g.idx.length > 1 ? nd + "/" + g.idx.length : here ? "→" : "·") + (warn ? " ⚠" : "")));
+      nav.append(box);
+      return;
+    }
     g.idx.forEach((i, k) => { const x = steps[i]; if (k) box.append(el("span", { class: "chev" }, "›")); box.append(el("div", { class: "step" + (x.done ? " done" : "") + (i === cur ? " current" : ""), title: PAGE_HELP[STEP_PAGE[i]] + "\n" + (x.done ? "done" : "to do: " + x.todo) + ((x.warn || []).length ? "\nnot clearly committed before λ_B: " + x.warn.join(", ") : ""), onclick: () => stepAction(i) }, el("span", { class: "n" }, x.done ? "✓" : String(i + 1)), x.name + ((x.warn || []).length ? " ⚠" : ""))); });
     nav.append(box);
   });
@@ -1879,7 +1895,8 @@ function renderInspector() {
   const head = box.querySelector("h3");
   const after = node => { if (head) head.after(node); else box.prepend(node); };
   if (selected.type === "state") {
-    const s0 = stateById(selected.id); if (s0 && s0.xyz) box.append(stateViewBox(s0, null));
+    const s0 = stateById(selected.id);
+    if (s0 && s0.xyz) { const v = stateViewBox(s0, null), sf = box.querySelector(".structfield"); if (sf) sf.before(v); else box.append(v); }   // above the structure upload
     const s = s0; if (!s || !stateLocked(s)) return;
     box.querySelectorAll("input, select, textarea").forEach(x => { if (!x.dataset.keep) x.disabled = true; });
     after(el("div", { class: "lockbox" }, "🔒 Locked in: the MD of " + s.name + " has started, so its folder name, structure and deletion are fixed (the runs and the MD use them); the name shown can still be changed above. New states and arrows can still be added. For a changed setup type a new project name: everything is copied into a new folder."));
@@ -1970,17 +1987,30 @@ function stateViewBox(s, tFixed) {
   const foc = el("input", { type: "checkbox", "data-keep": "1" }); foc.checked = STATE_VIEW.focus; foc.onchange = () => { STATE_VIEW.focus = foc.checked; draw2(); };
   const hide = el("button", { "data-keep": "1", onclick: () => { STATE_VIEW.on = false; renderInspector(); } }, "hide");
   if (tsel) tsel.dataset.keep = "1";
-  host.append(el("div", { class: "row" }, tsel, el("label", {}, foc, " focus"), hide));
+  // draw: the arrow's order parameter or a CV of the library (with its vectors)
+  const libCvs = (sys.cvs || []).filter(c => !c.off);
+  const curCv = libCvs.find(c => c.name === STATE_VIEW.cv) || null;
+  const csel = libCvs.length ? sel([{ value: "", label: "order parameter" }].concat(libCvs.map(c => ({ value: c.name, label: "CV " + c.name }))), curCv ? curCv.name : "", x => { STATE_VIEW.cv = x; STATE_VIEW.key = null; renderInspector(); }) : "";
+  if (csel) { csel.dataset.keep = "1"; csel.title = "draw the order parameter of the arrow or a CV of the library (CV analysis page) with its vectors"; }
+  host.append(el("div", { class: "row" }, tsel, csel, el("label", {}, foc, " focus"), hide));
   const cv = el("canvas", { class: "cvcanvas" }), info = el("div", { class: "hint" });
   host.append(cv, info);
   const draw2 = () => { const D = STATE_VIEW.data; if (!D) return; cvDraw(cv, D, STATE_VIEW);
-    info.innerHTML = ""; info.append(el("div", {}, (D.op_label ? "order parameter: " + D.op_label + " · " : "") + D.names.length + " atoms · drag: rotate · right-drag: move · wheel: zoom · click: atom number"));
-    const lg = el("div", { class: "row" }); [["atoms", "moving atoms"], ["b", "site"], ["highlight", "bonds that change"]].forEach(([k, txt]) => { if ((D.groups[k] || []).length) lg.append(el("span", {}, el("span", { class: "dot", style: "background:" + CV_GROUP_COL[k] }), " " + txt + " (" + D.groups[k].map(i => i + 1).slice(0, 8).join(", ") + (D.groups[k].length > 8 ? ", …" : "") + ")")); });
-    info.append(lg); };
-  const key = (sys.workdir || "") + "|" + s.id + "|" + (t ? t.id : "") + "|" + (s.xyz || "").length + "|" + (t && typeof t.op === "string" ? t.op.length : 0);
+    info.innerHTML = "";
+    const what = curCv ? "CV " + curCv.name + (typeof D.value === "number" ? " = " + fmt(D.value) : "") + " · " : D.op_label ? "order parameter: " + D.op_label + " · " : "";
+    info.append(el("div", {}, what + D.names.length + " atoms · drag: rotate · right-drag: move · wheel: zoom · click: atom number"));
+    if (D.error) info.append(el("div", { class: "bad" }, D.error));
+    const groupsTxt = curCv ? [["a", "group a"], ["b", "group b"], ["atoms", "atoms"], ["picked", "picked atom"]] : [["atoms", "moving atoms"], ["b", "site"], ["highlight", "bonds that change"]];
+    const lg = el("div", { class: "row" }); groupsTxt.forEach(([k, txt]) => { if ((D.groups[k] || []).length) lg.append(el("span", {}, el("span", { class: "dot", style: "background:" + CV_GROUP_COL[k] }), " " + txt + " (" + D.groups[k].map(i => i + 1).slice(0, 8).join(", ") + (D.groups[k].length > 8 ? ", …" : "") + ")")); });
+    if ((D.arrows || []).some(a => a.style !== "dir")) lg.append(el("span", {}, el("span", { class: "dot", style: "background:#009E73" }), " velocities"));
+    if ((D.arrows || []).some(a => a.style === "dir")) lg.append(el("span", {}, "⇢ direction the CV projects on"));
+    info.append(lg);
+    if (curCv && D.frame_note) info.append(el("div", { class: "hint" }, D.frame_note));
+    else if (curCv && (CV_KINDS[curCv.kind] || {}).velocity && !D.has_velocities) info.append(el("div", { class: "hint warn" }, D.velocity_note)); };
+  const key = (sys.workdir || "") + "|" + s.id + "|" + (t ? t.id : "") + "|" + (s.xyz || "").length + "|" + (t && typeof t.op === "string" ? t.op.length : 0) + "|" + (curCv ? JSON.stringify(curCv) : "");
   if (STATE_VIEW.key === key && STATE_VIEW.data) setTimeout(draw2, 0);
   else (async () => {
-    try { sync(); STATE_VIEW.data = await api("/api/cv_preview", { system: sys, cv: t ? { kind: "op", transition: t.id } : {}, state: s.id }); STATE_VIEW.key = key; draw2(); }
+    try { sync(); STATE_VIEW.data = await api("/api/cv_preview", { system: sys, cv: curCv ? curCv : t ? { kind: "op", transition: t.id } : {}, state: s.id }); STATE_VIEW.key = key; draw2(); }
     catch (e) { info.textContent = e.message.split("\n")[0]; }
   })();
   return host;
@@ -2016,7 +2046,7 @@ function renderEditor() {
     const info = el("span", {}, s.xyz ? `${s.natoms} atoms` + (s.box ? ", box " + s.box.map(fmt).join(" ") : ", no box") + (s.native && s.native.name ? ", file " + s.native.name : "") : "none");
     file.onchange = async () => { try { await uploadState(s, file); info.textContent = `${s.natoms} atoms (${s.xyz_name})`; log("structure loaded: " + s.xyz_name, "ok"); } catch (e) { log(e.message, "bad"); } draw(); };
     const help = sys.engine.class === "lammps" ? (isOxdna() ? "oxDNA: one dump frame with c_quat/angmom columns or a data file with Ellipsoids" : "xyz, a dump frame or a data file") : "extended xyz (Lattice= or Box: for the periodic box)";
-    box.append(el("label", { class: "f" }, "Structure *", file, info, el("span", {}, help)));
+    box.append(el("label", { class: "f structfield" }, "Structure *", file, info, el("span", {}, help)));
     if (sys.engine.class === "gromacs") {
       const nat = el("input", { type: "file" }); const natInfo = el("span", {}, s.native && s.native.name ? "loaded: " + s.native.name : "required for GROMACS: .g96/.gro of this state");
       nat.onchange = async () => { s.native = { name: nat.files[0].name, content: await readFile(nat) }; natInfo.textContent = "loaded: " + s.native.name; };
@@ -4193,7 +4223,7 @@ function cvViewRender() {
     info.append(el("div", {}, el("b", {}, cv.name + " (" + ((CV_KINDS[cv.kind] || {}).label || cv.kind) + ")"), " in the input frames: " + vs.join(" · ")));
     const bad = D.values.find(v => typeof v.value !== "number"); if (bad) info.append(el("div", { class: "warn" }, bad.value));
   }
-  if (cv && (CV_KINDS[cv.kind] || {}).velocity) info.append(el("div", {}, "velocity CV: green arrows = velocities" + (D.velocity_note ? " (" + D.velocity_note + "; in a run every frame has its own velocities)" : "")));
+  if (cv && (CV_KINDS[cv.kind] || {}).velocity) info.append(el("div", {}, "velocity CV: green arrows = velocities, dashed arrows = the direction it projects on" + (D.frame_note ? " · " + D.frame_note : D.velocity_note ? " (" + D.velocity_note + "; in a run every frame has its own velocities)" : "")));
   info.append(el("div", {}, "drag: rotate · right-drag or Shift+drag: move · wheel: zoom · click an atom: its number into the focused atom field · " + D.names.length + " atoms"));
   const legend = el("div", { class: "row hint" });
   [["atoms", "atoms of the CV"], ["a", "group a"], ["b", "group b"], ["picked", "picked atom"], ["highlight", "shown group"]].forEach(([k, t]) => {
@@ -4284,17 +4314,19 @@ function cvDraw(canvas, D, V) {
     g.beginPath(); g.moveTo(c[0] - s, c[1] - s); g.lineTo(c[0] + s, c[1] + s); g.moveTo(c[0] - s, c[1] + s); g.lineTo(c[0] + s, c[1] - s); g.stroke();
     if (p.label) cvTag(g, c[0], c[1] + 2 * s + 6, p.label, ink, bg);
   });
-  const arrows = D.arrows || [];
-  if (arrows.length) {
-    const vmax = Math.max(...arrows.map(a => Math.hypot(...a.vec))) || 1, L = 1.6 * nn / vmax;
-    arrows.forEach(a => {
-      const p0 = proj(a.from), p1 = proj([0, 1, 2].map(k => a.from[k] + a.vec[k] * L));
-      g.strokeStyle = g.fillStyle = "#009E73"; g.lineWidth = a.style === "mean" ? 3.5 : 2;
-      g.beginPath(); g.moveTo(p0[0], p0[1]); g.lineTo(p1[0], p1[1]); g.stroke();
-      const t = Math.atan2(p1[1] - p0[1], p1[0] - p0[0]), h = a.style === "mean" ? 10 : 7;
-      g.beginPath(); g.moveTo(p1[0], p1[1]); g.lineTo(p1[0] - h * Math.cos(t - 0.4), p1[1] - h * Math.sin(t - 0.4)); g.lineTo(p1[0] - h * Math.cos(t + 0.4), p1[1] - h * Math.sin(t + 0.4)); g.closePath(); g.fill();
-    });
-  }
+  // arrows: velocities (green, scaled together to the longest) and directions of a CV (ink, dashed, own length)
+  const arrows = D.arrows || [], velA = arrows.filter(a => a.style !== "dir");
+  const vmax = Math.max(0, ...velA.map(a => Math.hypot(...a.vec))) || 1, L = 1.6 * nn / vmax;
+  arrows.forEach(a => {
+    const dir = a.style === "dir", f = dir ? 1 : L;
+    const p0 = proj(a.from), p1 = proj([0, 1, 2].map(k => a.from[k] + a.vec[k] * f));
+    g.strokeStyle = g.fillStyle = dir ? ink : "#009E73"; g.lineWidth = a.style === "mean" ? 3.5 : 2;
+    g.setLineDash(dir ? [6, 4] : []);
+    g.beginPath(); g.moveTo(p0[0], p0[1]); g.lineTo(p1[0], p1[1]); g.stroke(); g.setLineDash([]);
+    const t = Math.atan2(p1[1] - p0[1], p1[0] - p0[0]), h = a.style === "mean" || dir ? 10 : 7;
+    g.beginPath(); g.moveTo(p1[0], p1[1]); g.lineTo(p1[0] - h * Math.cos(t - 0.4), p1[1] - h * Math.sin(t - 0.4)); g.lineTo(p1[0] - h * Math.cos(t + 0.4), p1[1] - h * Math.sin(t + 0.4)); g.closePath(); g.fill();
+    if (a.label) cvTag(g, p1[0] + 14 * Math.cos(t), p1[1] + 14 * Math.sin(t), a.label, ink, bg);
+  });
   // interaction (the drag state lives on the canvas: every redraw binds the handlers anew). A drag follows the
   // mouse also outside the canvas (window listeners) and redraws at most once per screen frame.
   const st = canvas._st = canvas._st || { drag: null, moved: false, raf: 0 };

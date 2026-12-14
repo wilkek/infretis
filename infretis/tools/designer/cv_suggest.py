@@ -129,6 +129,58 @@ def _native_velocities(system: Dict[str, Any], st: Dict[str, Any], s: Dict[str, 
     return np.asarray(r["vel"], float)[order]
 
 
+def _md_frame(system: Dict[str, Any], st: Dict[str, Any], natoms: int) -> Optional[Dict[str, Any]]:
+    """The last frame of the state's MD with velocities (LAMMPS dump of the designer's MD, atoms sorted by id
+    as in the xyz): {pos, vel, box, step, file} or None (no MD, another engine, no velocity columns)."""
+    import os
+
+    from infretis.tools.designer import generate as gen
+
+    wd = system.get("workdir") or ""
+    if not wd or not st.get("name"):
+        return None
+    try:
+        mdir = gen.md_dir(wd, st)
+        files = sorted(x for x in os.listdir(mdir) if x.startswith("md_") and x.endswith(".lammpstrj"))
+    except OSError:
+        return None
+    if not files:
+        return None
+    path = os.path.join(mdir, files[-1])
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as fh:
+            head = fh.read(200000).decode("utf-8", "replace")
+            first = head.find("ITEM: TIMESTEP", 1)
+            span = first if first > 0 else len(head)
+            fh.seek(max(0, size - 3 * span - 4096))
+            tail = fh.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    k = tail.rfind("ITEM: TIMESTEP")
+    lines = tail[k:].splitlines()
+    try:
+        step = int(lines[1].split()[0])
+        n = int(lines[3].split()[0])
+        lo_hi = [tuple(float(x) for x in lines[5 + i].split()[:2]) for i in range(3)]
+        cols = lines[8].split()[2:]
+        rows = np.array([ln.split()[:len(cols)] for ln in lines[9:9 + n]], dtype=float)
+    except (IndexError, ValueError):
+        return None
+    if n != natoms or len(rows) != n or not all(c in cols for c in ("id", "vx", "vy", "vz")):
+        return None
+    x = [c for c in (("x", "y", "z"), ("xu", "yu", "zu"), ("xs", "ys", "zs")) if all(a in cols for a in c)]
+    if not x:
+        return None
+    rows = rows[np.argsort(rows[:, cols.index("id")])]
+    pos = rows[:, [cols.index(a) for a in x[0]]]
+    lengths = np.array([hi - lo for lo, hi in lo_hi])
+    if x[0][0] == "xs":
+        pos = pos * lengths + np.array([lo for lo, _ in lo_hi])
+    vel = rows[:, [cols.index(a) for a in ("vx", "vy", "vz")]]
+    return {"pos": pos, "vel": vel, "box": [float(v) for v in lengths], "step": step, "file": os.path.relpath(path, wd)}
+
+
 def _op(t: Dict[str, Any]) -> Dict[str, Any]:
     op = t.get("op")
     if isinstance(op, str):
@@ -535,11 +587,21 @@ def preview(system: Dict[str, Any], raw: Dict[str, Any], state: Optional[str] = 
     pos, box = np.asarray(s["pos"], float), s["pbox"]
     vel = np.asarray(s["vel"], float) if s.get("vel") is not None else None
     n = len(pos)
+    frame_note, md = "", None
+    if raw and (cvlib.KINDS.get(raw.get("kind")) or {}).get("velocity") and (vel is None or not np.any(vel)):
+        st = next((x for x in system.get("states", []) if x.get("id") == sid), {})
+        md = _md_frame(system, st, n)
+        if md is not None:
+            pos, vel = md["pos"], md["vel"]
+            s = dict(s, pos=pos, vel=vel)
+            frame_note = (f"positions and velocities: last frame of the state's MD (step {md['step']}, {md['file']}); "
+                          "the input frame has no velocities")
     res: Dict[str, Any] = {"state": s["name"], "states": [x["name"] for x in structs.values()], "names": s["names"],
                            "pos": np.round(pos, 4).tolist(), "box": s.get("box"), "periodic": cvlib.periodic(system),
                            "bonds": _bonds(system, s), "has_velocities": vel is not None and bool(np.any(vel != 0)),
                            "velocity_note": "" if vel is not None and np.any(vel != 0) else
-                           ("the velocities of this structure are all zero (a relaxed frame)" if vel is not None else "this structure has no velocities"), "groups": {}, "lines": [], "points": [],
+                           ("the velocities of this structure are all zero (a relaxed frame); the state's MD gives them once it has run" if vel is not None else "this structure has no velocities; the state's MD gives them once it has run"),
+                           "frame_note": frame_note, "groups": {}, "lines": [], "points": [],
                            "spheres": [], "arrows": [], "values": [], "error": None, "nn": _nn_cutoff(pos, box) / 1.35}
     if not raw or not raw.get("kind"):
         return res
@@ -590,6 +652,12 @@ def preview(system: Dict[str, Any], raw: Dict[str, Any], state: Optional[str] = 
         res["lines"].append({"from": list(map(float, a)), "to": list(map(float, b)), "label": label, "style": style})
 
     val = next((v["value"] for v in res["values"] if v["state"] == s["name"]), None)
+    if md is not None:   # the value on the MD frame shown, not on the input frame
+        try:
+            mod = cvlib._module()   # noqa: SLF001
+            val = float(mod.make_cv(dict(cv))(pos, mod._box(md["box"], cvlib.periodic(system)), vel))   # noqa: SLF001
+        except Exception:  # pylint: disable=broad-except
+            pass
     vtxt = f"{val:.3g}" if isinstance(val, (int, float)) else ""
     if cv.get("atoms"):
         at = idx(cv["atoms"])
@@ -618,6 +686,10 @@ def preview(system: Dict[str, Any], raw: Dict[str, Any], state: Optional[str] = 
         cb = ca + _mic(centre_of(b) - ca, box)
         res["points"] += [{"at": ca.tolist(), "label": "centre a", "kind": "centre"}, {"at": cb.tolist(), "label": "centre b", "kind": "centre"}]
         line(ca, cb, vtxt if kind == "com_distance" else "", "cv" if kind == "com_distance" else "axis")
+        if kind != "com_distance" and np.linalg.norm(cb - ca) > 0:
+            u = (cb - ca) / np.linalg.norm(cb - ca)
+            res["arrows"].append({"from": ca.tolist(), "vec": (u * 1.6 * _nn_cutoff(pos, box) / 1.35).tolist(), "style": "dir",
+                                  "label": "radial direction" if kind == "radial_velocity" else "axis"})
     if kind == "min_distance" and a and b:
         d = np.linalg.norm(_mic(pos[b][None, :, :] - pos[a][:, None, :], box), axis=2)
         i, j = np.unravel_index(int(np.argmin(d)), d.shape)
@@ -656,13 +728,17 @@ def preview(system: Dict[str, Any], raw: Dict[str, Any], state: Optional[str] = 
         res["points"].append({"at": ca.tolist(), "label": "site", "kind": "centre"})
         res["groups"]["picked"] = [b[k]]
         line(ca, ca + d[k], "", "axis")
+        if np.linalg.norm(d[k]) > 0:
+            res["arrows"].append({"from": P(b[k]), "vec": (d[k] / np.linalg.norm(d[k]) * 1.2 * _nn_cutoff(pos, box) / 1.35).tolist(),
+                                  "style": "dir", "label": "radial direction"})
     if kind == "velocity_along" and a:
         ca = centre_of(a)
         dvec = np.asarray(cv["direction"], float)
         res["points"].append({"at": ca.tolist(), "label": "centre", "kind": "centre"})
-        line(ca, ca + dvec * 2 * _nn_cutoff(pos, box) / 1.35, "direction", "axis")
+        res["arrows"].append({"from": ca.tolist(), "vec": (dvec / (np.linalg.norm(dvec) or 1) * 2 * _nn_cutoff(pos, box) / 1.35).tolist(),
+                              "style": "dir", "label": "direction"})
     # velocity arrows of the atoms a velocity CV reads
-    if (cvlib.KINDS.get(kind) or {}).get("velocity") and vel is not None:
+    if (cvlib.KINDS.get(kind) or {}).get("velocity") and vel is not None and np.any(vel):
         atoms = res["groups"].get("picked") or a or []
         for i in atoms[:200]:
             res["arrows"].append({"from": P(i), "vec": vel[i].tolist()})

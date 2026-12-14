@@ -142,3 +142,38 @@ def test_direction_from_two_states():
     assert np.allclose(d, np.array([-1.5, 1.5, 0]) / np.hypot(1.5, 1.5), atol=1e-5)
     with pytest.raises(ValueError):
         cvlib.direction_vector(sysd, {"from": "A", "to": "B"}, [2])   # Pb 2 does not move
+
+
+def test_velocity_preview_takes_the_last_md_frame(tmp_path):
+    """A relaxed input frame has no velocities: a velocity CV is drawn on the last frame of the state's MD
+    (LAMMPS dump with vx vy vz), with the direction it projects on as a dashed arrow."""
+    import os
+
+    from infretis.tools.designer import generate as gen
+
+    s = _system()
+    s["workdir"] = str(tmp_path)
+    cv = {"name": "vr", "kind": "radial_velocity", "a": "1", "b": "65"}
+    r0 = cs.preview(s, cv, "A")
+    assert r0["frame_note"] == "" and "MD" in r0["velocity_note"]
+    assert [a["style"] for a in r0["arrows"]] == ["dir"]             # the direction, no velocities
+    names, pos = _lattice(0.0)
+    pos[64] = [1.5, 0.4, 0.0]
+    vel = np.zeros_like(pos)
+    vel[64] = [0.0, 0.01, 0.0]
+    mdir = gen.md_dir(str(tmp_path), s["states"][0])
+    os.makedirs(mdir)
+    order = np.random.default_rng(0).permutation(len(pos))          # a dump is not sorted by id
+    with open(os.path.join(mdir, "md_0.lammpstrj"), "w", encoding="utf-8") as fh:
+        for step in (0, 10):
+            fh.write(f"ITEM: TIMESTEP\n{step}\nITEM: NUMBER OF ATOMS\n{len(pos)}\nITEM: BOX BOUNDS pp pp pp\n"
+                     + "0 12\n" * 3 + "ITEM: ATOMS id type x y z vx vy vz\n")
+            for i in order:
+                fh.write(f"{i + 1} 1 {pos[i][0]} {pos[i][1]} {pos[i][2]} {vel[i][0]} {vel[i][1]} {vel[i][2]}\n")
+    r = cs.preview(s, cv, "A")
+    assert "step 10" in r["frame_note"]
+    assert np.allclose(r["pos"][64], [1.5, 0.4, 0.0])
+    styles = [a.get("style") for a in r["arrows"]]
+    assert "dir" in styles and None in styles                        # direction and the velocity arrow of Br 65
+    assert r["value"] == pytest.approx(cvlib._module().make_cv(dict(cvlib.normalize(dict(s, cvs=[cv]))[0]))(   # noqa: SLF001
+        np.asarray(r["pos"]), np.array([12.0, 12.0, 12.0]), vel))
