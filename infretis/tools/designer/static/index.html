@@ -771,7 +771,7 @@
   <button id="btn-copyto" title="copy this project into another folder: its system.json (drawing, settings, engine and its files); not its MDs and runs. Then open the copy or stay here.">⧉ Copy to…</button>
   <button id="btn-restart-server" title="restart the designer server with the newest code (as infretissimo encore); the SLURM jobs of the runs go on, the page reloads by itself">⟳ Server</button>
   <button id="btn-theme" title="colour theme: auto / light / dark">◐</button>
-  <button id="btn-sound" title="a note when a page is clicked (do re mi fa so)">🔊</button>
+  <button id="btn-sound" title="sounds: a note per page (do re mi fa so), a short tune when something is done, a fanfare when a run converges">🔊</button>
   <span id="save-state" class="hint" title="everything is saved by itself as system.json in the project folder, about a second after a change (Ctrl+S: at once)"></span>
   <div class="hactions">   <!-- the action buttons: always the second row of the header, from its left edge -->
   <button id="btn-auto" title="pick an order parameter for every arrow without one">Detect all order parameters</button>
@@ -1161,21 +1161,66 @@ let SCHEME_VIEW = null;   // zoom and origin of the drawing page while the Rates
 const PAGE_NOTE = { scheme: 261.63, md: 293.66, retis: 329.63, rates: 349.23, cv: 392.00 };
 let AUDIO = null;
 function soundOn() { return localStorage.getItem("designer.sound") !== "off"; }
+// one bell voice for every sound: fundamental + soft overtones; shine adds a slightly detuned twin (a warm shimmer)
+function audioOut() {
+  AUDIO = AUDIO || new (window.AudioContext || window.webkitAudioContext)();
+  if (AUDIO.state === "suspended") AUDIO.resume();
+  if (!AUDIO._out) {   // a gentle limiter so chords never clip
+    const c = AUDIO.createDynamicsCompressor(); c.threshold.value = -14; c.knee.value = 10; c.ratio.value = 4; c.attack.value = 0.004; c.release.value = 0.25;
+    c.connect(AUDIO.destination); AUDIO._out = c;
+  }
+  return AUDIO._out;
+}
+function bell(f, at = 0, dur = 0.9, amp = 0.14, shine = false) {
+  const dest = audioOut(), t = AUDIO.currentTime + 0.02 + at, out = AUDIO.createGain();
+  out.gain.setValueAtTime(0.0001, t); out.gain.exponentialRampToValueAtTime(amp, t + 0.012); out.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  out.connect(dest);
+  const parts = [[1, 1, "sine", 0], [2, 0.22, "sine", 0], [3, 0.05, "triangle", 0]];
+  if (shine) parts.push([1, 0.45, "sine", 6], [2, 0.1, "sine", -5]);   // detuned by a few cents
+  parts.forEach(([m, a, type, cents]) => {
+    const o = AUDIO.createOscillator(), g = AUDIO.createGain(); o.type = type; o.frequency.value = f * m; o.detune.value = cents; g.gain.value = a;
+    o.connect(g); g.connect(out); o.start(t); o.stop(t + dur + 0.05);
+  });
+}
 function playNote(p) {
   const f = PAGE_NOTE[p]; if (!f || !soundOn()) return;
-  try {
-    AUDIO = AUDIO || new (window.AudioContext || window.webkitAudioContext)();
-    if (AUDIO.state === "suspended") AUDIO.resume();
-    const t = AUDIO.currentTime, out = AUDIO.createGain();
-    out.gain.setValueAtTime(0.0001, t); out.gain.exponentialRampToValueAtTime(0.14, t + 0.015); out.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
-    out.connect(AUDIO.destination);
-    [[1, 1, "sine"], [2, 0.22, "sine"], [3, 0.05, "triangle"]].forEach(([m, a, type]) => {   // fundamental + soft overtones
-      const o = AUDIO.createOscillator(), g = AUDIO.createGain(); o.type = type; o.frequency.value = f * m; g.gain.value = a;
-      o.connect(g); g.connect(out); o.start(t); o.stop(t + 0.95);
-    });
-  } catch (e) { /* no audio in this browser: silent */ }
+  try { bell(f); } catch (e) { /* no audio in this browser: silent */ }
 }
-function updateSoundButton() { const b = $("#btn-sound"); if (b) { b.textContent = soundOn() ? "🔊" : "🔇"; b.title = "a note when a page is clicked (do re mi fa so): " + (soundOn() ? "on" : "off"); } }
+// small tunes in C major that answer what was done, each its own little shape:
+//   home: a doorbell (mi ... do), generate: a rising arpeggio that builds, go (Run MD / Run RETIS / Restart): a
+//   leap up and away, tidy (repair, old folders deleted): a quick sweep down that lands softly, stop: a calm
+//   falling fifth, insight (analysis done): two bright notes, converged: the fanfare of a finished lesson, a run
+//   up the scale into a shimmering full chord with sparkles above it
+const NOTE = n => 261.63 * 2 ** (n / 12);   // semitones from middle C
+const MOTIF = {
+  home:      [[16, 0, 0.7, 0.12], [12, 0.26, 1.3, 0.13], [0, 0.26, 1.3, 0.05]],
+  generate:  [[0, 0, 0.5, 0.09], [4, 0.08, 0.5, 0.09], [7, 0.16, 0.5, 0.1], [12, 0.24, 1.0, 0.12, true]],
+  go:        [[7, 0, 0.35, 0.08], [12, 0.09, 0.45, 0.1], [19, 0.18, 1.1, 0.12, true]],
+  tidy:      [[24, 0, 0.3, 0.05], [19, 0.05, 0.3, 0.055], [16, 0.1, 0.3, 0.06], [12, 0.15, 0.9, 0.1], [7, 0.15, 0.9, 0.05]],
+  stop:      [[7, 0, 0.5, 0.08], [0, 0.18, 1.0, 0.09]],
+  insight:   [[16, 0, 0.5, 0.08], [19, 0.1, 0.9, 0.09]],
+  converged: [[12, 0, 0.35, 0.09], [14, 0.07, 0.35, 0.09], [16, 0.14, 0.35, 0.1], [19, 0.21, 0.4, 0.1],
+              [12, 0.32, 1.8, 0.08, true], [16, 0.32, 1.8, 0.07, true], [19, 0.32, 1.8, 0.07, true], [24, 0.32, 2.0, 0.1, true], [0, 0.32, 1.6, 0.05],
+              [31, 0.46, 0.7, 0.03], [36, 0.54, 0.8, 0.035], [40, 0.62, 0.9, 0.03], [43, 0.7, 1.1, 0.028]],
+};
+function playMotif(name) {
+  const m = MOTIF[name]; if (!m || !soundOn()) return;
+  try { m.forEach(([n, at, dur, amp, shine]) => bell(NOTE(n), at, dur, amp, !!shine)); } catch (e) { /* silent */ }
+}
+// a run that converges is celebrated once (remembered per project in this browser); the runs converged already
+// when a project is first seen here are taken in silently
+function celebrateConverged(runs) {
+  const wd = SAVE_DIR || sys.workdir || ($("#workdir") || {}).value; if (!wd || !runs) return;
+  const key = "designer.converged." + wd; let known = null;
+  try { known = JSON.parse(localStorage.getItem(key) || "null"); } catch (e) { known = null; }
+  const conv = Object.entries(runs).filter(([, v]) => runConverged(v) || runConvNow(v)).map(([n, v]) => (v.dir || n));
+  if (!known) { localStorage.setItem(key, JSON.stringify(conv)); return; }
+  const fresh = conv.filter(d => !known.includes(d)); if (!fresh.length) return;
+  localStorage.setItem(key, JSON.stringify(known.concat(fresh)));
+  const names = Object.entries(runs).filter(([n, v]) => fresh.includes(v.dir || n)).map(([n]) => n);
+  log("✓ converged: " + names.join(", "), "ok"); playMotif("converged");
+}
+function updateSoundButton() { const b = $("#btn-sound"); if (b) { b.textContent = soundOn() ? "🔊" : "🔇"; b.title = "sounds: a note per page (do re mi fa so), a short tune when something is done, a fanfare when a run converges: " + (soundOn() ? "on" : "off"); } }
 $("#btn-sound").onclick = () => { localStorage.setItem("designer.sound", soundOn() ? "off" : "on"); updateSoundButton(); playNote(PAGE); };
 updateSoundButton();
 function showPage(p) {
@@ -1777,7 +1822,7 @@ async function deleteOld(entries) {
   if (!confirm("Delete " + what + ", " + tot + "?\n\nGone for good (their old paths and frames). Runs and MDs in use are not touched.")) return false;
   busy(true, "deleting " + entries.length + " old folder(s)");
   try { const r = await api("/api/delete_old", { workdir: sys.workdir, paths: entries.map(e => e.path), dry: false });
-    log("deleted " + r.deleted.length + " old folder(s), " + fmtSize(r.bytes) + " freed" + (Object.keys(r.skipped).length ? "\nskipped: " + Object.entries(r.skipped).map(([p, w]) => p + " (" + w + ")").join(", ") : ""), "ok"); }
+    playMotif("tidy"); log("deleted " + r.deleted.length + " old folder(s), " + fmtSize(r.bytes) + " freed" + (Object.keys(r.skipped).length ? "\nskipped: " + Object.entries(r.skipped).map(([p, w]) => p + " (" + w + ")").join(", ") : ""), "ok"); }
   catch (e) { log(e.message, "bad"); }
   busy(false); await refreshOldFiles(); listFiles(filesDir); return true;
 }
@@ -2799,7 +2844,7 @@ $("#btn-stopall").onclick = async () => {
     if (!plan.jobs.length) { log("Stop all: nothing queued or running", "ok"); return; }
     const list = plan.jobs.map(j => j.what + ": job " + j.job + (j.state ? " (" + j.state + ")" : "")).join("\n");
     if (!confirm("Stop ALL " + plan.jobs.length + " job(s) of this project?\n\n" + list + "\n\nRuns resume from their last saved move with Restart or Run RETIS; a stopped MD is run again by Run MD.")) return;
-    const r = await api("/api/stop_all", { system: sys }); log("Stop all: " + r.message, "ok");
+    const r = await api("/api/stop_all", { system: sys }); playMotif("stop"); log("Stop all: " + r.message, "ok");
   } catch (e) { log(e.message, "bad"); }
   await refreshAll();
 };
@@ -2809,7 +2854,7 @@ $("#btn-md").onclick = async () => {
     const plan = await api("/api/submit_md", { system: sys, dry: true }); const lines = Object.entries(plan).map(([k, v]) => k + ": " + v.message).join("\n");
     const todo = Object.entries(plan).filter(([, v]) => v.new).map(([k]) => k);
     if (!todo.length) { log("Run MD: nothing to submit\n" + lines, "ok"); }
-    else if (confirm("Submit the MD of " + todo.join(", ") + "?\n\n" + lines)) { const r = await api("/api/submit_md", { system: sys }); log("MD:\n" + Object.entries(r).map(([k, v]) => k + ": " + v.message).join("\n"), "ok"); }
+    else if (confirm("Submit the MD of " + todo.join(", ") + "?\n\n" + lines)) { const r = await api("/api/submit_md", { system: sys }); playMotif("go"); log("MD:\n" + Object.entries(r).map(([k, v]) => k + ": " + v.message).join("\n"), "ok"); }
   } catch (e) { log(e.message, "bad"); }
   busy(false); await refreshAll(); renderInspector();
 };
@@ -2831,14 +2876,14 @@ $("#btn-generate").onclick = async () => { if (!needName()) return; sync();
     try { const rr = await api("/api/regenerate", { system: sys, mode: "anew", names: anew, dry: false });
       log("Generate runs, written anew:\n" + rr.items.filter(i => rr.applied.includes(i.name)).map(i => i.name + ": " + (i.done || i.action)).join("\n"), "ok"); }
     catch (e) { log(e.message, "bad"); busy(false); await refreshAll(); return; } }
-  busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; markSaved(sys.workdir || $("#workdir").value); log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
+  busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; markSaved(sys.workdir || $("#workdir").value); playMotif("generate"); log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
 $("#btn-submit").onclick = async () => {
   if (!needName()) return; sync(); busy(true, "checking the jobs");
   const show = r => Object.entries(r).filter(([k]) => k !== "_new").map(([k, v]) => k + ": " + v).join("\n");
   try {
     const plan = await api("/api/submit", { system: sys, dry: true });
     if (!plan._new) log("Run RETIS: nothing to submit\n" + show(plan), "ok");
-    else if (confirm("Submit these jobs? A run waits for the MD jobs of its states.\n\n" + show(plan))) { const r = await api("/api/submit", { system: sys }); log(show(r), "ok"); }
+    else if (confirm("Submit these jobs? A run waits for the MD jobs of its states.\n\n" + show(plan))) { const r = await api("/api/submit", { system: sys }); playMotif("go"); log(show(r), "ok"); }
   } catch (e) { log(e.message, "bad"); }
   busy(false); await refreshAll();
 };
@@ -2854,7 +2899,7 @@ $("#btn-restart").onclick = async () => {
     if (!(plan.submit || {})._new) { log("Restart RETIS: nothing to restart\n" + parts.join("\n\n"), "ok"); }
     else if (confirm("Restart RETIS: " + plan.submit._new + " job(s)?\n\n" + parts.join("\n\n"))) {
       const r = await api("/api/restart_all", { system: sys, dry: false });
-      log("Restart RETIS:\n" + Object.entries(r.submit || {}).filter(([k]) => k !== "_new").map(([k, v]) => k + ": " + v).join("\n"), "ok");
+      playMotif("go"); log("Restart RETIS:\n" + Object.entries(r.submit || {}).filter(([k]) => k !== "_new").map(([k, v]) => k + ": " + v).join("\n"), "ok");
     }
   } catch (e) { log(e.message, "bad"); }
   busy(false); await refreshAll();
@@ -2989,7 +3034,7 @@ $("#btn-outsource").onclick = () => outsourceDialog();
 $("#status-refresh").onclick = () => { sync(); openStatus(); };
 function applyStatus(r) {
   STATUS = r; RATES = {}; STATUS_KNOWN = true;
-  Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; });
+  Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); celebrateConverged(r);
   updateRunButtons(); draw(); renderOutput(); renderInspector();
   if (PAGE === "rates" && !drag) fitIfOut();
   if (PAGE === "retis") renderRetisTabs();
@@ -3258,7 +3303,7 @@ function updateRunButtons() {
 }
 async function refreshStatus() {
   const g = PROJ_GEN;
-  try { sync(); if (!sys.transitions.length) { STATUS = {}; RATES = {}; } else { const r = await api("/api/status", { system: sys }); if (g !== PROJ_GEN) return; STATUS = r; RATES = {}; Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); } STATUS_KNOWN = true; } catch (e) { if (g !== PROJ_GEN || e.aborted) return; if (/no such|not found|No system/i.test(e.message)) STATUS_KNOWN = true; if (!/no such|not found|No system/i.test(e.message) && e.message !== STATUS_ERR) { STATUS_ERR = e.message; log("Status failed: " + e.message, "bad"); } }
+  try { sync(); if (!sys.transitions.length) { STATUS = {}; RATES = {}; } else { const r = await api("/api/status", { system: sys }); if (g !== PROJ_GEN) return; STATUS = r; RATES = {}; Object.entries(r).forEach(([name, v]) => { v.name = name; RATES[v.transition] = v; }); celebrateConverged(r); } STATUS_KNOWN = true; } catch (e) { if (g !== PROJ_GEN || e.aborted) return; if (/no such|not found|No system/i.test(e.message)) STATUS_KNOWN = true; if (!/no such|not found|No system/i.test(e.message) && e.message !== STATUS_ERR) { STATUS_ERR = e.message; log("Status failed: " + e.message, "bad"); } }
 }
 let STATUS_ERR = "";
 let LOCKED = null;
@@ -3306,6 +3351,7 @@ async function repairPaths(run, c, markInspected) {
     const r = await api("/api/check_paths", { system: sys, run, fix: true });
     Object.keys(PATHCHECK).filter(k => k.startsWith(run + "|")).forEach(k => delete PATHCHECK[k]);
     if (markInspected) await api("/api/inspect", { system: sys, run });
+    if (!(r.remaining && r.remaining.length)) playMotif("tidy");
     log(run + ": " + r.message + (r.notes && r.notes.length ? "\n" + r.notes.join("\n") : "") + (r.backup ? "\nbackup: " + r.backup : "") + "\nnext: ▶ Restart", r.remaining && r.remaining.length ? "bad" : "ok");
   } catch (e) { log(e.message, "bad"); }
   await refreshAll(); renderRetisPage(false);
@@ -3744,6 +3790,7 @@ async function analyseAll() {
       lines.push(n + ": " + (x.status !== "ok" ? x.status + (x.error ? " (" + String(x.error).split("\n").filter(Boolean).slice(-1)[0] + ")" : "")
         : (sm.rate ? "rate " + sm.rate.toExponential(3) + (e != null ? " ± " + (100 * e).toFixed(0) + " %" : "") : "rate 0 so far") + " · " + x.n_paths + " paths" + (x.up_to_date ? " (already up to date)" : "")));
     });
+    if (!Object.values(r.runs || {}).some(x => x.status === "failed" || x.status === "wham failed")) playMotif("insight");
     log("Analysis of all runs:\n" + (lines.join("\n") || "no runs"), Object.values(r.runs || {}).some(x => x.status === "failed" || x.status === "wham failed") ? "warn" : "ok");
   } catch (e) { log(e.message, "bad"); }
   busy(false); await refreshAll();
@@ -4432,10 +4479,11 @@ function troubleCards(v, pg, t) {
   const checkPaths = el("button", { onclick: async () => {
     try {
       sync(); const c = await api("/api/check_paths", { system: sys, run: v.name });
-      if (!c.problems.length) { log(v.name + ": " + c.message, "ok"); return; }
+      if (!c.problems.length) { playMotif("tidy"); log(v.name + ": " + c.message, "ok"); return; }
       const list = c.problems.map(p => "  " + p.ensemble + "  path " + p.path + ": " + p.problem).join("\n");
       if (!confirm(v.name + ": " + c.message + "\n\n" + list + "\n\nRepair? Each gets a copy of a valid path of the nearest ensemble ([0⁻]: three stored frames, replaced by its first accepted move). restart.toml is backed up; a Restart would do the same by itself.")) { log(v.name + ": " + c.message + "\n" + list, "warn"); return; }
       const r = await api("/api/check_paths", { system: sys, run: v.name, fix: true });
+      if (!(r.remaining && r.remaining.length)) playMotif("tidy");
       log(v.name + ": " + r.message + (r.notes && r.notes.length ? "\n" + r.notes.join("\n") : "") + (r.backup ? "\nbackup: " + r.backup : ""), r.remaining && r.remaining.length ? "bad" : "ok");
     } catch (e) { log(e.message, "bad"); }
     await refreshAll(); renderRetisPage(false);
@@ -4444,7 +4492,7 @@ function troubleCards(v, pg, t) {
   // stop while it runs (scancel; infretis resumes from restart.toml), restart when it is stopped (Run RETIS for this run only)
   const stop = el("button", { class: "running", onclick: async () => {
     if (!confirm("Stop " + v.name + "?\nIts SLURM job is cancelled; Restart (or Run RETIS) resumes it from the last saved move.")) return;
-    try { sync(); const r = await api("/api/stop_run", { system: sys, run: v.name }); log(v.name + ": " + r.message, "ok"); } catch (e) { log(e.message, "bad"); }
+    try { sync(); const r = await api("/api/stop_run", { system: sys, run: v.name }); playMotif("stop"); log(v.name + ": " + r.message, "ok"); } catch (e) { log(e.message, "bad"); }
     await refreshAll(); renderRetisPage(false);
   } }, "■ Stop");
   const restart = el("button", { class: "done", onclick: async () => {
@@ -4452,7 +4500,7 @@ function troubleCards(v, pg, t) {
       sync(); const plan = await api("/api/restart_run", { system: sys, run: v.name, dry: true });
       if (!plan.new) { log(v.name + ": " + plan.message, "warn"); return; }
       if (!confirm("Restart " + v.name + "?\n\n" + plan.message + (plan.md ? "\nMD: " + plan.md : ""))) return;
-      const r = await api("/api/restart_run", { system: sys, run: v.name }); log(v.name + ": " + r.message + (r.md ? "\nMD: " + r.md : ""), "ok");
+      const r = await api("/api/restart_run", { system: sys, run: v.name }); playMotif("go"); log(v.name + ": " + r.message + (r.md ? "\nMD: " + r.md : ""), "ok");
     } catch (e) { log(e.message, "bad"); }
     await refreshAll(); renderRetisPage(false);
   } }, runConverged(v) ? "▶ Continue (without auto-stop)" : v.started ? "▶ Restart" : "▶ Start");
@@ -4964,7 +5012,7 @@ function newProject(name, folder) {
   forgetProject(); rollPalette(true); resetUndo(); STATUS = {}; RATES = {}; STATUS_KNOWN = false; MD = {}; MDSTATS = {}; STATE_FE = null; RETIS_TAB = null; MD_TAB = null;
   projectParent = folder.replace(/\/+$/, "") || BASE; autoWorkdir = null; $("#workdir").value = projectParent; $("#sysname").value = name; sys.name = name;
   projectFolder(); listFiles(projectParent); renderEngineForm(); renderTomlInfo(); select(null); showPage("scheme"); draw(); renderInspector(); updateRunButtons(); renderSteps();
-  log("new project " + name + " in " + $("#workdir").value + ": pick the engine, draw the states and arrows (saved there by itself)", "ok");
+  playMotif("generate"); log("new project " + name + " in " + $("#workdir").value + ": pick the engine, draw the states and arrows (saved there by itself)", "ok");
   commitProjectName(true);
 }
 async function showHome(reason) {
@@ -5001,8 +5049,8 @@ async function showHome(reason) {
   }
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov);
 }
-$("#btn-home").onclick = () => showHome();
-document.querySelector("header .brand").onclick = () => showHome();   // the logo leads home as well
+$("#btn-home").onclick = () => { playMotif("home"); showHome(); };
+document.querySelector("header .brand").onclick = () => { playMotif("home"); showHome(); };   // the logo leads home as well
 // ⧉ Copy to…: this project into another folder. Written there: its system.json, as autosave writes it (the drawing:
 // states with their structures, arrows, order parameters, interfaces; the RETIS / infinit / SLURM settings; the engine
 // with its files; the toml it was read from), with project colours of its own and not part of a temperature series.
