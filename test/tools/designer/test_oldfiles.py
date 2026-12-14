@@ -57,3 +57,35 @@ def test_old_folders_of_every_temperature_and_a_running_one_is_kept(tmp_path, mo
     assert [x["member"] for x in e] == ["T280"]
     r = oldfiles.delete_old(str(p), [str(keep)], dry=False)
     assert not r["deleted"] and "running" in r["skipped"][str(keep)] and keep.is_dir()
+
+
+def test_worker_folders_of_a_run_that_is_not_running(tmp_path, monkeypatch):
+    """Worker folders of a run without an active job are one old entry (all of them); a running run's are not
+    listed; deleting the entry leaves the run itself untouched."""
+    from infretis.tools.designer import generate as gen
+
+    p = _project(tmp_path)
+    for run in ("a_to_b", "b_to_a"):
+        for w in ("worker0", "worker1"):
+            (p / "transitions" / run / w).mkdir(parents=True)
+            (p / "transitions" / run / w / "trajF.lammpstrj").write_text("x" * 100)
+        (p / "transitions" / run / "job.txt").write_text("5")
+        (p / "transitions" / run / "load").mkdir()
+    busy = str(p / "transitions" / "b_to_a")
+    monkeypatch.setattr(gen, "job_active", lambda folder: {"job": "5", "state": "RUNNING"} if folder == busy else None)
+    e = oldfiles.old_entries(str(p))
+    assert [(x["kind"], x["name"], x["bytes"], len(x["paths"])) for x in e] == [("worker", "a_to_b", 200, 2)]
+    r = oldfiles.delete_old(str(p), [e[0]["path"]], dry=False)
+    assert r["bytes"] == 200 and not (p / "transitions" / "a_to_b" / "worker0").exists()
+    assert (p / "transitions" / "a_to_b" / "load").is_dir() and (p / "transitions" / "b_to_a" / "worker0").is_dir()
+    with pytest.raises(ValueError):   # the running run's workers are not on the list
+        oldfiles.delete_old(str(p), [str(p / "transitions" / "b_to_a" / "worker*")], dry=False)
+
+
+def test_run_sh_clears_the_worker_folders_of_an_earlier_job():
+    from infretis.tools.designer import generate as gen
+
+    assert "-name 'worker[0-9]*' -exec rm -rf {} +" in gen.SLURM_TEMPLATE.format_map(
+        {k: "" for k in ("job", "partition", "cpus", "time", "mem", "extra_header", "env", "extra_setup", "code",
+                         "threads", "rundir")})
+

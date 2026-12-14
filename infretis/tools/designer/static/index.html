@@ -803,7 +803,7 @@
     <h3 title="The browser runs on your computer and cannot see the files on the cluster: this list shows them. Drag an entry onto the canvas (structure of a new state), onto a state or the right panel (its structure), onto an engine file line, or double-click it: .toml = settings, lammps.data etc. = engine file, anything else = structure.">Files on the server</h3>
     <div id="files-head" class="hint" style="display:flex;gap:6px;align-items:center"><button id="files-up" title="parent folder">↑</button><span id="files-dir" style="flex:1"></span><button id="files-refresh" title="refresh">⟳</button></div>
     <div id="files-list"></div>
-    <div id="files-foot"><button id="files-use" title="use the folder shown here as the project folder (loads its system.json)">use this folder</button><button id="files-old" hidden title="folders InfRETISsimo kept aside when it wrote something anew (transitions_failed/, md_old/, md_partial_old/), of this project and its temperatures: see their sizes and delete them">🗑 Old files</button></div>
+    <div id="files-foot"><button id="files-use" title="use the folder shown here as the project folder (loads its system.json)">use this folder</button><button id="files-old" hidden title="folders InfRETISsimo kept aside when it wrote something anew (transitions_failed/, md_old/, md_partial_old/) and worker folders left by earlier jobs, of this project and its temperatures: see their sizes and delete them">🗑 Old files</button></div>
     <div class="hint">drag a file onto the canvas, a state, the right panel or an engine file line; double-click = use it</div>
     <h3 title="Read the engine and the RETIS settings from an existing infretis.toml instead of typing them; its other keys go into every generated run unchanged.">Settings from a toml</h3>
     <label class="f">Upload an infretis.toml (applies to all runs)
@@ -1735,15 +1735,16 @@ async function listFiles(dir) {
       // double-click or the button makes it the project folder
       const path = r.dir + "/" + n; let timer = null;
       // a folder kept aside, or one that holds such folders (transitions_failed/, md_old/): marked old, with 🗑
-      const isOld = OLD_DIRS.has(n) || OLD_FILES.some(e => e.path === path);
-      const olds = isOld ? OLD_FILES.filter(e => e.path === path || e.path.startsWith(path + "/")) : [];
+      // worker folders of a run that is not running: one entry per run, its 🗑 clears all of them
+      const isOld = OLD_DIRS.has(n) || OLD_FILES.some(e => e.path === path || (e.paths || []).includes(path));
+      const olds = isOld ? OLD_FILES.filter(e => e.path === path || e.path.startsWith(path + "/") || (e.paths || []).includes(path)) : [];
       const use = el("button", { class: "useproj", title: "use " + path + " as the project folder (loads its system.json)", onclick: ev => { ev.stopPropagation(); clearTimeout(timer); openProject(path); } }, "use as project");
       list.append(el("div", { class: "dir", title: "click: open the folder; double-click or 'use as project': make it the project folder",
         onclick: () => { clearTimeout(timer); timer = setTimeout(() => listFiles(path), 280); },
         ondblclick: ev => { ev.stopPropagation(); clearTimeout(timer); openProject(path); } }, el("span", { class: "ic" }, "\u{1F4C1}"), el("span", { class: "nm" }, n),
-        OLD_DIRS.has(n) ? el("span", { class: "oldtag", title: "kept aside when something was written anew" }, "old") : "",
+        OLD_DIRS.has(n) || olds.some(e => e.kind === "worker") ? el("span", { class: "oldtag", title: OLD_DIRS.has(n) ? "kept aside when something was written anew" : "left by an earlier job of this run: nothing reads it again" }, "old") : "",
         olds.length ? el("span", { class: "sz" }, fmtSize(olds.reduce((a, e) => a + (e.bytes || 0), 0))) : "",
-        olds.length ? el("button", { class: "olddel", title: (olds.length > 1 ? "delete the " + olds.length + " old folders in " + n : "delete this old folder") + " (" + fmtSize(olds.reduce((a, e) => a + (e.bytes || 0), 0)) + ")",
+        olds.length ? el("button", { class: "olddel", title: (olds.length > 1 ? "delete the " + olds.length + " old folders in " + n : olds[0].kind === "worker" ? "delete the " + (olds[0].paths || []).length + " leftover worker folders of " + olds[0].name : "delete this old folder") + " (" + fmtSize(olds.reduce((a, e) => a + (e.bytes || 0), 0)) + ")",
           onclick: ev => { ev.stopPropagation(); clearTimeout(timer); deleteOld(olds); } }, "🗑") : "", use));
       if (isOld) list.lastChild.classList.add("old");
     });
@@ -1787,7 +1788,7 @@ $("#files-old").onclick = async () => {
   const multiT = new Set(OLD_FILES.map(e => e.member)).size > 1;
   OLD_FILES.forEach(e => {
     const cb = el("input", { type: "checkbox" }); cb.checked = true; cb.dataset.path = e.path; boxes.push(cb);
-    tb.append(el("tr", { title: e.path }, el("td", {}, cb), el("td", {}, el("b", {}, e.name), el("div", { class: "hint" }, (e.kind === "run" ? "run" : e.kind === "MD" ? "state MD" : "MD pieces of another setup") + (multiT ? " · " + e.member : "") + (e.put_aside ? " · put aside " + when(e.put_aside) : ""))),
+    tb.append(el("tr", { title: e.path }, el("td", {}, cb), el("td", {}, el("b", {}, e.name), el("div", { class: "hint" }, (e.kind === "run" ? "run" : e.kind === "MD" ? "state MD" : e.kind === "worker" ? "worker folders left by an earlier job (" + (e.paths || []).length + ")" : "MD pieces of another setup") + (multiT ? " · " + e.member : "") + (e.put_aside ? " · put aside " + when(e.put_aside) : ""))),
       el("td", { class: "sz" }, fmtSize(e.bytes || 0), el("div", { class: "hint" }, (e.files || 0) + " files"))));
   });
   const total = el("b", {}), sum = () => { const ch = OLD_FILES.filter((e, i) => boxes[i].checked); total.textContent = ch.length + " of " + OLD_FILES.length + " checked, " + fmtSize(ch.reduce((a, e) => a + (e.bytes || 0), 0)); };
@@ -1797,7 +1798,7 @@ $("#files-old").onclick = async () => {
     ov.style.display = "none"; if (await deleteOld(chosen)) close(); else ov.style.display = "";
   } }, "Delete the checked");
   ov.append(el("div", { class: "dlg" }, el("h3", {}, "Old files"), el("div", { class: "hint" },
-    "Folders kept aside when a run, a state MD or an MD piece was written anew (transitions_failed/, md_old/, md_partial_old/), in this project and its temperatures. Nothing reads them any more; they only keep the old paths for a look back."),
+    "Folders kept aside when a run, a state MD or an MD piece was written anew (transitions_failed/, md_old/, md_partial_old/), and the worker folders an earlier job of a run left behind (trial trajectories; runs that are running are not listed), in this project and its temperatures. Nothing reads them any more."),
     tb, el("div", { class: "row" }, total), el("div", { class: "row" }, go, el("button", { onclick: close }, "Cancel"))));
   ov.onclick = e => { if (e.target === ov) close(); };
   document.body.append(ov);

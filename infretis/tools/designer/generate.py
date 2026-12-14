@@ -171,7 +171,10 @@ SLURM_TEMPLATE = """#!/bin/bash
 {code}
 export OMP_NUM_THREADS=1
 # absolute path: under sbatch $0 is SLURM's spool copy of this script, not this folder
-cd "{rundir}"
+cd "{rundir}" || exit 1
+# trial trajectories an earlier job of this run left in its worker folders: nothing reads them again (accepted
+# paths are in load/; one job per run, so none is in use now)
+find . -maxdepth 1 -type d -name 'worker[0-9]*' -exec rm -rf {{}} + 2>/dev/null
 # interfaces and the starting frame from the state MD (md/<state>/, Run MD
 # in the designer, or trajectories put there by hand); a run that has
 # started (load/) keeps what it has
