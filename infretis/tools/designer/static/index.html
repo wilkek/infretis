@@ -42,7 +42,7 @@
   button { padding:5px 10px; border:1px solid var(--line); border-radius:4px; background:#fff; cursor:pointer; }
   button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
   button.done { background:var(--ok); color:#fff; border-color:var(--ok); }
-  button.running { background:#f59e0b; color:#fff; border-color:#f59e0b; }
+  button.running { background:#eab308; color:#3b2a05; border-color:#eab308; }
   svg.mdplot { width:100%; height:auto; background:#fff; border:1px solid var(--line); border-radius:6px; margin:4px 0; }
   svg.mdplot text { font-size:10px; fill:var(--muted); }
   svg.mdplot text.nm { fill:var(--ink); }
@@ -130,7 +130,7 @@
   .subtabs .tab { padding:5px 12px; border:1px solid var(--line); border-bottom:0; border-radius:6px 6px 0 0; background:#f1f5f9; cursor:pointer; font-size:12px; white-space:nowrap; display:flex; gap:6px; align-items:center; }
   .subtabs .tab.on { background:#fff; font-weight:600; position:relative; top:1px; }
   .dot { width:9px; height:9px; border-radius:50%; display:inline-block; background:#cbd5e1; }
-  .dot.done { background:var(--ok); } .dot.running { background:#f59e0b; } .dot.failed { background:var(--bad); } .dot.off { background:#e5e7eb; border:1px dashed #94a3b8; } .dot.open { background:#93c5fd; }
+  .dot.done { background:var(--ok); } .dot.running { background:#eab308; } .dot.failed { background:var(--bad); } .dot.off { background:#e5e7eb; border:1px dashed #94a3b8; } .dot.open { background:#93c5fd; }
   .pagebody { padding:12px 16px; overflow:auto; }
   .pagebody h2 { margin:0 0 4px; font-size:16px; }
   .cards { display:grid; grid-template-columns:repeat(auto-fill, minmax(440px, 1fr)); gap:12px; margin-top:10px; }
@@ -189,7 +189,7 @@
   button.failed { background:var(--bad); color:#fff; border-color:var(--bad); }
   .lockbox { background:#f1f5f9; border:1px solid var(--line); border-radius:6px; padding:6px 8px; font-size:12px; margin:6px 0 10px; }
   .state.md-done rect { stroke:var(--ok); stroke-width:2.2; }
-  .state.md-running rect { stroke:#f59e0b; stroke-width:2.2; }
+  .state.md-running rect { stroke:#eab308; stroke-width:2.2; }
   .state.md-failed rect { stroke:var(--bad); stroke-width:2.5; fill:#fef2f2; }
   .edge.run-running path:not(.hit) { stroke:#eab308; } .edge.run-finished path:not(.hit) { stroke:var(--ok); }
   .edge.run-failed path:not(.hit) { stroke:var(--bad); }
@@ -229,7 +229,7 @@
   button.primary { background:linear-gradient(180deg, #e2814d, var(--accent)); border-color:var(--accent); color:#fff; }
   button.primary:hover:not(:disabled) { background:linear-gradient(180deg, #d6703d, #b9552c); border-color:#b9552c; }
   button.done { background:linear-gradient(180deg, #22c55e, var(--ok)); border-color:var(--ok); color:#fff; }
-  button.running { background:linear-gradient(180deg, #fbbf24, #f59e0b); border-color:#f59e0b; color:#fff; }
+  button.running { background:linear-gradient(180deg, #fde047, #eab308); border-color:#eab308; color:#3b2a05; }
   button.failed { background:linear-gradient(180deg, #ef4444, var(--bad)); border-color:var(--bad); color:#fff; }
   button.done:hover:not(:disabled), button.running:hover:not(:disabled), button.failed:hover:not(:disabled) { filter:brightness(.96); }
   button:disabled { opacity:.45; }
@@ -332,7 +332,7 @@
   .state.selected rect:not(.bar), .state.multi rect:not(.bar) { stroke:var(--accent); stroke-width:2.5; filter:drop-shadow(0 0 0 rgba(0,0,0,0)) drop-shadow(0 4px 14px rgba(212,105,58,.25)); }
   .state.selected rect.bar, .state.multi rect.bar { fill:var(--accent); }
   .state.md-done rect.bar { fill:var(--ok); }
-  .state.md-running rect.bar { fill:#f59e0b; }
+  .state.md-running rect.bar { fill:#eab308; }
   .state.md-failed rect:not(.bar) { stroke:#fca5a5; fill:#fff7f7; } .state.md-failed rect.bar { fill:var(--bad); }
   .state.noxyz rect:not(.bar) { stroke-dasharray:5 4; } .state.noxyz rect.bar { fill:#fcd34d; }
   /* project colours (system.json "palette", a state's own "color"): a light tint, a rim and a stripe on the left in
@@ -807,7 +807,7 @@
     <div class="legend">
       <div><svg viewBox="0 0 46 16"><path d="M2,8 L40,8" stroke="#334155" stroke-width="2" fill="none"/><path d="M34,3 L42,8 L34,13 z" fill="#334155"/></svg>one arrow = one RETIS run (A → B)</div>
       <div><svg viewBox="0 0 46 16"><path d="M2,8 L18,8" stroke="#334155" stroke-width="3" fill="none"/><circle cx="18" cy="8" r="2.5" fill="#334155"/><path d="M18,8 L38,2 M18,8 L38,14" stroke="#334155" stroke-width="1.6" fill="none"/><path d="M34,0 L42,2 L36,7 z M34,16 L42,14 L36,9 z" fill="#334155"/></svg>fork = one run with several end states</div>
-      <div><svg viewBox="0 0 46 16"><path d="M2,8 L40,8" stroke="#b45309" stroke-width="2" stroke-dasharray="4 3" fill="none"/></svg>dashed = still missing something</div>
+      <div><svg viewBox="0 0 46 16"><path d="M2,8 L40,8" stroke="#334155" stroke-width="2" stroke-dasharray="4 3" fill="none"/></svg>dashed = still missing something</div>
       <div class="keys"><kbd>Del</kbd> delete selection &nbsp; <kbd>Esc</kbd> leave a tool &nbsp; <kbd>Ctrl+S</kbd> save &nbsp; <kbd>Ctrl+Z</kbd> undo &nbsp; <kbd>Ctrl+Y</kbd> redo &nbsp; <kbd>Ctrl</kbd>+wheel zoom &nbsp; drag the empty canvas: move the view &nbsp; right click: unselect &nbsp; drop structure files on a state, the canvas or the right panel &nbsp; double-click a folder in 'Files on the server' to open it as the project &nbsp; Lasso: drag a box around states</div>
     </div>
     <button class="legend-clip" id="legend-clip" title="hide the explanation"><svg viewBox="0 0 24 30" aria-hidden="true">
