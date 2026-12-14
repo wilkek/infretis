@@ -213,6 +213,8 @@ def analyse_edges(states: List[str], edges: List[Dict[str, Any]], missing: List[
                                      for e in edges],
                            "pairs": pair_differences(edges), "groups": [], "complete": False}
     if len(states) < 2:
+        from infretis.tools.designer import balance
+        out["balance"] = balance.check(edges, missing, [])
         out["note"] = "a free energy of the states needs at least two states"
         return out
     K = N.generator(states, edges)
@@ -227,4 +229,6 @@ def analyse_edges(states: List[str], edges: List[Dict[str, Any]], missing: List[
             if len(g) > 1:
                 sub_s, sub_e = _sub(states, edges, g)
                 out["groups"].append(_group(sub_s, sub_e))
+    from infretis.tools.designer import balance
+    out["balance"] = balance.check(edges, missing, out["groups"])
     return out
