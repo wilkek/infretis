@@ -1634,7 +1634,7 @@ function homeChips(r, close) {
   const ms = (r.members || []).slice().sort((a, b) => a.T - b.T), cols = tempColors(ms.map(m => m.T), homePal(r), true);
   return el("div", { class: "hchips" }, ...ms.map(m => el("button", { class: "hchip" + (m.workdir === r.last ? " last" : ""), "data-workdir": m.workdir,
     title: "open T = " + m.T + (r.T_unit ? " " + r.T_unit : "") + (m.base ? " (the project itself)" : "") + ": " + m.workdir + " · " + (m.runs || 0) + " runs" + (m.jobs ? " · " + m.jobs + " jobs" : "") + (m.seen ? " · opened " + ago(m.seen) : ""),
-    onclick: async ev => { ev.stopPropagation(); close(); await openRecent(m.workdir); } }, el("span", { class: "tchip", style: "background:" + cols.get(+m.T) }), String(m.T) + (r.T_unit === "K" ? " K" : ""))));
+    onclick: async ev => { ev.stopPropagation(); close(); await openTemp(m.workdir); } }, el("span", { class: "tchip", style: "background:" + cols.get(+m.T) }), String(m.T) + (r.T_unit === "K" ? " K" : ""))));
 }
 // the status texts of the header have a fixed width (CSS): their full text goes into the tooltip
 ["#workdir-info", "#save-state", "#busy"].forEach(q => { const e = $(q); if (!e) return; const base = e.title || "";
@@ -3160,7 +3160,7 @@ function tempStatusSection(m) {
     runs.filter(runFailed).length ? runs.filter(runFailed).length + " failed" : "", runs.filter(v => v.finished || runConverged(v)).length + " finished or converged"].filter(Boolean).join(" · ");
   const sec = el("details", { class: "statsec", open: true }, el("summary", {}, el("h3", { style: "display:inline" }, "T = " + m.T + tUnit()),
     el("span", { class: d.error ? "bad" : "hint" }, "  " + (d.status ? facts : "") + (d.error ? "  " + d.error : at ? "  (as of " + at + ")" : "  loading…")),
-    el("button", { style: "margin-left:10px", title: "open this temperature", onclick: ev => { ev.preventDefault(); $("#output").classList.remove("open"); TSERIES = null; openRecent(m.workdir); } }, "open")));
+    el("button", { style: "margin-left:10px", title: "open this temperature", onclick: ev => { ev.preventDefault(); $("#output").classList.remove("open"); TSERIES = null; openTemp(m.workdir); } }, "open")));
   if (d.status && runs.length) {
     const t = el("table", {}, el("tr", {}, ...["run", "phase", "infinit rounds", "accepted paths", "crossing probability so far"].map(x => el("th", {}, x))));
     runs.forEach(v => { const bad = v.slurm && /FAILED|CANCELLED|TIMEOUT|OUT_OF_MEM|NODE_FAIL/.test(v.slurm.state || "");
@@ -3463,7 +3463,7 @@ async function refreshTemps() {
   try { sync(); TEMPS = await api("/api/temperatures", { system: sys }); } catch (e) { TEMPS = null; }
   renderTempSel();
 }
-$("#tsel").onchange = async () => { const m = ((TEMPS || {}).members || []).find(x => x.workdir === $("#tsel").value); if (m && !m.open) { TSERIES = null; await openRecent(m.workdir); } };
+$("#tsel").onchange = async () => { const m = ((TEMPS || {}).members || []).find(x => x.workdir === $("#tsel").value); if (m && !m.open) { TSERIES = null; await openTemp(m.workdir); } };
 async function tempsDialog() {
   if (!needName()) return; await refreshTemps();
   const t = TEMPS || { members: [] };
@@ -3475,7 +3475,7 @@ async function tempsDialog() {
   else {
     const tb = el("table", {}, el("tr", {}, el("th", {}, "T (" + (t.T_unit || "") + ")"), el("th", {}, "folder"), el("th", {}, "runs"), el("th", {}, "")));
     t.members.forEach(m => tb.append(el("tr", {}, el("td", { class: "num" }, el("span", { class: "tchip", style: "background:" + tempColor(m.T) }), String(m.T) + (m.base ? " (project)" : "")), el("td", { class: "hint" }, m.workdir), el("td", { class: "num" }, String(m.runs)),
-      el("td", {}, m.open ? el("span", { class: "hint" }, "open now") : el("button", { onclick: async () => { close(); TSERIES = null; await openRecent(m.workdir); } }, "Open")))));
+      el("td", {}, m.open ? el("span", { class: "hint" }, "open now") : el("button", { onclick: async () => { close(); TSERIES = null; await openTemp(m.workdir); } }, "Open")))));
     dlg.append(tb);
     const inp = el("input", { type: "text", size: 30, placeholder: "e.g. " + (t.kelvin ? "280, 320, 340" : "0.09, 0.11") });
     const add = el("button", { class: "primary", onclick: async () => {
@@ -5004,6 +5004,17 @@ const HOME_PAGE_NAME = { scheme: "drawing", md: "MD", retis: "RETIS", rates: "Ra
 async function openRecent(path) {
   busy(true, "opening " + path); REMEMBER_ON = false;
   try { await openProject(path); await refreshAll(); restorePlace(await api("/api/start", { explicit: path })); } catch (e) { log(e.message, "bad"); }
+  REMEMBER_ON = true; rememberHere(); busy(false);
+}
+// clicking through a temperature series keeps the place: the other temperature opens on the same page, with the same
+// run, state and CV tab as the one before (not where it was left last time)
+async function openTemp(path) {
+  const page = PAGE, run = RETIS_TAB, state = MD_TAB, cv = CV_TAB, pp = PP_RUN;
+  busy(true, "opening " + path); REMEMBER_ON = false;
+  try {
+    await openProject(path); await refreshAll();
+    RETIS_TAB = run; MD_TAB = state; CV_TAB = cv; PP_RUN = pp; showPage(page);
+  } catch (e) { log(e.message, "bad"); }
   REMEMBER_ON = true; rememberHere(); busy(false);
 }
 function newProject(name, folder) {
