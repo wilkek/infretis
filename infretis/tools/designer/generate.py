@@ -620,6 +620,8 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
                 "converge_checks": int(s["converge_checks"])}
     if t.get("lambda_b") not in (None, "") and not spec.get("override"):
         designer["lambda_b_hand"] = float(t["lambda_b"])   # place_interfaces keeps it (lambda_A from the MD)
+    if t.get("retis_anyway"):
+        designer["retis_anyway"] = True   # chosen on the state / arrow: no too-fast check at the start
     # where place_interfaces finds the state MD (relative to the run directory) and what the interfaces came from
     probe = spec["t"].get("probe") or {}
     keys = [spec["probe_keys"][0]] + list(spec["probe_keys"][1])

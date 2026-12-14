@@ -1599,6 +1599,46 @@ def api_restart_all(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any
     return {"failed": public(failed), "cancel": public(dead), "submit": res}
 
 
+def api_retis_anyway(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """RETIS anyway for a run the start state's MD declared too fast (outcome.json), or back (on = false).
+
+    On: [designer] retis_anyway = true in the run's infretis.toml (place_interfaces then skips the too-fast check)
+    and outcome.json is set aside (outcome_overridden.json), so Run RETIS takes the run. Off: the key goes, and
+    the set-aside outcome comes back while the run has not started (else its next start decides again)."""
+    import tomli
+
+    system = gen.normalize(body["system"])
+    tdir = os.path.join(_workdir(system, default_workdir), "transitions", str(body["run"]))
+    if not os.path.isdir(tdir):
+        raise ValueError(f"{body['run']}: no run folder (press Generate runs)")
+    on = bool(body.get("on", True))
+    notes = []
+    toml = os.path.join(tdir, "infretis.toml")
+    if os.path.isfile(toml):
+        with open(toml, "rb") as fh:
+            cfg = tomli.load(fh)
+        d = cfg.setdefault("designer", {})
+        if on != bool(d.get("retis_anyway")):
+            if on:
+                d["retis_anyway"] = True
+            else:
+                d.pop("retis_anyway", None)
+            tmp = toml + ".tmp"
+            with open(tmp, "wb") as fh:
+                tomli_w.dump(cfg, fh)
+            os.replace(tmp, toml)
+            notes.append("infretis.toml: " + ("[designer] retis_anyway = true" if on else "retis_anyway removed"))
+    oc, aside = os.path.join(tdir, "outcome.json"), os.path.join(tdir, "outcome_overridden.json")
+    started = os.path.isfile(os.path.join(tdir, "restart.toml")) or os.path.isdir(os.path.join(tdir, "load"))
+    if on and os.path.isfile(oc):
+        os.replace(oc, aside)
+        notes.append("outcome.json set aside (outcome_overridden.json): Run RETIS takes the run")
+    elif not on and os.path.isfile(aside) and not started:
+        os.replace(aside, oc)
+        notes.append("outcome.json back: the run does not occur in RETIS again")
+    return {"run": body["run"], "on": on, "notes": notes}
+
+
 def api_regenerate(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     """Regenerate runs (mode settings: apply updated settings, keep progress; anew: start from zero) or the
     state MDs (mode md) for the names given; dry: the plan only. Folders with an active job are never touched."""
@@ -1806,7 +1846,7 @@ def network_delta_into(old: Dict[str, Any], new: Dict[str, Any], sysd: Dict[str,
     import copy
 
     out: List[str] = []
-    for key, keep in (("states", ()), ("transitions", ("probe",))):
+    for key, keep in (("states", ()), ("transitions", ("probe", "retis_anyway"))):   # measured / decided per T
         o, n = _by_id(old.get(key)), _by_id(new.get(key))
         items = list(sysd.get(key) or [])
         pos = {x.get("id"): i for i, x in enumerate(items) if isinstance(x, dict)}
@@ -2312,6 +2352,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_bring_back(body, self.workdir, progress), "bring back")})
             elif self.path == "/api/stop_run":
                 self._json(HTTPStatus.OK, api_stop_run(body, self.workdir))
+            elif self.path == "/api/retis_anyway":
+                self._json(HTTPStatus.OK, api_retis_anyway(body, self.workdir))
             elif self.path == "/api/regenerate":
                 self._json(HTTPStatus.OK, api_regenerate(body, self.workdir))
             elif self.path == "/api/complete_path":

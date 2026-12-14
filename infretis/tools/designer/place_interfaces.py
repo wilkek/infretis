@@ -446,10 +446,17 @@ def place(rundir: str, log=print) -> int:
             lam_a, lam_b, lamres = gen.interfaces_for(op, pct, 1, float(d.get("interface_margin", 0.2)), ("a", keys_b),
                                                       info=how)
         except ValueError as exc:
+            if d.get("retis_anyway"):   # chosen by hand: no outcome, but no interfaces either
+                log(f"place_interfaces: {exc}\nplace_interfaces: RETIS anyway was chosen, but the MD of the states "
+                    "gives no interfaces: set lambda_B of the arrow by hand or check its order parameter")
+                return 1
             write_outcome(rundir, "too_fast", f"the MD ranges of the states overlap: {exc}")
             log(f"place_interfaces: {exc}\nplace_interfaces: the transition does not need RETIS (outcome.json); no run")
             return 3
         fast = too_fast({"trace": lams["a"], "skip": 0}, lam_b)
+        if fast and d.get("retis_anyway"):
+            log(f"place_interfaces: {fast}; RETIS anyway (chosen by hand)")
+            fast = ""
         if fast:
             write_outcome(rundir, "too_fast", fast)
             log(f"place_interfaces: {fast} (outcome.json); no run")

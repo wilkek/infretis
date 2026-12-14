@@ -2168,6 +2168,7 @@ function renderInspector() {
   if (selected.type === "state") {
     const s0 = stateById(selected.id);
     if (s0 && s0.xyz) { const v = stateViewBox(s0, null), sf = box.querySelector(".structfield"); if (sf) sf.before(v); else box.append(v); }   // above the structure upload
+    const ub = s0 ? unstableBox(s0) : null; if (ub) after(ub);
     const s = s0; if (!s || !stateLocked(s)) return;
     box.querySelectorAll("input, select, textarea").forEach(x => { if (!x.dataset.keep) x.disabled = true; });
     after(el("div", { class: "lockbox" }, "🔒 Locked in: the MD of " + s.name + " has started, so its folder name, structure and deletion are fixed (the runs and the MD use them); the name shown can still be changed above. New states and arrows can still be added. For a changed setup type a new project name: everything is copied into a new folder."));
@@ -2181,6 +2182,7 @@ function renderInspector() {
     nodes.push(el("div", { class: "lockbox" }, "🔒 Locked in: the run " + runName(t) + " has started (or has a job), so its order parameter, arrow heads and interfaces are fixed. Its progress is on the RETIS page."));
   }
   nodes.push(excludeRow(t));
+  { const ar = anywayRow(t); if (ar) nodes.push(ar); }
   nodes.push(hopsRow(t));
   const v = RATES[t.id];
   if (v && v.exists) nodes.push(el("div", { class: "row" }, el("button", { "data-keep": "1", onclick: () => { RETIS_TAB = runName(t); showPage("retis"); } }, "open its RETIS page"), el("span", { class: "hint" }, runState(v))));
@@ -2620,13 +2622,50 @@ function mdTempOff(m) { const st = m && m.stability; if (!st || st.T_dev === nul
 function stateUnstable(s) {
   const out = [], m = mdOf(s);
   ((m && m.stability && m.stability.unstable) || []).forEach(x => out.push(x));
-  sys.transitions.filter(t => t.from === s.id && !t.exclude).forEach(t => {
+  sys.transitions.filter(t => t.from === s.id && !t.exclude && !t.retis_anyway).forEach(t => {   // RETIS anyway: chosen
     const v = RATES[t.id], name = runName(t);
     let ms = null; try { ms = MDSTATS[name] || null; } catch (e) { ms = null; }   // MDSTATS: declared further down (the first draw may come first)
     if (v && v.outcome && /fast/.test(v.outcome.outcome || "")) out.push(name + ": " + (v.outcome.reason || "the transition happens in plain MD"));
     else if (ms && ms.too_fast) out.push(name + ": " + ms.too_fast);
   });
   return out;
+}
+// RETIS anyway for an arrow its start state's MD declared too fast (outcome.json), or back: kept on the arrow (per
+// temperature) for Generate, and at once in the run folder (server: api_retis_anyway)
+async function setRetisAnyway(t, on) {
+  const name = runName(t), v = RATES[t.id];
+  if (on && !confirm("Run RETIS anyway for " + name + "?\n\nThe plain MD of its start state already reaches its λ_B, so the transition may be too fast for RETIS (then its rate is better taken from the MD). Choose this when λ_B is too low or the order parameter does not separate the states well: Run RETIS then submits the run, and its start skips the too-fast check.")) return;
+  if (on) t.retis_anyway = true; else delete t.retis_anyway;
+  sync();
+  if (v && v.exists) {
+    try { const r = await api("/api/retis_anyway", { system: sys, run: name, on }); log(name + ": " + (on ? "RETIS anyway" : "the too-fast check decides again") + (r.notes.length ? "\n" + r.notes.join("\n") : ""), "ok"); }
+    catch (e) { log(e.message, "bad"); }
+  } else log(name + ": " + (on ? "RETIS anyway" : "the too-fast check decides again") + " (Generate runs writes it into the run)", "ok");
+  await refreshAll(); renderInspector();
+}
+function tooFastWhy(t) {
+  const v = RATES[t.id]; let ms = null; try { ms = MDSTATS[runName(t)] || null; } catch (e) { ms = null; }
+  return v && v.outcome && /fast/.test(v.outcome.outcome || "") ? (v.outcome.reason || "the transition happens in plain MD") : (ms && ms.too_fast) || "";
+}
+// the state panel: why the state is crossed out, with RETIS anyway per too-fast arrow (and its undo)
+function unstableBox(s) {
+  const m = mdOf(s), rows = [];
+  ((m && m.stability && m.stability.unstable) || []).forEach(x => rows.push(el("div", {}, "• its MD: " + x)));
+  sys.transitions.filter(t => t.from === s.id && !t.exclude).forEach(t => {
+    const name = runName(t), why = tooFastWhy(t);
+    if (t.retis_anyway) rows.push(el("div", {}, "• " + name + ": RETIS anyway (chosen by hand, the too-fast check is off) ", el("button", { "data-keep": "1", onclick: () => setRetisAnyway(t, false) }, "undo")));
+    else if (why) rows.push(el("div", {}, "• " + name + ": " + why + " ", el("button", { "data-keep": "1", onclick: () => setRetisAnyway(t, true) }, "Run RETIS anyway")));
+  });
+  if (!rows.length) return null;
+  const crossed = stateUnstable(s).length > 0;
+  return el("div", { class: "infobox" }, el("b", {}, crossed ? "✗ Crossed out: not stable in its MD at this temperature" : "RETIS anyway"), ...rows,
+    crossed ? el("div", { class: "hint" }, "Too fast: the plain MD of this state already reaches λ_B of the arrow, so the arrow does not occur in RETIS (take its rate from the MD). Run RETIS anyway when λ_B is too low or the order parameter does not separate the states. An MD problem (blown up, drifting energy): check the time step and thermostat on the MD page.") : "");
+}
+function anywayRow(t) {
+  const why = tooFastWhy(t);
+  if (!why && !t.retis_anyway) return null;
+  return t.retis_anyway ? el("div", { class: "row" }, el("span", { class: "hint" }, "RETIS anyway (chosen by hand: the too-fast check is off)"), el("button", { "data-keep": "1", onclick: () => setRetisAnyway(t, false) }, "undo"))
+    : el("div", { class: "row" }, el("span", { class: "hint" }, "too fast for RETIS: " + why), el("button", { "data-keep": "1", onclick: () => setRetisAnyway(t, true) }, "Run RETIS anyway"));
 }
 function fmtInt(n) { return Math.round(n).toLocaleString("en-US").replace(/,/g, " "); }
 function fmtDur(sec) { return sec < 90 ? Math.round(sec) + " s" : sec < 5400 ? Math.round(sec / 60) + " min" : sec < 172800 ? (sec / 3600).toFixed(1) + " h" : (sec / 86400).toFixed(1) + " days"; }
@@ -3926,7 +3965,8 @@ function drawRetisBody(v, t, pg) {
   SHOWN = { page: "retis", name: v.name, sig: runSig((STATUS || {})[v.name] || v) };
   body.append(el("h2", {}, v.from + " → " + v.to.join(" or ")), el("div", { class: "hint" }, v.name + " — " + runState(v) + " — " + v.dir));
   if (pg.failure) body.append(scriptBox(pg, { run: v.name }, runActive(v)), failBox(pg.failure, pg.log, pg.log_tail, { run: v.name }, "Run RETIS"));
-  if (pg.outcome) body.append(el("div", { class: "infobox" }, el("b", {}, "Does not occur in RETIS: "), pg.outcome.reason || pg.outcome.outcome));
+  if (pg.outcome) body.append(el("div", { class: "infobox" }, el("b", {}, "Does not occur in RETIS: "), pg.outcome.reason || pg.outcome.outcome,
+    t && /fast/.test(pg.outcome.outcome || "") ? el("div", { class: "row" }, el("button", { onclick: () => setRetisAnyway(t, true) }, "Run RETIS anyway"), el("span", { class: "hint" }, "when λ_B is too low or the order parameter does not separate the states")) : ""));
   if (runConverged(v)) body.append(el("div", { class: "infobox" }, el("b", {}, "Converged, stopped by itself: "), v.converged.reason || "the rate's block error does not move anymore", el("div", { class: "hint" }, "Run RETIS leaves it alone. ▶ Continue (Adjust this run, below) runs it on without the automatic stop, to get the rate error further down.")));
   else if (v.autostop_off) body.append(el("div", { class: "hint" }, "Continued after it converged: it runs without the automatic stop (until its rounds end or you stop it)."));
   if (t) body.append(el("div", { class: "row" }, excludeRow(t)));

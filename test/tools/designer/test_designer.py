@@ -1547,3 +1547,36 @@ def test_regenerate_clears_every_inspection_request(tmp_path, monkeypatch):
     assert any(n.startswith("T280: free_to_bound: failed job 77") for n in r["inspected"])
     assert all(v["failure"]["inspected"] for wd, sy in ((tmp_path, s), (member, ms))
                for v in G.md_status(sy, str(wd)).values() if v.get("failure"))
+
+
+def test_retis_anyway_for_a_too_fast_run(tmp_path, monkeypatch):
+    """RETIS anyway: the run's toml gets [designer] retis_anyway, outcome.json is set aside (back on undo while the
+    run has not started); Generate writes the key from the arrow; the flag stays per temperature."""
+    import tomli
+
+    s = system(workdir=str(tmp_path))
+    for t in s["transitions"]:
+        t["interfaces"] = [0.8, 2.9] if t["id"] == "t1" else [-2.9, -0.8]
+    G.generate(s, str(tmp_path))
+    run = tmp_path / "transitions" / "bound_to_free"
+    (run / "outcome.json").write_text(json.dumps({"outcome": "too_fast", "reason": "reaches lambda_B"}))
+    assert G.run_outcome(str(run))
+    r = S.api_retis_anyway({"system": s, "run": "bound_to_free", "on": True}, str(tmp_path))
+    assert r["on"] and len(r["notes"]) == 2 and not G.run_outcome(str(run))
+    assert tomli.load(open(run / "infretis.toml", "rb"))["designer"]["retis_anyway"] is True
+    r = S.api_retis_anyway({"system": s, "run": "bound_to_free", "on": False}, str(tmp_path))
+    assert G.run_outcome(str(run)) and "retis_anyway" not in tomli.load(open(run / "infretis.toml", "rb"))["designer"]
+    # the arrow's flag reaches the run through Generate
+    s["transitions"][0]["retis_anyway"] = True
+    G.generate(s, str(tmp_path / "again"))
+    name = [n for n in os.listdir(tmp_path / "again" / "transitions")
+            if tomli.load(open(tmp_path / "again" / "transitions" / n / "infretis.toml", "rb"))["designer"].get("retis_anyway")]
+    assert len(name) == 1
+    # a decision at one temperature stays there when the network changes at another
+    old = json.loads(json.dumps(s))
+    new = json.loads(json.dumps(s))
+    new["transitions"][0].pop("retis_anyway")
+    member = json.loads(json.dumps(s))
+    member["transitions"][0]["retis_anyway"] = True
+    S.network_delta_into(old, new, member)
+    assert member["transitions"][0].get("retis_anyway") is True
