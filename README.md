@@ -155,7 +155,15 @@ infretissimo log                           # the last lines of its log
 #   ssh -L 8765:localhost:8765 <login node>      (VS Code remote forwards the port by itself)
 # --port N for another port; without a command (infretissimo --workdir my_system) it runs in the
 # terminal until Ctrl+C
+infretissimo play --slurm                  # the same in a SLURM job on a compute node: login nodes are
+                                           # restarted and shared, a job is not
 ```
+
+With `--slurm` the server runs as a job (partition and time limit those of the runs, Settings, or
+`--partition`, `--time`; `--cpus` 2 and `--mem` 8G for itself and its own jobs). `play` waits until it
+listens and opens an ssh tunnel from the login node to it, so `http://localhost:<port>/` works as before
+(VS Code forwards the port by itself). Connected to another login node later? `infretissimo play` there
+opens a tunnel from that one; `fine` cancels the job, `encore` submits it again, `status` asks squeue.
 
 `start` notes the process, machine and port in `~/.infretis_designer/server-<port>.json`: a second
 `start` finds the running server, and on another login node `start` / `stop` say where it runs instead
@@ -166,7 +174,8 @@ Workflow on the page:
 0. **Settings from a toml**: upload an existing `infretis.toml`. Its
    `[engine]` section fills the engine form, its RETIS keys (workers, steps,
    seed, maxlength, zero_momentum, n_jumps, interface_cap, pL, skip,
-   steps_per_iter, chunk_size) fill the settings, and every other key is
+   steps_per_iter, and `[output] chunk_size`, shown in MiB as the designer
+   setting `chunk_mib`) fill the settings, and every other key is
    written unchanged into every generated run (its `[orderparameter]` is
    ignored: each arrow gets its own; interfaces, initial path, load_dir and
    the engine fields are always the designer's). Files the toml only names
@@ -231,7 +240,8 @@ Workflow on the page:
    first error line of its log), in the log, the Output table and on the arrow.
    To reuse a design for another construct (e.g. a longer spacer): Load it,
    give a new project name, drop the new structure files on the states and
-   the new data file on the engine line, then Detect all order parameters:
+   the new data file on the engine line, then select an arrow and press
+   'Detect all without one' next to Detect order parameter:
    replacing a structure resets the order parameters of the state's arrows.
    Cloning in general: Load a project, type a new project name, and Save or
    Generate create the new folder with everything as loaded (states, arrows,
@@ -276,8 +286,20 @@ Workflow on the page:
      H-bond sites in the structures (`op_oxdna.py`: `BlockOpening`,
      `AnyBlockBinding`, `EitherBlockOpening`, with the guard columns).
    The automatic rule picks the clearly changing distance, else contacts,
-   else the aligned projection. `Auto-detect all` does this for every arrow
+   else the aligned projection. `Detect all without one`, next to `Detect
+   order parameter` in the arrow's panel, does this for every arrow
    without an order parameter.
+   **Custom order parameter** (arrows with one head), below the list:
+   `Edit the chosen one…` shows the chosen candidate's class, module and
+   settings as JSON (e.g. the block's pairs, `d_c`, `r_lo`, `sign`);
+   `Own Python file…` takes a file with an infretis `OrderParameter` class
+   (`calculate(system)` returns `[λ, ...]`), whose constructor arguments
+   go into the settings. `Check on the states` evaluates it in the
+   structures (λ must grow from the start to the end state), `Use it for
+   this arrow` makes it the arrow's order parameter (it joins the list).
+   An own file is copied into the run folder; such a run gets no safeguard
+   against the other states (`ForbiddenStates` lives in the designer's
+   modules).
 5. **Interfaces** come from an MD in every state (step 7); until then λ_A
    and λ_B are provisional (20 % inside the A -> B range, or from a `Probe
    <state>` in the arrow's panel: a short MD on the login node). An arrow
@@ -294,6 +316,31 @@ Workflow on the page:
    `README.md` with the λ table, `submit_all.sh` and `system.json` (the
    drawing; reload it with `Load`). Directories that already contain `load/`
    are left alone, and so is an MD folder whose MD is done.
+   **Without SLURM (laptop, Linux or WSL)** the same buttons run the jobs
+   on the machine itself (`localjobs.py`, badge "💻 local jobs" in the
+   toolbar): each job is a background process that waits for the jobs it
+   depends on (as `--dependency=afterok`) and for free cores (the
+   `#SBATCH --cpus-per-task` of the running jobs stay within the machine's
+   cores), with its output in `slurm-<id>.log` and its id in `job.txt` as on
+   a cluster; Stop ends its whole process group. `#SBATCH --time` and
+   `--mem` do not apply. `INFRETISSIMO_JOBS=local` / `slurm` overrides the
+   choice (default: local when `sbatch` is not found). Jobs are listed with
+   `python -m infretis.tools.designer.localjobs list`.
+   **Worker folders**: setting `worker_dir` (default `local`) writes
+   `[runner] worker_dir` into infretis.toml: the trial trajectories of the
+   moves go to the job's scratch folder (`$TMPDIR`) when it is on a local
+   disk, else stay in the run folder; accepted paths always go to `load/`.
+   `run.sh` writes `memory.log` every 5 minutes (programs vs. file cache,
+   cgroup v2).
+   **Cores, threads, GPUs**: *Threads per worker (OMP)* sets
+   `OMP_NUM_THREADS` in run.sh and md.sh; *CPU cores per run* (empty:
+   workers × threads) is `--cpus-per-task` of run.sh, a state MD gets the
+   threads of one worker; *GPUs per job* adds `--gres=gpu:N`. *Advanced
+   SLURM options* takes a text file: its `#SBATCH` lines go into the
+   header after the designer's own (so they win, e.g. `--gres=gpu:a100:2`,
+   `--account`, `--constraint`), its other lines run before the simulation
+   (e.g. `module load cuda`, `nvidia-cuda-mps-control -d` for CUDA MPS).
+   The explanations of all settings are on hover (ⓘ).
 7. **Run MD** submits `md.sh` for every state whose MD is open (new, or
    failed and inspected). Button colours (Run RETIS alike): green = something
    to submit, amber = everything open is queued or running (not pressable),
@@ -358,13 +405,26 @@ Workflow on the page:
    runs live; it is fixed once a run of the state has started. **RETIS** has
    one sheet per run: setup (interfaces, safeguard, path storage), the
    failure box with the end of the SLURM log, and after `Update (inft wham)`
-   (one infinit round with fixed interfaces: the running round from 200
-   paths on, else the last completed one; result cached in
-   `<run>/inspect.json`) the running flux, P_cross(λ), the running rate and
-   P_cross(λ_B), the block errors and the free energy F(λ). **Rates** shows
+   (during the setup rounds all rounds so far combined as infinit combines
+   them, i.e. its combo files plus the running round; in production the
+   production round alone, from 200 paths on, else the last completed
+   round; result cached in `<run>/inspect.json`) the running flux,
+   P_cross(λ), the running rate and P_cross(λ_B), the block errors and the
+   free energy F(λ). The MD of the start state is drawn into F(λ) only
+   where the two disagree (> 1 k_BT, or a minimum above λ_A), with a note on
+   how many independent MD samples it rests on. **Rates** shows
    the drawing read-only, with the rate of every arrow or, without one, the
    state of its run (running, failed, does not occur); a click opens the
-   RETIS or MD sheet.
+   RETIS or MD sheet. **CV analysis → CV + predictive power** has one sheet
+   per run: for every interface λ_c, cv-profet
+   (https://github.com/wilkek/cv-profet; `[settings] cv_profet_dir`,
+   `CV_PROFET_ROOT` or `../cv-profet` next to the checkout) scores every
+   column of the order data by where the paths first cross λ_c, weighted
+   as in the rate analysis: T_A, the reactive share P_A, the skill
+   K = (T_A − P_A)/(1 − P_A) (a useless CV scores T_A ≈ P_A) and a noise
+   level (outcomes shuffled). The densities of reactive and unreactive
+   paths of the chosen CV, and K along λ. "compute" writes
+   `<run>/predictive.json`.
    Panel 9 is the 2D free energy F(λ, y), y another column of order.txt
    (oxDNA: the other block's open pairs by default, or the segment
    distance, ...). Update computes it by itself once the rate has

@@ -61,10 +61,19 @@ Always on (core): Drawing, MD, RETIS, Rates.
      **Home** button in the toolbar, or with `?home` in the URL.
 - Backend: `prefs.py` (load/save, recent list, validation). **Done (backend).**
 
+### 1.3b Laptops and local disks (done 2026-12-13)
+
+- Local mode (`localjobs.py`): without `sbatch` the Run / Stop / Restart buttons run md.sh / run.sh as
+  background processes (dependencies, core sharing, job.txt + slurm-<id>.log as on a cluster).
+- infretis `[runner] worker_dir` (repex.py): "local" = trial trajectories on the job's local scratch disk
+  ($TMPDIR, checked from /proc/mounts: no RAM disk, no network file system), per-run subfolder; designer
+  setting `worker_dir`, default "local". Runs pinned to older frozen code ignore it.
+- run.sh writes memory.log (anon vs file cache) to settle how much memory a run needs.
+
 ### 1.4 Outsourcing the RETIS runs (core feature, not a module)
 
-Background: on 2026-12-12 the designer runs of `b7n13b9` filled the 200 GB home quota and all
-eight RETIS jobs failed. The designer now offers to move the runs to a larger storage area.
+Background: on 2026-12-12 InfRETISsimo runs of `b7n13b9` filled the 200 GB home quota and all
+eight RETIS jobs failed. InfRETISsimo now offers to move the runs to a larger storage area.
 
 - **Only the RETIS runs move**, never the project folder: `transitions/` and `transitions_failed/`
   go to the folder the user enters, and become symlinks in the project. `system.json`, the state
@@ -138,6 +147,21 @@ the free-energy level diagram and the barriers below.
   relative to the fastest arrow), or with a temperature series the Arrhenius E_a per
   arrow (3b); drawn as the tops between levels in the diagram above.
 
+### 2.2 MD overlay in a run's free-energy plot, only when they disagree (user 2026-12-12, not started)
+
+Case found in b7n13b9 free_to_mono7: the RETIS F(λ) dips by ~0.5 k_BT just after λ_A and rises
+to +3 k_BT below it, while the 1M-frame MD in the start state (md_lambdas.npz, same OP column)
+is flat from −45 to −23 and only rises above λ_A (unconverged [0⁻] in a broad, slow basin, not
+a wrong λ_A). User: "only relevant in such a special case. only make an overlay then."
+
+- Compute F_MD(λ) = −ln p(λ) from the start state's MD (already stored per run as a column of
+  md/<state>/md_lambdas.npz) and compare it with the RETIS F(λ) where both have data (around
+  λ_A, shifted to agree on the MD side's mean in the overlap).
+- Show the MD curve in the RETIS page's free-energy plot only when they disagree by more than
+  ~1 k_BT or the RETIS curve has a minimum above λ_A, with one line saying which one to
+  trust and why (RETIS [0⁻] not converged / MD too short: correlation time vs MD length).
+- Otherwise no overlay, nothing extra on the page.
+
 ## 3. Temperature series + Arrhenius (module `temperature`)
 
 Not a separate page: the **Rates page gets a temperature axis**.
@@ -194,7 +218,20 @@ Not a separate page: the **Rates page gets a temperature axis**.
 - Output: T_A and skill K per CV at λ_A and at chosen P_A levels (0.25 / 0.5 / 0.75), ranking by
   mechanism family, best CV pair, CV profiles of reactive vs unreactive paths; per temperature
   with the `temperature` module.
-- Reuse the `cv-profet` code of the CsPbBr3 paper (location still to be given by the user).
+- Reuse the `cv-profet` code of the CsPbBr3 paper: https://github.com/wilkek/cv-profet, found via
+  `[settings] cv_profet_dir`, `CV_PROFET_ROOT` or `../cv-profet` next to the checkout.
+
+Done (2026-12-12, first part, without the CV cache of step 4): `predictive.py` scores the columns of
+the run's order data (stored for every path, also after a release) at every current interface λ_c:
+the CV row where a path first crosses λ_c, its WHAM weight (inftools `get_path_weights`, same paths
+as the rate: setup rounds combined, production alone) and whether it reaches λ_r (default λ_B).
+Per λ_c: T_A per CV, P_A, the skill K = (T_A − P_A)/(1 − P_A) (a useless CV scores T_A ≈ P_A) and a
+noise level (best CV with the outcomes shuffled; with few reactive paths it is high, e.g. K ≈ 0.37
+at λ_A of mono7_to_bivalent, so nothing beats noise there yet). Result in the run's
+`predictive.json`; page: CV analysis → CV + predictive power, one sheet per run (λ_c chooser,
+ranked table, reactive/unreactive densities of the chosen CV, K along λ with the noise level).
+Open: chosen P_A levels (0.25/0.5/0.75), best CV pair, mechanism families, per temperature, and the
+CVs of the library (step 4).
 
 ## 6. Crystal defects (module `crystal`)
 
@@ -257,9 +294,11 @@ Tests: `test/tools/designer/test_modules.py` (18 tests; the whole designer suite
 | 1b | landing page + Home button + module switches in `server.py` / `index.html` | landing page (recent projects with facts, new project, open a folder, forget), ⌂ Home, remembered project/page/run/state done; module switches come with the first module (3b); templates (oxDNA / crystal) later |
 | 2b | Rates page uses `network.py` (populations, F, detailed balance) | done (`state_network.py`): F ± error per state in the panel and the state boxes, groups + pairwise ΔF + missing arrows while incomplete, detailed-balance check; MFPTs not shown yet |
 | 2c | Rates page view clean-up: no overlapping labels, no "0" rates, free-energy level diagram with barriers (§2.1) | labels, fit, no "0" rates, draggable boxes done (47a6779); level diagram + barriers open |
+| 2e | custom order parameter per arrow: edit the chosen one (settings as JSON) or an own Python file, checked on the states (`/api/custom_op`, kind "custom"); Detect all moved from the toolbar into the arrow's panel | done 2026-12-12 (user request); own modules get no ForbiddenStates safeguard; one-head arrows only |
+| 2d | MD F(λ) overlay in a run's free-energy plot, shown only when it disagrees with RETIS (§2.2) | noted 2026-12-12, not started |
 | 3b | temperature axis: generate per-T folders, selector, Arrhenius plots | done (`temperature.py`): 🌡 dialog adds temperatures, toolbar selector switches, Rates card: k(T) with error bars + weighted fit per arrow (E_a as E_a/k_B, in k_BT_base, eV for K), F of the states per T, prediction of rates and F at any T. Later: phases, branching-fraction fits on the page, state/background plots vs T, drawing edits synced to members |
 | 4 | CV cache + CV page + free energy | ready to start: [0-] weights available since the inftools upstream merge (fb0aa26) |
-| 5 | predictive power page | after 4, needs cv-profet location |
+| 5 | predictive power page | first part done (order-data CVs, T_A, skill K, noise level); pairs, P_A levels, library CVs open |
 | 6 | crystal mode: level 1 drawing → level 2 spglib detection → `DefectHop` OP → level 3 | last |
 
 Upstream infretis main (2026.1.1) and inftools main are merged into `packed_store_gui`
@@ -271,3 +310,39 @@ Upstream infretis main (2026.1.1) and inftools main are merged into `packed_stor
    (default) vs one run per channel — confirm the default.
 2. Flips: only typed in / from MD (as in the paper), or also a RETIS run with an orientation OP?
 3. Where does `cv-profet` live?
+
+## 9. Long-term projects (user 2026-12-14; after §1–§6)
+
+Taken over from the MAPbI₃ work (claude.ai docs "MAPbI3" → Research plan, methods and software track,
+and "MAPbI3 vacancy migration: two-paper plan"). Not started; each becomes an engine or run option of
+InfRETISsimo, set in the GUI and written into the run's toml.
+
+### 9.1 Machine learning on the run (active learning inside RETIS)
+- **Guard as its own section.** Physical checks at every phase point (temperature, bond-length ranges,
+  contact cutoffs, coordination; for MAPbI₃ C–H ≥ 1.30 Å, Pb–I coordination): a failing path is rejected,
+  the run goes on. Today the checks live in the MAPbI₃ order parameter; move them into a `[guard]`
+  section that works with any order parameter and any engine (InfRETISsimo: per-element-pair limits
+  proposed from the state MDs).
+- **Ensemble uncertainty.** An MLP ensemble (split or seed models) gives σ_F during the run; frames
+  above a threshold are collected (MAPbI₃ test: every 5th phase point, 139 uncertain frames in 1 h,
+  +37 % cost). Show σ_F along λ per run.
+- **Active learning loop.** Uncertain frames → DFT single points (job per batch, settings from the
+  project) → retrain → swap the model into the running runs at a path boundary (as MODEL_SWITCH.txt by
+  hand for MAPbI₃), with a stopping rule: no new uncertain frames over a set number of cycles.
+  Paths sampled with the old model stay; the switch point is recorded per run (like `cv_layouts`).
+- **Multi-fidelity (in the spirit of Quantis).** A fast model (NEP) for [0⁻], exploration, interface
+  placement and frame collection, the accurate one (Allegro) for the transition ensembles. Needs one
+  engine per ensemble group in infretis (open: check what infretis supports; the "per-group engine"
+  item of the designer).
+- **Rate uncertainty from the potential:** the same run with two or three ensemble members, the spread
+  of k next to its statistical error (Rates page).
+
+### 9.2 Embedding
+Placeholder: not described in the MAPbI₃ artifacts that could be read. To fill in with the user (which
+embedding, e.g. a QM or accurate-MLP region around the defect inside a cheaper outer region, and where
+it enters the run: engine, order parameter or guard).
+
+### 9.3 Nonadiabatic RETIS
+Placeholder: not described in the MAPbI₃ artifacts that could be read. To fill in with the user (which
+electronic states, surface hopping or another scheme in the engine, and what changes in path sampling:
+shooting with the electronic state, time reversal of the hopping, rates between electronic states).

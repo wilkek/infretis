@@ -76,7 +76,8 @@
   label.f input[type=text], label.f input[type=number], label.f select, label.f textarea { width:100%; padding:4px 6px; border:1px solid var(--line); border-radius:4px; font:inherit; }
   label.f textarea { font-family:ui-monospace, monospace; font-size:12px; min-height:48px; }
   .hint { color:var(--muted); font-size:12px; }
-  .hint.doc { margin:4px 0 8px; line-height:1.35; }
+  .hint.doc { margin:4px 0 8px; line-height:1.35; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; cursor:help; }
+  label.f i.info { font-style:normal; color:var(--muted); font-size:11px; margin-left:4px; cursor:help; }
   svg { width:100%; height:100%; background:
       linear-gradient(90deg, rgba(0,0,0,.04) 1px, transparent 1px) 0 0/24px 24px,
       linear-gradient(rgba(0,0,0,.04) 1px, transparent 1px) 0 0/24px 24px; cursor:default; }
@@ -326,6 +327,10 @@
   .pbar.done > div { background:var(--ok); } .pbar.stopped > div { background:#94a3b8; }
   .state rect.bar.trk { fill:#e5e7eb !important; }
   .hintmark { color:#b45309; font-weight:700; margin-left:4px; cursor:help; }
+  /* converged: a check mark (shape, not only colour) in the Okabe-Ito bluish green, readable with colour-vision deficiency */
+  .dot.conv { background:none; width:auto; height:auto; border:none; border-radius:0; box-shadow:none; color:#009E73; font-weight:800; font-size:13px; line-height:1; vertical-align:-1px; }
+  .dot.conv::before { content:"\2713"; }
+  .edge.run-converged path:not(.hit) { stroke:#009E73; stroke-width:3.5px; }
   .lbcheck { border:1px solid var(--line); border-left:4px solid #94a3b8; background:#f8fafc; border-radius:10px; padding:8px 10px; margin:8px 0; }
   .lbcheck.ok { border-left-color:#16a34a; background:#f0fdf4; } .lbcheck.warn { border-left-color:#f59e0b; background:#fffbeb; } .lbcheck.bad { border-left-color:#dc2626; background:#fef2f2; }
   .failbox { border-left:4px solid var(--bad); } .failbox.seen { border-left-color:#94a3b8; }
@@ -769,24 +774,23 @@
 </head>
 <body>
 <header>
-  <span class="brand" role="img" aria-label="InfRETISsimo" title="InfRETISsimo: the rate-system designer of infretis"><svg class="clef" viewBox="-16 -23 32 46" aria-hidden="true"><defs><linearGradient id="clefgrad" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#4f46e5"/><stop offset="1" stop-color="#7c3aed"/></linearGradient></defs><g fill="none" stroke="url(#clefgrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path transform="rotate(-60)" d="M0,0 C5,-7.5 13.5,-7.5 13.5,0 C13.5,7.5 5,7.5 0,0 C-5,-7.5 -13.5,-7.5 -13.5,0 C-13.5,7.5 -5,7.5 0,0"/><path d="M4.5,-21 C2,-9 -1,7 -2.5,16 C-3.2,20.5 -8.5,20.5 -8,16.5"/></g><circle cx="-7.2" cy="16.8" r="2.3" fill="#7c3aed"/></svg><strong>RETISsimo</strong></span><svg class="tagline" viewBox="0 0 200 36" role="img" aria-label="compose your rate network"><title>compose your rate network: a reactive path from λ_A (lowest line) across the interfaces to λ_B (top line)</title><g class="staff"><line x1="0" x2="186" y1="6" y2="6" class="edge"/><line x1="0" x2="186" y1="12" y2="12"/><line x1="0" x2="186" y1="18" y2="18"/><line x1="0" x2="186" y1="24" y2="24"/><line x1="0" x2="186" y1="30" y2="30" class="edge"/></g><path id="tagpath" d="M2,34 C20,35 26,26 42,28 S62,20 78,23 S100,13 116,16 S140,6 162,6" fill="none"/><text dominant-baseline="central"><textPath href="#tagpath" startOffset="0">compose your rate network</textPath></text><ellipse cx="174" cy="6" rx="4" ry="2.8" transform="rotate(-22 174 6)" class="note"/><line x1="177.6" x2="177.6" y1="6" y2="24" class="stem"/></svg>
+  <span class="brand" role="img" aria-label="InfRETISsimo" title="InfRETISsimo: the rate-system designer of infretis"><svg class="clef" viewBox="-16 -23 32 46" aria-hidden="true"><defs><linearGradient id="clefgrad" x1="0" y1="0" x2="0.6" y2="1"><stop offset="0" stop-color="#4f46e5"/><stop offset="1" stop-color="#7c3aed"/></linearGradient></defs><g fill="none" stroke="url(#clefgrad)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path transform="rotate(-60)" d="M0,0 C5,-7.5 13.5,-7.5 13.5,0 C13.5,7.5 5,7.5 0,0 C-5,-7.5 -13.5,-7.5 -13.5,0 C-13.5,7.5 -5,7.5 0,0"/><path d="M4.5,-21 C2,-9 -1,7 -2.5,16 C-3.2,20.5 -8.5,20.5 -8,16.5"/></g><circle cx="-7.2" cy="16.8" r="2.3" fill="#7c3aed"/></svg><strong>RETISsimo</strong></span><svg class="tagline" viewBox="0 0 200 36" role="img" aria-label="compose your rate network"><title>compose your rate network: a reactive path from λ_A (lowest line) across the interfaces to λ_B (top line)</title><g class="staff"><line x1="0" x2="186" y1="6" y2="6" class="edge"/><line x1="0" x2="186" y1="12" y2="12"/><line x1="0" x2="186" y1="18" y2="18"/><line x1="0" x2="186" y1="24" y2="24"/><line x1="0" x2="186" y1="30" y2="30" class="edge"/></g><path id="tagpath" d="M2,24 C20,25 26,18.5 42,20 S62,14 78,16.5 S100,11 116,13 S140,11.5 162,11.5" fill="none"/><text dominant-baseline="central"><textPath href="#tagpath" startOffset="0">compose your rate network</textPath></text><ellipse cx="174" cy="6" rx="4" ry="2.8" transform="rotate(-22 174 6)" class="note"/><line x1="177.6" x2="177.6" y1="6" y2="24" class="stem"/></svg>
   <button id="btn-home" title="the start page: recent projects, a new project, open a folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="roof" d="M2.5,11.5 L12,3.5 L21.5,11.5"/><path d="M5.5,9.5 V20.5 H18.5 V9.5"/><g class="note"><ellipse cx="10.4" cy="17.2" rx="2.2" ry="1.6" transform="rotate(-22 10.4 17.2)"/><path d="M12.4,16.6 V9.8 C13.6,11 15.4,11.4 15.6,13.4"/></g></svg><span class="hl">Home</span></button>
   <button id="btn-colors" title="project colours: the colour of every state box, a new random palette (picked when a project is set up, so projects are not confused)"><span class="pdot"></span></button>
   <button id="btn-temps" title="temperature series: the same rate network at several temperatures (each temperature is a project of its own), Arrhenius fits on the Rates page">🌡 Temperatures…</button>
   <select id="tsel" title="switch to another temperature of this series"></select>
-  <input type="text" id="sysname" placeholder="project name" size="30" title="the name of the project (shown here; saved in its system.json). Renaming changes the name only, never the folder (⧉ Copy to… makes a copy elsewhere). A new drawing: its first name (Enter) makes its folder inside the folder the designer was started in">
+  <input type="text" id="sysname" placeholder="project name" size="30" title="the name of the project (shown here; saved in its system.json). Renaming changes the name only, never the folder (⧉ Copy to… makes a copy elsewhere). A new drawing: its first name (Enter) makes its folder inside the folder InfRETISsimo was started in">
   <input type="hidden" id="workdir">
   <span id="workdir-show" class="wdshow" title="the project folder"><span class="wd-head"></span><span class="wd-tail"></span></span>
   <button id="btn-wd-copy" class="wdbtn" title="copy the path of the project folder">📋</button>
   <button id="btn-wd-reveal" class="wdbtn" title="show the project folder in 'Files on the server'">📂</button>
   <span id="workdir-info" class="hint"></span>
   <button id="btn-copyto" title="copy this project into another folder: its system.json (drawing, settings, engine and its files); not its MDs and runs. Then open the copy or stay here.">⧉ Copy to…</button>
-  <button id="btn-restart-server" title="restart the designer server with the newest code (as infretissimo encore); the SLURM jobs of the runs go on, the page reloads by itself">⟳ Server</button>
+  <button id="btn-restart-server" title="restart the InfRETISsimo server with the newest code (as infretissimo encore); the SLURM jobs of the runs go on, the page reloads by itself">⟳ Server</button>
   <button id="btn-theme" title="colour theme: auto / light / dark">◐</button>
   <button id="btn-sound" title="sounds: a note per page (do re mi fa so), a short tune when something is done, a fanfare when a run converges">🔊</button>
   <span id="save-state" class="hint" title="everything is saved by itself as system.json in the project folder, about a second after a change (Ctrl+S: at once)"></span>
   <div class="hactions">   <!-- the action buttons: always the second row of the header, from its left edge -->
-  <button id="btn-auto" title="pick an order parameter for every arrow without one">Detect all order parameters</button>
   <span class="split"><button id="btn-generate" title="write the folders: md/<state>/ (an MD job per state) and one run directory per arrow; when runs exist already, it asks which of them to write anew from scratch (none by default)">Generate runs</button><button id="btn-regen" title="apply updated settings to runs that have started (keep their paths), or write the state MDs anew; from scratch: Generate runs itself">▾</button>
     <div id="regen-menu" class="menu" hidden>
       <button data-mode="settings">Regenerate runs: apply the current settings (keep paths and progress)</button>
@@ -804,6 +808,7 @@
     <div id="stopall-all-menu" class="menu runmenu" hidden><button data-what="stop">Stop all in all temperatures…</button></div></span>
   <button id="btn-outsource" title="move the RETIS runs of this project (transitions/ and transitions_failed/) to another storage area, e.g. project space; they stay reachable through symlinks, the project folder stays where it is">Outsource runs…</button>
   <button id="btn-status" title="open the status window: the MD of every state, the progress of every run, its setup and its rate (looks again at the cluster now; the page also does that every minute while a job runs)">Status</button>
+  <span id="jobmode" class="hint" hidden></span>
   </div>
   <span id="busy" class="hint"></span>
 </header>
@@ -862,6 +867,7 @@
       <div><svg viewBox="0 0 46 16"><path d="M2,8 L40,8" stroke="#334155" stroke-width="2" fill="none"/><path d="M34,3 L42,8 L34,13 z" fill="#334155"/></svg>one arrow = one RETIS run (A → B)</div>
       <div><svg viewBox="0 0 46 16"><path d="M2,8 L18,8" stroke="#334155" stroke-width="3" fill="none"/><circle cx="18" cy="8" r="2.5" fill="#334155"/><path d="M18,8 L38,2 M18,8 L38,14" stroke="#334155" stroke-width="1.6" fill="none"/><path d="M34,0 L42,2 L36,7 z M34,16 L42,14 L36,9 z" fill="#334155"/></svg>fork = one run with several end states</div>
       <div><svg viewBox="0 0 46 16"><path d="M2,8 L40,8" stroke="#334155" stroke-width="2" stroke-dasharray="4 3" fill="none"/></svg>dashed = still missing something</div>
+      <div><svg viewBox="0 0 46 16"><path d="M2,8 L40,8" stroke="#009E73" stroke-width="3.5" fill="none"/></svg><span style="color:#009E73;font-weight:800">&#10003;</span>&nbsp;thick bluish green = rate converged (block error &lt; 50 %, stable running rate)</div>
       <div class="keys"><kbd>Del</kbd> delete selection &nbsp; <kbd>Esc</kbd> leave a tool &nbsp; <kbd>Ctrl+S</kbd> save &nbsp; <kbd>Ctrl+Z</kbd> undo &nbsp; <kbd>Ctrl+Y</kbd> redo &nbsp; <kbd>Ctrl</kbd>+wheel zoom &nbsp; drag the empty canvas: move the view &nbsp; right click: unselect &nbsp; drop structure files on a state, the canvas or the right panel &nbsp; double-click a folder in 'Files on the server' to open it as the project &nbsp; Lasso: drag a box around states</div>
     </div>
     <button class="legend-clip" id="legend-clip" title="hide the explanation"><svg viewBox="0 0 24 30" aria-hidden="true">
@@ -963,6 +969,7 @@ function fieldInput(f, value) {
   const lab = document.createElement("label"); lab.className = "f";
   if (f.help) lab.title = f.help;
   lab.append(f.label);
+  if (f.help) lab.append(el("i", { class: "info" }, "ⓘ"));
   let inp;
   if (f.type === "select") { inp = sel(f.options, value ?? f.default); }
   else if (f.type === "bool") { inp = sel([{ value: "true", label: "yes" }, { value: "false", label: "no" }], String((value ?? f.default) ? true : false)); }
@@ -972,16 +979,40 @@ function fieldInput(f, value) {
   lab.append(inp);
   const note = f.note ? el("span", { class: "hint" }) : null;
   if (note) { note.textContent = f.note(); lab.append(note); }
-  if (f.help) { const h = document.createElement("span"); h.textContent = f.help; lab.append(h); }
   inp.addEventListener("change", () => {
     if (f.type === "int") {   // whole numbers only, at least f.min; empty = the default
       const t = inp.value.trim();
       if (t !== "" && (!/^\d+$/.test(t) || (f.min && +t < f.min))) { log(f.label + ": " + (/^\d+$/.test(t) ? "at least " + f.min : "a whole number, not " + t), "bad"); inp.classList.add("invalid"); return; }
       inp.classList.remove("invalid"); f._set(t === "" ? "" : parseInt(t, 10)); if (note) note.textContent = f.note(); renderMdNotes(); return;
     }
-    const v = f.type === "bool" ? inp.value === "true" : inp.value; f._set(v);
+    let v = f.type === "bool" ? inp.value === "true" : inp.value;
+    if (f.fix) {   // e.g. a memory without a unit: 64 -> 64G (SLURM would read 64 MB)
+      try { const w = f.fix(v); if (w !== v) { log(f.label + ": " + v + " → " + w, "ok"); inp.value = w; } v = w; inp.classList.remove("invalid"); }
+      catch (e) { log(e.message, "bad"); inp.classList.add("invalid"); return; }
+    }
+    f._set(v);
   });
   if (note) lab.dataset.mdnote = "1", lab._note = () => { note.textContent = f.note(); };
+  return lab;
+}
+// advanced SLURM options: an uploaded text file (#SBATCH lines into the header, other lines before the run)
+function slurmExtraField(label) {
+  const lab = el("label", { class: "f" }); lab.title = SETTINGS_HELP.slurm_extra || "";
+  lab.append(label, el("i", { class: "info" }, "ⓘ"));
+  const inp = document.createElement("input"); inp.type = "file";
+  const st = el("span"), clear = el("button", { type: "button" }, "remove");
+  const show = () => {
+    const txt = sys.settings.slurm_extra || "", n = txt.split("\n").filter(x => x.trim()).length;
+    const nsb = txt.split("\n").filter(x => /^\s*#SBATCH\b/.test(x)).length;
+    st.textContent = txt ? n + " lines (" + nsb + " #SBATCH)" : "none"; st.title = txt; clear.hidden = !txt;
+  };
+  const take = async file => { sys.settings.slurm_extra = await readFile(file); show(); log("advanced SLURM options: " + file.name + " (applies to the runs generated from now on)", "ok"); };
+  inp.onchange = () => take(inp);
+  clear.onclick = ev => { ev.preventDefault(); sys.settings.slurm_extra = ""; inp.value = ""; show(); };
+  lab.ondragover = ev => { if (ev.dataTransfer && hasDrop(ev.dataTransfer)) { ev.preventDefault(); ev.stopPropagation(); ev.dataTransfer.dropEffect = "copy"; lab.classList.add("dropping"); } };
+  lab.ondragleave = () => lab.classList.remove("dropping");
+  lab.ondrop = async ev => { ev.preventDefault(); ev.stopPropagation(); lab.classList.remove("dropping"); try { const fs = await filesFromDrop(ev.dataTransfer); if (fs.length) await take(fs[0]); } catch (e) { log(e.message, "bad"); } };
+  lab.append(inp, el("div", { class: "row" }, st, clear)); show();
   return lab;
 }
 // engine settings that define the ensemble (and the MD statistics behind lambda_A / lambda_B): fixed once an MD has started.
@@ -1029,7 +1060,7 @@ function renderEngineForm() {
   e.files.forEach(f => {
     const lab = document.createElement("label"); lab.className = "f"; lab.append(f.label + (f.required ? " *" : "")); if (f.help) lab.title = f.help;
     const inp = document.createElement("input"); inp.type = "file";
-    const st = document.createElement("span"); st.textContent = sys.engine.files[f.key] ? "loaded (" + sys.engine.files[f.key].length + " chars)" : (f.help || "");
+    const st = document.createElement("span"); st.textContent = sys.engine.files[f.key] ? "loaded (" + sys.engine.files[f.key].length + " chars)" : "not loaded";
     inp.onchange = async () => { sys.engine.files[f.key] = await readFile(inp); st.textContent = "loaded: " + inp.files[0].name; renderSteps(); };
     lab.ondragover = ev => { if (ev.dataTransfer && hasDrop(ev.dataTransfer)) { ev.preventDefault(); ev.stopPropagation(); ev.dataTransfer.dropEffect = "copy"; lab.classList.add("dropping"); } };
     lab.ondragleave = () => lab.classList.remove("dropping");
@@ -1037,15 +1068,16 @@ function renderEngineForm() {
     lab.append(inp, st); files.append(lab);
   });
   const form2 = $("#settings-form"); form2.innerHTML = "";
-  const BASIC = new Set(["workers", "slurm_partition", "slurm_time", "slurm_mem", "env_line", "run_code", "md_steps", "md_time", "md_skip", "md_ensemble", "forbid_other_states", "probe_subcycles", "stop_when_converged"]);
+  const BASIC = new Set(["workers", "omp_threads", "slurm_cpus", "slurm_gpus", "slurm_extra", "slurm_partition", "slurm_time", "slurm_mem", "env_line", "run_code", "md_steps", "md_time", "md_skip", "md_ensemble", "forbid_other_states", "probe_subcycles", "stop_when_converged"]);
   const adv = el("details", { class: "adv" }, el("summary", {}, "Advanced RETIS / infinit settings (path length, infinit rounds, seed, ...)"));
-  const labels = { workers: "Workers (cores)", maxlength: "Max path length (phase points)", steps_per_iter: "infinit steps per iteration (JSON list)", steps: "Production steps", pL: "infinit pL", skip: "infinit skip fraction", md_steps: "State MD length (MD steps)", md_time: "SLURM time of a state MD", md_skip: "Skipped start of every state MD (equilibration; per state on the MD page)", forbid_other_states: "Safeguard: reject paths entering another state", stop_when_converged: "Stop a run once its rate's block error does not move", converge_every: "Convergence check every (minutes)", converge_tol: "Block error counts as stable below this relative change", converge_checks: "Stable checks in a row before the stop", probe_nsteps: "Probe length", probe_subcycles: "MD subcycles (MD steps between recorded frames)", interface_margin: "Provisional interface margin (fraction of A->B, before the MD)", n_jumps: "n_jumps", seed: "Seed", chunk_size: "Packed chunk size (bytes)", slurm_partition: "SLURM partition", slurm_time: "SLURM time", slurm_mem: "SLURM memory", env_line: "Environment line for run.sh (e.g. source env.sh)", run_code: "Code the runs use: live (current code, default) or frozen (copy per commit)", zero_momentum: "Zero total momentum", interface_cap: "interface_cap (optional)", auto_lambda_b: "Move λ_B into B when the paths reaching it are not committed", extra_rounds: "Extra setup rounds while P_cross does not reach λ_B (at most)", converged_tol: "Drop the remaining setup rounds once the interfaces move less than (× spacing)" };
+  const labels = { workers: "Workers", omp_threads: "Threads per worker (OMP)", slurm_cpus: "CPU cores per run", slurm_gpus: "GPUs per job", slurm_extra: "Advanced SLURM options (file)", worker_dir: "Worker folders", keep_frames: "Keep the frames of every path", maxlength: "Max path length (phase points)", steps_per_iter: "infinit steps per iteration (JSON list)", steps: "Production steps", pL: "infinit pL", skip: "infinit skip fraction", md_steps: "State MD length (MD steps)", md_time: "SLURM time of a state MD", md_skip: "Skipped start of every state MD (equilibration; per state on the MD page)", forbid_other_states: "Safeguard: reject paths entering another state", stop_when_converged: "Stop a run once its rate's block error does not move", converge_every: "Convergence check every (minutes)", converge_tol: "Block error counts as stable below this relative change", converge_checks: "Stable checks in a row before the stop", probe_nsteps: "Probe length", probe_subcycles: "MD subcycles (MD steps between recorded frames)", interface_margin: "Provisional interface margin (fraction of A->B, before the MD)", n_jumps: "n_jumps", seed: "Seed", chunk_mib: "Packed chunk size (MiB)", slurm_partition: "SLURM partition", slurm_time: "SLURM time", slurm_mem: "SLURM memory (GB if no unit)", env_line: "Environment line for run.sh (e.g. source env.sh)", run_code: "Code the runs use: live (current code, default) or frozen (copy per commit)", zero_momentum: "Zero total momentum", interface_cap: "interface_cap (optional)", auto_lambda_b: "Move λ_B into B when the paths reaching it are not committed", extra_rounds: "Extra setup rounds while P_cross does not reach λ_B (at most)", converged_tol: "Drop the remaining setup rounds once the interfaces move less than (× spacing)" };
   Object.entries(labels).forEach(([k, label]) => {
     if (k === "maxlength") return;   // in the engine block, next to the subcycles
+    if (k === "slurm_extra") { form2.append(slurmExtraField(label)); return; }
     const def = DEFAULTS[k];
     let f;
     if (k === "slurm_partition" && PARTITIONS.length) {
-      // the partitions of the cluster the designer runs on (sinfo); a saved one from another cluster stays visible
+      // the partitions of the cluster InfRETISsimo runs on (sinfo); a saved one from another cluster stays visible
       const curP = sys.settings[k] || "", opts = [{ value: "", label: "(cluster default)" }].concat(PARTITIONS.map(x => ({ value: x, label: x })));
       if (curP && !PARTITIONS.includes(curP)) opts.unshift({ value: curP, label: curP + " — not on this cluster: pick another" });
       f = { key: k, label, type: "select", options: opts, default: "" };
@@ -1057,12 +1089,17 @@ function renderEngineForm() {
     else if (k === "converge_checks") f = { key: k, label, type: "int", min: 1, placeholder: String(def), default: "" };
     else if (k === "forbid_other_states") f = { key: k, label, type: "select", options: [{ value: "yes", label: "yes (default)" }, { value: "no", label: "no" }], default: String(def ?? "yes") };
     else if (k === "probe_nsteps") f = { key: k, label, type: "select", options: [100, 300, 500, 1000, 3000].map(n => ({ value: String(n), label: n + " phase points" })), default: String(def) };
-    else if (k === "probe_subcycles") f = { key: k, label, type: "int", min: +engineSubcycles() || 1, placeholder: String(engineSubcycles()), default: "", note: () => "empty = the engine's " + engineSubcycles() + "; at least that (RETIS needs the finer resolution, the MD only the λ statistics). " + mdStepsNote() };
+    else if (k === "probe_subcycles") f = { key: k, label, type: "int", min: +engineSubcycles() || 1, placeholder: String(engineSubcycles()), default: "", note: () => mdStepsNote() };
     else if (k === "auto_lambda_b") f = { key: k, label, type: "select", options: [{ value: "yes", label: "yes (default): before production, after every short round" }, { value: "no", label: "no: λ_B stays" }], default: String(def ?? "yes") };
     else if (k === "extra_rounds") f = { key: k, label, type: "select", options: [0, 1, 2, 3, 5, 10, 20].map(n => ({ value: String(n), label: n ? n + " (as long as the last setup round)" : "0: never" })), default: String(def ?? 5) };
     else if (k === "converged_tol") f = { key: k, label, type: "select", options: [{ value: "0", label: "0: never, run all setup rounds" }, { value: "0.1", label: "0.1 (strict)" }, { value: "0.2", label: "0.2 (default)" }, { value: "0.3", label: "0.3" }], default: String(def ?? 0.2) };
-    else if (k === "interface_cap") f = { key: k, label: "interface_cap (λ cap)", type: "text", placeholder: "auto", default: "", note: () => "empty / auto: infinit sets it after every round at λ₉₀ (≥ 90 % of the paths from there go on to λ_B); a number: fixed; none: no cap" };
+    else if (k === "interface_cap") f = { key: k, label: "interface_cap (λ cap)", type: "text", placeholder: "auto", default: "" };
     else if (k === "keep_frames") f = { key: k, label, type: "select", options: [{ value: "no", label: "no (default): only the order data of old paths" }, { value: "yes", label: "yes: CVs can be computed afterwards (disk!)" }], default: String(def ?? "no") };
+    else if (k === "chunk_mib") f = { key: k, label, type: "text", placeholder: String(def), default: "" };
+    else if (k === "slurm_mem") f = { key: k, label, type: "text", default: def ?? "", fix: v => { const x = String(v).trim().toUpperCase().replace(/\s+/g, ""); if (/^\d+(\.\d+)?$/.test(x)) return x + "G"; const m = x.match(/^(\d+)([KMGT])B?$/); if (m) return m[1] + m[2]; throw new Error("SLURM memory: a number with a unit, e.g. 32G or 4000M, not " + v); } };
+    else if (k === "omp_threads") f = { key: k, label, type: "int", min: 1, placeholder: "1", default: "" };
+    else if (k === "slurm_cpus") f = { key: k, label, type: "int", min: 1, placeholder: "workers × threads", default: "" };
+    else if (k === "slurm_gpus") f = { key: k, label, type: "int", min: 0, placeholder: "none", default: "" };
     else if (k === "workers") f = { key: k, label, type: "select", options: [1, 2, 4, 8, 16, 32, 64].map(String), default: String(def) };
     else if (k === "steps_per_iter") {
       const cur0 = sys.settings[k], lists = [[20, 40, 80, 160, 320], [50, 100, 200, 400, 800, 1600], [40, 160, 400, 1000, 2000], [100, 200, 400, 800, 1600, 3200, 6400]].map(a => JSON.stringify(a));
@@ -1095,7 +1132,7 @@ function progress() {
     { name: "Engine", done: engineReady(), todo: (() => { const e = ENGINES[sys.engine.class]; const miss = e ? (e.files || []).filter(fl => fl.required && !(sys.engine.files || {})[fl.key]).map(fl => fl.key) : []; return miss.length ? "upload " + miss.join(", ") + " under Engine (drag it from 'Files on the server')" : "choose the MD engine on the left and upload the files it needs"; })() },
     { name: "States", done: st.length >= 2 && st.every(x => x.xyz), todo: st.length < 2 ? "add at least two states (+ State) and upload a structure for each" : "upload a structure for every state (click a dashed state)" },
     { name: "Arrows", done: tr.length > 0 && tr.every(t => targetsOf(t).length), todo: "draw an arrow per rate you want (+ Arrow: start state, then end state); more heads with + Arrow head" },
-    { name: "Order parameters", done: allOp, todo: "select each dashed arrow and press Detect, or use 'Detect all order parameters'" },
+    { name: "Order parameters", done: allOp, todo: "select a dashed arrow and press Detect order parameter (or 'Detect all without one' next to it)" },
     { name: "Generate", done: runs.length > 0 && runs.every(r => r.exists), todo: "press 'Generate runs' to write the MD folder of every state and one run directory per arrow" },
     { name: "MD", done: md.length > 0 && md.every(m => m.done), todo: "press 'Run MD' (an MD job per state; λ_A / λ_B come from its frames), or drop a trajectory made elsewhere on a state's MD line" },
     { name: "RETIS", done: runs.length > 0 && runs.every(r => r.started), todo: "press 'Run RETIS' (sbatch; the runs wait for the MD jobs) and check with Status" },
@@ -1327,8 +1364,9 @@ function k0Sim() { const v = RV(), k = parseFloat(v.k0); if (!(k > 0)) return nu
 function figRate(info, share = 1) {
   const r = info && info.rate; if (!r) return null;
   const re = +r.rel_err;
-  if (r.per_time === undefined) { const v = r.per_phase_point * share; return { text: "k = " + sciText(v, re > 0 ? v * re : 0), unit: "phase point" }; }
-  const c = rateOut(), v = r.per_time * share * c.f, out = { text: "k = " + sciText(v, re > 0 ? v * re : 0), unit: c.unit };
+  // the unit in every label (k = (m ± e) × 10ⁿ s⁻¹), not in the caption
+  if (r.per_time === undefined) { const v = r.per_phase_point * share; return { text: "k = " + sciText(v, re > 0 ? v * re : 0) + " /phase point", unit: "phase point" }; }
+  const c = rateOut(), v = r.per_time * share * c.f, out = { text: "k = " + sciText(v, re > 0 ? v * re : 0) + " " + (SEC[c.unit] ? unitInv(c.unit) : "/" + c.unit.replace(/units$/, "unit")), unit: c.unit };
   const k0 = k0Sim();
   if (k0 && RV().barriers !== false) {   // effective barrier: dF = -k_BT ln(k / k0); its error = the relative error of k
     const e = eOut(), b = -Math.log(r.per_time * share / k0) * e.f, be = re > 0 ? re * e.f : 0;
@@ -1338,11 +1376,11 @@ function figRate(info, share = 1) {
 }
 function rateText(info) {
   if (!info || !info.exists) return "";
-  if (info.slurm && /FAILED|CANCELLED|TIMEOUT|OUT_OF_MEM|NODE_FAIL/.test(info.slurm.state || "")) return "job " + info.slurm.state.toLowerCase().split(" ")[0];
+  if (!runConverged(info) && info.slurm && /FAILED|CANCELLED|TIMEOUT|OUT_OF_MEM|NODE_FAIL/.test(info.slurm.state || "")) return "job " + info.slurm.state.toLowerCase().split(" ")[0];
   if (!info.started) return "generated";
   const r = info.rate;
   if (!r) return `${info.rounds_done} rounds, no rate yet`;
-  return r.per_time !== undefined ? `k = ${r.per_time.toExponential(2)} /${r.time_unit}` : `k = ${r.per_phase_point.toExponential(2)} /phase point`;
+  return (runConverged(info) || runConvNow(info) ? "\u2713 " : "") + (r.per_time !== undefined ? `k = ${r.per_time.toExponential(2)} /${r.time_unit}` : `k = ${r.per_phase_point.toExponential(2)} /phase point`);
 }
 function bez(p, s) { const u = 1 - s; return { x: u * u * p.x1 + 2 * u * s * p.mx + s * s * p.x2, y: u * u * p.y1 + 2 * u * s * p.my + s * s * p.y2 }; }
 // the text of an arrow in a small light box on its outer side (the side it bends to), long text broken into
@@ -1358,7 +1396,7 @@ function boxesHit(r, list, pad) { return list.some(q => r.x < q.x + q.w + pad &&
 function labelOffset(key) { const o = key && sys.layout && sys.layout.labels && sys.layout.labels[key]; return o ? { dx: +o[0] || 0, dy: +o[1] || 0 } : { dx: 0, dy: 0 }; }
 function sideText(g, path, s, items, off = -4, key = null) {
   items = items.filter(l => l && l.text); if (!items.length) return;
-  const lines = items.flatMap(l => wrapWords(l.text, 26).map(text => ({ text, cls: l.cls })));
+  const lines = items.flatMap(l => wrapWords(l.text, /\brate\b/.test(l.cls || "") ? 34 : 26).map(text => ({ text, cls: l.cls })));   // a rate with its unit stays on one line
   const lh = 14, pad = 5, cw = l => /\brate\b/.test(l.cls || "") && !/pending|off/.test(l.cls || "") ? 7.1 : 6.5;   // bold rate lines are wider
   const w = Math.max(...lines.map(l => l.text.length * cw(l))) + 2 * pad, h = lines.length * lh + 2 * pad - 2;
   let nx = -path.uy, ny = path.ux;
@@ -1681,20 +1719,18 @@ function richText(t, str) {
     t.append(k, b, tt);
   });
 }
-// one line under the figure with the units (instead of a unit in every box)
+// one short line under the figure: the temperature and what ± means (the units are in the labels)
 function drawCaption() {
   const b = drawingBox(); if (!b) return;
-  const parts = [];
-  if (RATE_UNITS.size) parts.push("rate constants k in " + [...RATE_UNITS].map(u => SEC[u] ? unitInv(u) : "1/" + u.replace(/units$/, "unit")).join(" / "));
-  const eu = eOut(), T = tempK();
-  if (STATE_FE && STATE_FE.groups) parts.push("free energies F in " + eu.name + (STATE_FE.complete ? "" : " (* from an incomplete network)"));
-  if (k0Sim() && RV().barriers !== false) parts.push("\u0394F\u2021 = \u2212k_BT ln(k/k\u2080), k\u2080 = " + sciText(+RV().k0, 0) + " " + (RV().k0_unit === "sim" ? "1/time unit" : unitInv(RV().k0_unit || "s")));
-  if (T && (eu.name !== "k_BT" || k0Sim())) parts.push("T = " + (+T.toFixed(1)) + " K");
+  const parts = [], T = tempK();
+  if (T) parts.push("T = " + (+T.toFixed(1)) + " K");
+  if (RATE_UNITS.size || (STATE_FE && STATE_FE.groups)) parts.push("\u00b1 error from block error analysis");
+  if (STATE_FE && STATE_FE.groups && !STATE_FE.complete) parts.push("* from an incomplete network");
   if (!parts.length) return;
   const t = document.createElementNS(svgNS, "text"); t.setAttribute("class", "caption"); t.setAttribute("x", b.x0); t.setAttribute("y", b.y1 + 26);
-  richText(t, parts.join("; ") + "; \u00b1 error estimate of the run");
+  richText(t, parts.join("; "));
   $("#placeholder").append(t);
-  CAPTION_BOX = { x: b.x0, y: b.y1 + 14, w: parts.join("; ").length * 6.3 + 190, h: 18 };
+  CAPTION_BOX = { x: b.x0, y: b.y1 + 14, w: parts.join("; ").length * 6.3 + 20, h: 18 };
 }
 // keyboard: Delete removes the selection, Escape leaves a tool / clears the selection
 window.addEventListener("keydown", ev => {
@@ -2234,6 +2270,68 @@ async function uploadStateText(s, name, text) {
   if (isOxdna() && !r.has_orientations) throw new Error("the file has no orientations (c_quat columns or Ellipsoids); the oxDNA engine needs them");
 }
 // the right panel: on the rates page a summary, else the editor of the selection, with what is locked in
+// custom order parameter of an arrow: the chosen one with edited settings, or an own Python file
+let CUSTOM_OP = {};   // arrow id -> {label, cls, module, settings (JSON text), source, result}
+function customFromSection(r) {
+  const sec = Object.assign({}, r.section || {}); const cls = sec.class || "", module = sec.module || ""; delete sec.class; delete sec.module;
+  return { label: r.label || "", cls, module, settings: JSON.stringify(sec, null, 1), source: r.source || "", result: null };
+}
+function pickOwnOpFile(t) {
+  const inp = el("input", { type: "file", accept: ".py" });
+  inp.onchange = async () => {
+    const f = inp.files[0]; if (!f) return; const text = await f.text();
+    const m = text.match(/^class\s+(\w+)\s*\(/m);
+    CUSTOM_OP[t.id] = { label: "", cls: m ? m[1] : "", module: f.name, settings: "{}", source: text, result: null };
+    renderInspector();
+  };
+  inp.click();
+}
+function customOpEditor(t) {
+  const wrap = el("div", { class: "custom-op" });
+  const ed = CUSTOM_OP[t.id];
+  if (!ed) {
+    const edit = el("button", { title: "the chosen order parameter with its settings as editable text (e.g. pairs, d_c, r_lo, sign): check it on the states, then use it", onclick: async () => {
+      busy(true, "reading the order parameter"); try { CUSTOM_OP[t.id] = customFromSection(await api("/api/custom_op", { system: sys, transition: t.id, mode: "start" })); } catch (e) { log(e.message, "bad"); } busy(false); renderInspector();
+    } }, "Edit the chosen one…");
+    if (!t.op) edit.disabled = true;
+    wrap.append(el("div", { class: "row" }, el("span", { class: "hint" }, "Custom order parameter:"), edit,
+      el("button", { title: "your own Python file with an infretis OrderParameter class: calculate(system) returns [λ, ...], λ growing from the start state to the end state; its constructor arguments go into the settings", onclick: () => pickOwnOpFile(t) }, "Own Python file…")));
+    return wrap;
+  }
+  const own = !!ed.source;
+  const res = el("div");
+  const stale = () => { if (ed.result) { ed.result = null; res.innerHTML = ""; } };
+  const inp = (key, attrs) => { const x = el("input", Object.assign({ type: "text", size: 28 }, attrs || {})); x.value = ed[key]; x.oninput = () => { ed[key] = x.value; stale(); }; return x; };
+  const area = (key, rows) => { const x = el("textarea", { rows: String(rows), spellcheck: "false", style: "width:100%;font-family:monospace;font-size:12px" }); x.value = ed[key]; x.oninput = () => { ed[key] = x.value; stale(); }; return x; };
+  wrap.append(el("h3", {}, own ? "Own order parameter" : "Edited order parameter"));
+  wrap.append(el("label", { class: "f" }, "Name", inp("label", { placeholder: "shown in the order-parameter list" })));
+  wrap.append(el("label", { class: "f" }, "Class", inp("cls")));
+  wrap.append(el("label", { class: "f" }, "Module", own ? inp("module") : Object.assign(inp("module"), { readOnly: true, title: "a module of InfRETISsimo" })));
+  wrap.append(el("label", { class: "f" }, "Settings (JSON: the constructor arguments)", area("settings", own ? 4 : 10)));
+  if (own) { const d = el("details", {}, el("summary", {}, "Python file (" + ed.source.split("\n").length + " lines)"), area("source", 14)); wrap.append(d); }
+  const check = el("button", { class: "primary", onclick: async () => {
+    let settings; try { settings = JSON.parse(ed.settings || "{}"); } catch (e) { log("settings: not valid JSON (" + e.message + ")", "bad"); return; }
+    const op = { label: ed.label, section: Object.assign({ class: ed.cls.trim(), module: ed.module.trim() }, settings) }; if (own) op.source = ed.source;
+    busy(true, "evaluating the order parameter on the states"); try { ed.result = (await api("/api/custom_op", { system: sys, transition: t.id, op })).candidate; } catch (e) { ed.result = null; log(e.message.split("\n")[0], "bad"); } busy(false); renderInspector();
+  } }, "Check on the states");
+  wrap.append(el("div", { class: "row" }, check, el("button", { onclick: () => { delete CUSTOM_OP[t.id]; renderInspector(); } }, "Cancel"), own ? el("button", { onclick: () => pickOwnOpFile(t) }, "Other file…") : ""));
+  if (ed.result) {
+    const r = ed.result, a = stateById(t.from), b = stateById(targetsOf(t)[0]);
+    res.append(el("table", {}, el("tr", {}, el("th", {}, "λ in " + a.name), el("th", {}, "λ in " + b.name), el("th", {}, "score")),
+      el("tr", {}, el("td", {}, fmt(r.lambda_a)), el("td", {}, fmt(r.lambda_b)), el("td", {}, fmt(r.score)))));
+    (r.warnings || []).forEach(w => res.append(el("div", { class: "hint warn" }, "⚠ " + w)));
+    const use = el("button", { class: "primary", onclick: () => {
+      if (typeof pushUndo === "function") pushUndo("custom order parameter");
+      t.candidates = (t.candidates || []).filter(c => c.label !== r.label).concat([r]); t.op = r; delete t.interfaces; delete CUSTOM_OP[t.id];
+      log("order parameter of " + a.name + " -> " + b.name + ": " + r.label, "ok"); renderInspector(); draw();
+    } }, "Use it for this arrow");
+    if (!(r.score > 0)) { use.disabled = true; use.title = "λ must grow from the start state to the end state"; }
+    res.append(el("div", { class: "row" }, use));
+  }
+  wrap.append(res);
+  return wrap;
+}
+
 function renderInspector() {
   const box = $("#inspector");
   if (PAGE === "rates") { renderRatesPanel(box); return; }
@@ -2454,7 +2552,11 @@ function renderEditor() {
       log(`${r.candidates.length} candidate(s) (${r.kind}); automatic choice: ${r.auto.label}`, "ok");
     } catch (e) { log(e.message, "bad"); } busy(false); renderInspector(); draw();
   } }, "Detect order parameter");
-  row.append(det); if (!isOxdna()) row.append(pbcSel); box.append(row);
+  row.append(det); if (!isOxdna()) row.append(pbcSel);
+  const without = sys.transitions.filter(x => x !== t && !x.op);
+  if (without.length) row.append(el("button", { title: "pick an order parameter for every arrow without one: " + without.map(x => (byId(x.from) || {}).name + " -> " + targetsOf(x).map(id => (byId(id) || {}).name).join("/")).join(", "), onclick: detectAll },
+    "Detect all without one (" + (without.length + (t.op ? 0 : 1)) + ")"));
+  box.append(row);
   if (t.candidates && t.candidates.length) {
     const lamB = c => (c.lambda_bs && c.lambda_bs.length > 1) ? c.lambda_bs.map(fmt).join(" / ") : fmt(c.lambda_b);
     const candSel = sel(t.candidates.map((c, i) => ({ value: String(i), label: `${c.label}  [λ(A) ${fmt(c.lambda_a)} -> λ(B) ${lamB(c)}]` })),
@@ -2464,9 +2566,11 @@ function renderEditor() {
       const hdr = el("tr", {}, el("th", {}, "λ in " + a.name)); targets.forEach(x => hdr.append(el("th", {}, "λ in " + x.name))); hdr.append(el("th", {}, "score"));
       const vals = el("tr", {}, el("td", {}, fmt(t.op.lambda_a))); (t.op.lambda_bs || [t.op.lambda_b]).forEach(v => vals.append(el("td", {}, fmt(v)))); vals.append(el("td", {}, fmt(t.op.score)));
       box.append(el("table", {}, hdr, vals));
-      if (t.op.section) box.append(el("div", { class: "hint" }, "class " + t.op.section.class + ", separation " + t.op.section.separation + ", sign " + t.op.section.sign));
+      if (t.op.kind === "custom") box.append(el("div", { class: "hint" }, "custom: class " + t.op.section.class + " in " + t.op.section.module + (t.op.source ? " (your file)" : "")));
+      else if (t.op.section) box.append(el("div", { class: "hint" }, "class " + t.op.section.class + ", separation " + t.op.section.separation + ", sign " + t.op.section.sign));
     }
   }
+  if (targets.length === 1 && [a].concat(targets).every(x => x.xyz)) box.append(customOpEditor(t));
   if (t.op) {
     box.append(el("h3", {}, "Interfaces"));
     box.append(el("div", { class: "hint" }, "λ_A and λ_B of the first infinit round. A run places them from the MD of its states when it starts: just above the 80th percentile in the start state, the edge of the end state towards A (the furthest its MD gets back towards A, so that every frame of it is B; its 20th percentile when it reaches λ_A, a transition in that MD), the nearest end state with several. Until then they are provisional (20 % inside the A->B range, or from a probe below); values typed here are kept."));
@@ -2556,7 +2660,7 @@ async function commitProjectName(now) {
 $("#sysname").addEventListener("change", () => commitProjectName(false));
 // restart the server in place (newest code); unsaved changes are saved first, then the page waits and reloads
 $("#btn-restart-server").onclick = async () => {
-  if (!confirm("Restart the designer server with the newest code?\n\nThe SLURM jobs of the runs go on. Analyses or Generate still running in the designer are cut off. The page reloads by itself.")) return;
+  if (!confirm("Restart the InfRETISsimo server with the newest code?\n\nThe SLURM jobs of the runs go on. Analyses or Generate still running in InfRETISsimo are cut off. The page reloads by itself.")) return;
   if (SAVE_DIR && saveSnap() !== LAST_SAVED) await autoSaveNow();
   let r; try { r = await api("/api/restart_server", {}); } catch (e) { log("restart: " + e.message.split("\n")[0], "bad"); return; }
   busy(true, "restarting the server" + (r.cut_off && r.cut_off.length ? " (cut off: " + r.cut_off.join(", ") + ")" : ""));
@@ -2799,7 +2903,7 @@ function mdLine(s) {
 // Regenerate: a plan (dry), a dialog to pick the runs / states, then apply
 const REGEN_TITLE = { settings: "Regenerate runs: apply the current settings", anew: "Regenerate runs from scratch", md: "Regenerate the state MDs" };
 const REGEN_INTRO = {
-  settings: "Runs that have started keep their paths, interfaces and progress; what can change when infinit resumes is applied (infinit rounds still to come, maxlength, pL, skip, n_jumps, zero_momentum, interface_cap, SLURM settings and environment line in run.sh). Runs that have not started are written anew. Workers, seed, storage, order parameter / safeguard stay: use 'from scratch' for those. Press Restart / Run RETIS afterwards.",
+  settings: "Runs that have started keep their paths, interfaces and progress; what can change when infinit resumes is applied (infinit rounds still to come, maxlength, pL, skip, n_jumps, zero_momentum, interface_cap, SLURM settings and environment line in run.sh). Runs that have not started are written anew. A failed last job counts as inspected once the settings are applied (no need to mark each one first). Workers, seed, storage, order parameter / safeguard stay: use 'from scratch' for those. Press Restart / Run RETIS afterwards.",
   anew: "The checked runs start from zero: the old folder (with its paths) is moved to transitions_failed/<run>_<time> and the run is written anew with the current settings. Then Run RETIS.",
   md: "The checked state MDs are written anew with the current settings; a finished MD (its frames) is moved to md_old/<state>_<time>. Then Run MD. Runs that have started keep their interfaces; runs that have not started take them from the new MD." };
 // the menu is position:fixed and placed below its button, inside the window (it was cut off at the window edge)
@@ -2900,7 +3004,8 @@ async function loadProjectFrom(dir, pre = null) { SAVE_DIR = null; forgetProject
       const at = c.status_at || c.md_at; if (at) STATUS_AT = new Date(at * 1000);
       updateRunButtons(); renderSteps(); draw(); fitIfOut();
       busy(true, at ? "status of " + STATUS_AT.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) + " shown; loading the current one" : "loading the status of the MDs and runs"); await refreshAll(); if (g !== PROJ_GEN) return; if (PAGE === "rates") { renderRatesSide(); draw(); renderInspector(); fitZoom(false); } else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); }
-$("#btn-auto").onclick = async () => { sync(); busy(true, "detecting order parameters"); try { const r = await api("/api/auto", { system: sys }); sys = r.system; resetUndo(); log("order parameters chosen for " + r.chosen.length + " transitions", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); draw(); renderInspector(); };
+// Detect all: in the arrow's order-parameter section (needed about once per project), not in the toolbar
+async function detectAll() { sync(); busy(true, "detecting order parameters"); try { const r = await api("/api/auto", { system: sys }); sys = r.system; resetUndo(); log("order parameters chosen for " + r.chosen.length + " transitions", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); draw(); renderInspector(); }
 $("#btn-generate").onclick = async () => { if (!needName()) return; sync();
   let anew = [];   // runs written already: Generate is their "from scratch" too (asked, none by default)
   if (Object.values(STATUS || {}).some(v => v.exists)) { anew = await regenerateDialog("anew", false, true); if (anew === null) return; }
@@ -3081,8 +3186,11 @@ function pcText(v, short) {
 function slurmTag(v) { const s = v.slurm; if (!s || !s.state) return ""; return /FAILED|CANCELLED|TIMEOUT|OUT_OF_MEM|NODE_FAIL/.test(s.state) ? ` ⚠ job ${s.job} ${s.state.toLowerCase()}${s.note ? ": " + s.note : ""}` : /RUNNING|PENDING/.test(s.state) ? ` (job ${s.job} ${s.state.toLowerCase()})` : ""; }
 function jobActive(v) { return !!(v.slurm && /^(RUNNING|PENDING|REQUEUED|SUSPENDED|CONFIGURING|COMPLETING)/.test(v.slurm.state || "")); }
 function runConverged(v) { return !!(v && v.converged && !runActive(v)); }
+// the rate of the last analysis counts as converged (production round, block error < 50 %, stable running rate), even
+// while the run goes on (generate.analysis_converged)
+function runConvNow(v) { return !!(v && !v.finished && !runConverged(v) && v.converged_now && !(v.failure && !runActive(v))); }
 function runPhase(v) { return v.finished ? "finished" : runConverged(v) ? "converged (stopped by itself: the rate's block error does not move anymore)" : v.failed_start && !jobActive(v) ? "failed before its first round (Generate runs writes it anew)" : jobActive(v) ? "running" : "stopped (Run RETIS resumes it)"; }
-function runState(v) { return (!v.exists ? "not generated" : !v.started ? "generated" : `${runPhase(v)}, ${v.rounds_done}${v.rounds_total ? "/" + v.rounds_total : ""} rounds, ${v.accepted_paths ?? 0} paths`) + slurmTag(v); }
+function runState(v) { return (runConvNow(v) ? "\u2713 converged (" + v.converged_now + "), " : "") + (v.linked ? "linked run, " : "") + (!v.exists ? "not generated" : !v.started ? "generated" : `${runPhase(v)}, ${v.rounds_done}${v.rounds_total ? "/" + v.rounds_total : ""} rounds, ${v.accepted_paths ?? 0} paths`) + slurmTag(v); }
 // λ_B check (commit.py): P(λ_B | λ) = P_cross(λ_B) / P_cross(λ) on the P_cross the production interfaces come from
 function lbClass(c) { return !c ? "wait" : c.verdict === "committed" ? "ok" : c.verdict === "borderline" ? "warn" : /not committed|error/.test(c.verdict) ? "bad" : "wait"; }
 function lbShort(c) {
@@ -3279,6 +3387,7 @@ function runClass(t) {
   if (!v) return "";
   if (runFailed(v)) return "failed";
   if (runActive(v)) return "running";
+  if (runConvNow(v)) return "converged";
   return v.finished || v.converged ? "finished" : "";
 }
 // label of an arrow that has no rate to show for a reason: [text, class] or null
@@ -3291,7 +3400,7 @@ function arrowNote(t, v) {
 }
 function mdClass(s) { const m = mdOf(s); if (!m) return ""; return m.done ? "done" : mdActive(m) ? "running" : mdFailed(m) ? "failed" : ""; }
 function mdDot(m) { return m.done ? "done" : mdActive(m) ? "running" : mdFailed(m) ? "failed" : m.generated ? "open" : ""; }
-function runDot(v, t) { return (t && t.exclude) || v.excluded || v.outcome ? "off" : v.finished || runConverged(v) ? "done" : runActive(v) ? "running" : runFailed(v) ? "failed" : v.exists ? "open" : ""; }
+function runDot(v, t) { return (t && t.exclude) || v.excluded || v.outcome ? "off" : runConverged(v) || runConvNow(v) ? "conv" : v.finished ? "done" : runActive(v) ? "running" : runFailed(v) ? "failed" : v.exists ? "open" : ""; }
 // Run MD / Run RETIS: green = something to submit, yellow = everything open is running (not pressable),
 // red = a job failed and nobody looked at it yet (not pressable until inspected on its page), white = nothing to do
 // Generate runs in colour only when it is needed and possible, as the Run buttons: a state or arrow (that occurs) has
@@ -3324,8 +3433,10 @@ function updateRunButtons() {
   else if (mdRun.length) setRunButton(bm, "running", true, "every MD to do is queued or running: " + names(mdRun));
   else setRunButton(bm, "", false, md.length && md.every(m => m.done) ? "every state has its MD: nothing to submit" : "press Generate runs first: it writes the MD folder of every state");
   const runs = Object.entries(STATUS || {}).map(([n, v]) => ({ ...v, name: n })).filter(v => v.exists && !v.excluded && !v.outcome && !(sys.transitions.find(t => t.id === v.transition) || {}).exclude);
-  // a failed job not yet inspected holds back only its own run (the server skips it too), never the button
-  const rFail = runs.filter(v => runFailed(v) && !v.failure.inspected), rOpen = runs.filter(v => runOpen(v) && !rFail.includes(v)), rRun = runs.filter(runActive);
+  // converged runs (stopped by themselves or by the rule on their last analysis) count only once all have converged
+  const allConv = runs.length > 0 && runs.every(v => v.finished || v.converged || v.converged_now);
+  const rFail = runs.filter(v => runFailed(v) && !v.failure.inspected), rRun = runs.filter(runActive);
+  const rOpen = runs.filter(v => !rFail.includes(v) && (allConv ? (runOpen(v) || (v.converged && !runActive(v) && !v.finished)) : runOpen(v) && !runConvNow(v)));
   const bs = $("#btn-submit");
   if (rOpen.length) setRunButton(bs, mdAllDone() ? "done" : "", false, "submit " + names(rOpen) + (mdAllDone() ? "" : " (the runs wait for the MD of their states)") + (rRun.length ? "; running: " + names(rRun) : "")
     + (rFail.length ? "; failed, not submitted until inspected (or Generate runs): " + names(rFail) : ""));
@@ -4174,6 +4285,8 @@ function drawRetisBody(v, t, pg) {
   if (pg.outcome) body.append(el("div", { class: "infobox" }, el("b", {}, "Does not occur in RETIS: "), pg.outcome.reason || pg.outcome.outcome,
     t && /fast/.test(pg.outcome.outcome || "") ? el("div", { class: "row" }, el("button", { onclick: () => setRetisAnyway(t, true) }, "Run RETIS anyway"), el("span", { class: "hint" }, "when λ_B is too low or the order parameter does not separate the states")) : ""));
   if (runConverged(v)) body.append(el("div", { class: "infobox" }, el("b", {}, "Converged, stopped by itself: "), v.converged.reason || "the rate's block error does not move anymore", el("div", { class: "hint" }, "Run RETIS leaves it alone. ▶ Continue (Adjust this run, below) runs it on without the automatic stop, to get the rate error further down.")));
+  else if (runConvNow(v)) body.append(el("div", { class: "infobox" }, el("b", {}, "\u2713 Converged: "), v.converged_now,
+    el("div", { class: "hint" }, runActive(v) ? "It keeps running until its rounds end: Stop it once the rate is good enough (more paths still shrink the error, about 1/\u221aN)." : "")));
   else if (v.autostop_off) body.append(el("div", { class: "hint" }, "Continued after it converged: it runs without the automatic stop (until its rounds end or you stop it)."));
   if (t) body.append(el("div", { class: "row" }, excludeRow(t)));
   const su = pg.setup || {};
@@ -4221,7 +4334,11 @@ function drawRetisBody(v, t, pg) {
   const re = pg.rel_err || {};
   cards.append(card("", linePlot({ title: "Block errors (relative)", subtitle: ["rate", "flux", "pcross"].filter(k => re[k] != null).map(k => k + " " + (100 * re[k]).toFixed(0) + " %").join(" · "), legend: true, xlabel: "block length", ylabel: "relative error", yzero: true,
     series: [{ pts: blk.rate || [], color: "#15803d", label: "rate" }, { pts: blk.flux || [], color: "#2563eb", label: "flux" }, { pts: blk.pcross || [], color: "#9333ea", label: "P_cross" }], empty: "too few paths for block errors" })));
-  cards.append(card("", linePlot({ title: "Free energy F(λ)", subtitle: "k_B T, from the reweighted paths", series: [{ pts: pg.free_energy || [], color: "#ea580c" }], xlabel: "λ", ylabel: "F / k_B T", xinclude: [lamB], vlines: [{ x: lamA, label: "λ_A" }, { x: lamB, label: "λ_B" }], empty: "no free energy (too few paths)" })));
+  // the MD of the start state is drawn in only where it disagrees with RETIS (md_overlay from the analysis)
+  const mdo = pg.md_overlay;
+  const feSeries = [{ pts: pg.free_energy || [], color: "#ea580c", label: "RETIS" }].concat(mdo ? [{ pts: mdo.pts || [], color: "#64748b", label: "MD in " + mdo.md }] : []);
+  cards.append(card("", linePlot({ title: "Free energy F(λ)", subtitle: "k_B T, from the reweighted paths", series: feSeries, legend: !!mdo, xlabel: "λ", ylabel: "F / k_B T", xinclude: [lamB], vlines: [{ x: lamA, label: "λ_A" }, { x: lamB, label: "λ_B" }], empty: pg.free_energy_note || "no free energy (too few paths)" }),
+    mdo ? el("div", { class: "hint warn", title: mdo.trust || "" }, "MD shown because " + mdo.reason + ". " + (mdo.trust || "")) : ""));
   cards.append(card("", fe2dPanel(v, pg)));
   body.append(cards);
   body.append(troubleCards(v, pg, t));
@@ -4696,6 +4813,8 @@ function sync() { sys.name = $("#sysname").value; sys.workdir = $("#workdir").va
   await autoRead(r.workdir, !!existing.system);
   projectFolder();   // the project name names the folder the runs go to, never the start folder itself
   renderEngineForm(); renderTomlInfo(); draw(); renderInspector();
+  api("/api/job_mode", {}).then(m => { if (m.jobs === "local") { const b = $("#jobmode"); b.hidden = false; b.textContent = "💻 local jobs";
+    b.title = "No SLURM on this machine: Run MD / Run RETIS start the jobs here, as background processes that share the " + m.cores + " cores (#SBATCH --cpus-per-task each; a job waits until enough are free, and a run waits for the MD it needs). Output in slurm-<id>.log as on a cluster; Stop ends the job. #SBATCH --time and --mem do not apply here."; } }).catch(() => {});
   if (existing.system) await refreshAll();
   // ?project=<folder> opens a project, &page=md|retis|rates its sheet (bookmarkable)
   if (q.get("project")) { await openProject(q.get("project")); await refreshAll(); }
