@@ -2300,7 +2300,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, api_probe(body, self.workdir))
             elif self.path == "/api/md":
                 self._json(HTTPStatus.OK, status_cached(_workdir(gen.normalize(body["system"]), self.workdir), "md",
-                                                        api_md(body["system"], self.workdir)))
+                                                        workers.run(SRV, "api_md", body["system"], self.workdir)))
             elif self.path == "/api/submit_md":
                 self._json(HTTPStatus.OK, api_submit_md(body, self.workdir))
             elif self.path == "/api/md_stats":
@@ -2308,19 +2308,19 @@ class Handler(BaseHTTPRequestHandler):
                     jid = start_job(lambda progress: api_md_stats(body, self.workdir, progress), "md_stats")
                     self._json(HTTPStatus.OK, {"job": jid})
                 else:
-                    self._json(HTTPStatus.OK, api_md_stats(body, self.workdir))
+                    self._json(HTTPStatus.OK, workers.run(SRV, "api_md_stats", body, self.workdir))
             elif self.path == "/api/md_page":
                 if body.get("async"):
                     self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_md_page(body, self.workdir), "md_page")})
                 else:
-                    self._json(HTTPStatus.OK, api_md_page(body, self.workdir))
+                    self._json(HTTPStatus.OK, workers.run(SRV, "api_md_page", body, self.workdir))
             elif self.path == "/api/md_skip":
                 self._json(HTTPStatus.OK, api_md_skip(body, self.workdir))
             elif self.path == "/api/retis_page":
                 if body.get("async"):
                     self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_retis_page(body, self.workdir, progress), "retis_page")})
                 else:
-                    self._json(HTTPStatus.OK, api_retis_page(body, self.workdir))
+                    self._json(HTTPStatus.OK, workers.run(SRV, "api_retis_page", body, self.workdir))
             elif self.path == "/api/cv_status":
                 self._json(HTTPStatus.OK, api_cv_status(body, self.workdir))
             elif self.path == "/api/cv_check":
@@ -2361,7 +2361,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/add_temperatures":
                 self._json(HTTPStatus.OK, api_add_temperatures(body, self.workdir))
             elif self.path == "/api/temperature_series":
-                self._json(HTTPStatus.OK, api_temperature_series(body, self.workdir))
+                self._json(HTTPStatus.OK, workers.run(SRV, "api_temperature_series", body, self.workdir))
             elif self.path == "/api/restart_server":
                 self._json(HTTPStatus.OK, api_restart_server())
             elif self.path == "/api/code_stale":
@@ -2432,12 +2432,16 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/status":
                 system = body["system"]
                 wd = _workdir(system, self.workdir)
-                self._json(200, status_cached(wd, "status", gen.status(system, wd)))
+                self._json(200, status_cached(wd, "status", workers.run("infretis.tools.designer.generate", "status", system, wd)))
             else:
                 self._json(404, {"error": "not found"})
         except Exception as err:  # pylint: disable=broad-except
             self._json(500, {"error": str(err), "trace": traceback.format_exc()})
 
+
+# the read-only computations of the page run in worker processes, one per core (workers.py)
+from infretis.tools.designer import workers  # noqa: E402  pylint: disable=wrong-import-position
+SRV = "infretis.tools.designer.server"
 
 STATE_DIR = os.path.join(os.path.expanduser("~"), ".infretis_designer")
 DEFAULT_PORT = 8765
