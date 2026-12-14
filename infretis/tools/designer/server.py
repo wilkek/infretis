@@ -1914,6 +1914,7 @@ def api_system_save(system: Dict[str, Any], default_workdir: str) -> Dict[str, A
 
 
 STATUS_CACHE = os.path.join(".infretissimo", "last_status.json")   # in the project folder
+THEMES = ("auto", "light", "dark")   # the colour themes of the page (button ◐ ☀ ☾), the last one kept in the prefs
 
 
 def status_cached(wd: str, key: str, payload: Any) -> Any:
@@ -2045,6 +2046,10 @@ class Handler(BaseHTTPRequestHandler):
             if path in ("/", "/index.html"):
                 with open(os.path.join(STATIC, "index.html"), "rb") as fh:
                     data = fh.read()
+                from infretis.tools.designer import prefs   # pylint: disable=import-outside-toplevel
+                theme = prefs.setting("theme")   # the last colour theme chosen, before the first paint
+                if theme in THEMES:
+                    data = data.replace(b"/*THEME*/null", json.dumps(theme).encode(), 1)
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Cache-Control", "no-store")   # the page changes with the code: never serve a stale copy
@@ -2115,6 +2120,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, api_auto(body["system"]))
             elif self.path == "/api/system":
                 self._json(200, api_system_save(body["system"], self.workdir))
+            elif self.path == "/api/theme":
+                if body.get("theme") not in THEMES:
+                    raise ValueError(f"not a colour theme: {body.get('theme')!r}")
+                from infretis.tools.designer import prefs   # pylint: disable=import-outside-toplevel
+                prefs.set_setting("theme", body["theme"])
+                self._json(200, {"theme": body["theme"]})
             elif self.path == "/api/generate":
                 if body.get("async"):
                     self._json(200, {"job": start_job(lambda progress: api_generate(body["system"], self.workdir, progress), "generate")})

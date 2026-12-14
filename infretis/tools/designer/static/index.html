@@ -4,7 +4,8 @@
 <meta charset="utf-8">
 <title>InfRETISsimo — compose your rate network</title>
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%22-16%20-23%2032%2046%22%3E%3Cg%20fill%3D%22none%22%20stroke%3D%22%233a78a8%22%20stroke-width%3D%223.2%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%3E%3Cpath%20transform%3D%22rotate%28-60%29%22%20d%3D%22M0%2C0%20C5%2C-7.5%2013.5%2C-7.5%2013.5%2C0%20C13.5%2C7.5%205%2C7.5%200%2C0%20C-5%2C-7.5%20-13.5%2C-7.5%20-13.5%2C0%20C-13.5%2C7.5%20-5%2C7.5%200%2C0%22/%3E%3Cpath%20d%3D%22M4.5%2C-21%20C2%2C-9%20-1%2C7%20-2.5%2C16%20C-3.2%2C20.5%20-8.5%2C20.5%20-8%2C16.5%22/%3E%3C/g%3E%3Ccircle%20cx%3D%22-7.2%22%20cy%3D%2216.8%22%20r%3D%222.6%22%20fill%3D%22%233a78a8%22/%3E%3C/svg%3E">
-<script>/* the colour theme before the first paint (applyTheme keeps it up to date) */ try { (function () { var m = localStorage.getItem("designer.theme") || "auto"; var d = m === "dark" || (m === "auto" && !!window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); document.documentElement.setAttribute("data-theme", d ? "dark" : "light"); })(); } catch (e) { /* light */ }</script>
+<script>/* the colour theme before the first paint (applyTheme keeps it up to date) */ try { (function () { var srv = /*THEME*/null;   /* the last choice, kept by the server (any port, any browser) */
+  if (srv) localStorage.setItem("designer.theme", srv); var m = localStorage.getItem("designer.theme") || "auto"; var d = m === "dark" || (m === "auto" && !!window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches); document.documentElement.setAttribute("data-theme", d ? "dark" : "light"); })(); } catch (e) { /* light */ }</script>
 <style>
   :root { --bg:#f6f7f9; --panel:#fff; --line:#d7dbe0; --ink:#1f2328; --muted:#6b7280; --accent:#2f74a6; --ok:#15803d; --warn:#b45309; --bad:#b91c1c; }
   * { box-sizing:border-box; }
@@ -4846,8 +4847,9 @@ async function copyProjectDialog() {
   ov.append(dlg); ov.onclick = ev => { if (ev.target === ov) close(); }; document.body.append(ov); inp.focus(); check();
 }
 $("#btn-copyto").onclick = () => copyProjectDialog();
-// colour theme: auto (follows the system, prefers-color-scheme) / light / dark (VS Code's "Dark Modern"); per user in
-// this browser (localStorage designer.theme), not per project. The button in the header goes auto → light → dark.
+// colour theme: auto (follows the system, prefers-color-scheme) / light / dark (VS Code's "Dark Modern"); per user, not
+// per project: the server keeps the last choice (prefs setting "theme", written into the page it serves), so it holds
+// for every port and browser; localStorage designer.theme mirrors it. The button in the header goes auto → light → dark.
 // <html data-theme> carries it (set early by the script in <head>, so the page never flashes light).
 const THEMES = ["auto", "light", "dark"], THEME_ICON = { auto: "◐", light: "☀", dark: "☾" };
 function themeMode() { const m = localStorage.getItem("designer.theme"); return THEMES.includes(m) ? m : "auto"; }
@@ -4859,7 +4861,8 @@ function applyTheme(first) {
   if (b) { b.textContent = THEME_ICON[m]; b.title = "colour theme: " + m + (m === "auto" ? " (follows the system: now " + (dark ? "dark" : "light") + ")" : "") + " — click for " + THEMES[(THEMES.indexOf(m) + 1) % THEMES.length]; }
   if (!first) { applyProjColor(); draw(); }   // the project tints are mixed into the background of the theme
 }
-$("#btn-theme").onclick = () => { localStorage.setItem("designer.theme", THEMES[(THEMES.indexOf(themeMode()) + 1) % THEMES.length]); applyTheme(); };
+$("#btn-theme").onclick = () => { const m = THEMES[(THEMES.indexOf(themeMode()) + 1) % THEMES.length]; localStorage.setItem("designer.theme", m); applyTheme();
+  api("/api/theme", { theme: m }).catch(() => { /* an older server: this browser still keeps it */ }); };
 try { const mq = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)"), on = () => { if (themeMode() === "auto") applyTheme(); };
   if (mq && mq.addEventListener) mq.addEventListener("change", on); else if (mq && mq.addListener) mq.addListener(on); } catch (e) { /* no matchMedia: light */ }
 applyTheme(true);
