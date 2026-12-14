@@ -729,6 +729,29 @@
   html[data-theme=dark] nav#steps .pgroup .plabel { color:#e9eef3; }
   html[data-theme=dark] nav#steps .plabel .pnum { background:color-mix(in srgb, var(--accent) 32%, transparent); color:#d6e8f6; }
   html[data-theme=dark] nav#steps .pgroup.folded:hover { border-color:var(--accent); }
+  /* the file explorer stands out: a framed card, the folder name in bold, a taller list that can be resized */
+  #files-head { background:var(--accent-soft); border:1.5px solid color-mix(in srgb, var(--accent) 30%, var(--line)); border-bottom:0; border-radius:10px 10px 0 0; padding:6px 7px; margin:4px 0 0; }
+  #files-head button { padding:3px 8px; }
+  #files-dir { font-size:13px; color:var(--muted); display:flex; min-width:0; }
+  #files-dir .par { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:0 1 auto; min-width:1.2em; }
+  #files-dir b { color:var(--ink); font-size:14px; flex:0 0 auto; max-width:100%; overflow:hidden; text-overflow:ellipsis; }
+  #files-list div { display:flex; align-items:center; gap:4px; }
+  #files-list .nm { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #files-list span.sz { float:none; flex:0 0 auto; }
+  #files-list button.useproj { display:none; float:none; } #files-list div.dir:hover button.useproj { display:inline-block; }
+  #files-list { border:1.5px solid color-mix(in srgb, var(--accent) 30%, var(--line)); border-radius:0 0 10px 10px; margin-top:0; max-height:none; height:clamp(200px, 38vh, 440px); min-height:120px; resize:vertical; }
+  #files-list div.dir { font-weight:600; }
+  #files-list div.dir::after { content:"\203A"; color:var(--muted); font-weight:400; margin-left:2px; }
+  #files-list .ic { flex:0 0 1.5em; }
+  #files-list div.old { color:var(--muted); font-weight:500; }
+  #files-list span.oldtag { font-size:10.5px; font-weight:600; color:#8a5a00; background:#fdf3d8; border-radius:6px; padding:0 5px; margin-left:6px; }
+  #files-foot { display:flex; gap:6px; align-items:center; margin:4px 0 2px; }
+  #files-foot { flex-wrap:wrap; } #files-foot button { white-space:nowrap; font-size:12px; padding:3px 9px; }
+  #olddlg td { padding:3px 6px; vertical-align:top; } #olddlg td.sz { text-align:right; white-space:nowrap; }
+  html[data-theme=dark] #files-head { background:#1c2730; border-color:#34495a; }
+  html[data-theme=dark] #files-list { border-color:#34495a; }
+  html[data-theme=dark] #files-dir b { color:#e9eef3; }
+  html[data-theme=dark] #files-list span.oldtag { color:#f1d48a; background:#3a3220; }
 </style>
 </head>
 <body>
@@ -776,8 +799,9 @@
   <aside class="rates-side" id="rates-side"></aside>
   <aside class="left">
     <h3 title="The browser runs on your computer and cannot see the files on the cluster: this list shows them. Drag an entry onto the canvas (structure of a new state), onto a state or the right panel (its structure), onto an engine file line, or double-click it: .toml = settings, lammps.data etc. = engine file, anything else = structure.">Files on the server</h3>
-    <div id="files-head" class="hint" style="display:flex;gap:6px;align-items:center"><button id="files-up" title="parent folder">↑</button><span id="files-dir" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></span><button id="files-refresh" title="refresh">⟳</button><button id="files-use" title="use the folder shown here as the project folder (loads its system.json)">use this folder</button></div>
+    <div id="files-head" class="hint" style="display:flex;gap:6px;align-items:center"><button id="files-up" title="parent folder">↑</button><span id="files-dir" style="flex:1"></span><button id="files-refresh" title="refresh">⟳</button></div>
     <div id="files-list"></div>
+    <div id="files-foot"><button id="files-use" title="use the folder shown here as the project folder (loads its system.json)">use this folder</button><button id="files-old" hidden title="folders InfRETISsimo kept aside when it wrote something anew (transitions_failed/, md_old/, md_partial_old/), of this project and its temperatures: see their sizes and delete them">🗑 Old files</button></div>
     <div class="hint">drag a file onto the canvas, a state, the right panel or an engine file line; double-click = use it</div>
     <h3 title="Read the engine and the RETIS settings from an existing infretis.toml instead of typing them; its other keys go into every generated run unchanged.">Settings from a toml</h3>
     <label class="f">Upload an infretis.toml (applies to all runs)
@@ -1670,11 +1694,16 @@ $("#svg").addEventListener("contextmenu", ev => { ev.preventDefault(); unselect(
 // ---------- files on the server (the browser runs on another machine and cannot see them)
 const DPATH = "text/x-designer-path";
 let BASE = "", filesDir = "", filesParent = null;
-function fmtSize(b) { return b < 1024 ? b + " B" : b < 1048576 ? (b / 1024).toFixed(0) + " kB" : (b / 1048576).toFixed(1) + " MB"; }
+function fmtSize(b) { return b < 1024 ? b + " B" : b < 1048576 ? (b / 1024).toFixed(0) + " kB" : b < 1073741824 ? (b / 1048576).toFixed(1) + " MB" : (b / 1073741824).toFixed(1) + " GB"; }
+const OLD_DIRS = new Set(["transitions_failed", "md_old", "md_partial_old"]);   // kept aside by InfRETISsimo (oldfiles.py)
+function fileIcon(n) { return /\.toml$/i.test(n) ? "⚙" : /\.(lammpstrj|xyz|pdb|gro|data|traj|trr|xtc|dcd|cif|extxyz)$/i.test(n) ? "🧬" : /\.(sh|py)$/i.test(n) ? "📜" : /\.(log|txt|out|json)$/i.test(n) ? "📄" : "▫"; }
 async function listFiles(dir) {
   try {
     const r = await api("/api/files?dir=" + encodeURIComponent(dir || filesDir || BASE));
-    filesDir = r.dir; filesParent = r.parent; $("#files-dir").textContent = r.dir; $("#files-dir").title = r.dir; $("#files-up").disabled = !r.parent;
+    filesDir = r.dir; filesParent = r.parent; $("#files-up").disabled = !r.parent;
+    { const parts = r.dir.split("/").filter(Boolean), fd = $("#files-dir"); fd.innerHTML = ""; fd.title = r.dir;   // …/parent/<b>folder</b>
+      fd.append(el("span", { class: "par" }, (parts.length > 2 ? "…/" : "/") + (parts.length > 1 ? parts[parts.length - 2] + "/" : "")), el("b", {}, parts[parts.length - 1] || "/")); }
+    if (sys.workdir && r.dir === sys.workdir) refreshOldFiles();
     const list = $("#files-list"); list.innerHTML = "";
     if (!r.exists) { list.append(el("div", { class: "hint" }, "this folder does not exist yet")); return; }
     r.dirs.forEach(n => {
@@ -1684,11 +1713,13 @@ async function listFiles(dir) {
       const use = el("button", { class: "useproj", title: "use " + path + " as the project folder (loads its system.json)", onclick: ev => { ev.stopPropagation(); clearTimeout(timer); openProject(path); } }, "use as project");
       list.append(el("div", { class: "dir", title: "click: open the folder; double-click or 'use as project': make it the project folder",
         onclick: () => { clearTimeout(timer); timer = setTimeout(() => listFiles(path), 280); },
-        ondblclick: ev => { ev.stopPropagation(); clearTimeout(timer); openProject(path); } }, "\u{1F4C1} " + n, use));
+        ondblclick: ev => { ev.stopPropagation(); clearTimeout(timer); openProject(path); } }, el("span", { class: "ic" }, "\u{1F4C1}"), el("span", { class: "nm" }, n),
+        OLD_DIRS.has(n) ? el("span", { class: "oldtag", title: "kept aside when something was written anew: 🗑 Old files below deletes it" }, "old") : "", use));
+      if (OLD_DIRS.has(n)) list.lastChild.classList.add("old");
     });
     r.files.forEach(f => {
       const path = r.dir + "/" + f.name;
-      const d = el("div", { draggable: "true", title: path + "\ndrag it onto the canvas / a state / an engine file line, or double-click to use it" }, f.name, el("span", { class: "sz" }, fmtSize(f.size)));
+      const d = el("div", { draggable: "true", title: path + "\ndrag it onto the canvas / a state / an engine file line, or double-click to use it" }, el("span", { class: "ic" }, fileIcon(f.name)), el("span", { class: "nm" }, f.name), el("span", { class: "sz" }, fmtSize(f.size)));
       d.ondragstart = ev => { ev.dataTransfer.setData(DPATH, path); ev.dataTransfer.setData("text/plain", path); ev.dataTransfer.effectAllowed = "copy"; };
       d.ondblclick = () => useServerFile(path, f.name);
       list.append(d);
@@ -1697,6 +1728,43 @@ async function listFiles(dir) {
   } catch (e) { log(e.message, "bad"); }
 }
 $("#files-up").onclick = () => { if (filesParent) listFiles(filesParent); };
+// 🗑 Old files: the folders kept aside (oldfiles.py) of the open project and its temperatures, with their sizes;
+// the button shows their total and hides when there are none
+let OLD_FILES = [];
+async function refreshOldFiles() {
+  const b = $("#files-old"), g = PROJ_GEN; if (!b || !sys.workdir) return;
+  try { const r = await api("/api/old_files?workdir=" + encodeURIComponent(sys.workdir)); if (g !== PROJ_GEN) return; OLD_FILES = r.entries || []; }
+  catch (e) { OLD_FILES = []; }
+  const tot = OLD_FILES.reduce((a, e) => a + (e.bytes || 0), 0);
+  b.hidden = !OLD_FILES.length; b.textContent = "🗑 Old files (" + OLD_FILES.length + ", " + fmtSize(tot) + ")";
+}
+$("#files-old").onclick = async () => {
+  await refreshOldFiles(); if (!OLD_FILES.length) { log("no old folders in this project", "ok"); return; }
+  const ov = el("div", { id: "overlay" }), close = () => ov.remove(), tb = el("table", { id: "olddlg" }), boxes = [];
+  const when = t => t ? new Date(t * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "";
+  const multiT = new Set(OLD_FILES.map(e => e.member)).size > 1;
+  OLD_FILES.forEach(e => {
+    const cb = el("input", { type: "checkbox" }); cb.checked = true; cb.dataset.path = e.path; boxes.push(cb);
+    tb.append(el("tr", { title: e.path }, el("td", {}, cb), el("td", {}, el("b", {}, e.name), el("div", { class: "hint" }, (e.kind === "run" ? "run" : e.kind === "MD" ? "state MD" : "MD pieces of another setup") + (multiT ? " · " + e.member : "") + (e.put_aside ? " · put aside " + when(e.put_aside) : ""))),
+      el("td", { class: "sz" }, fmtSize(e.bytes || 0), el("div", { class: "hint" }, (e.files || 0) + " files"))));
+  });
+  const total = el("b", {}), sum = () => { const ch = OLD_FILES.filter((e, i) => boxes[i].checked); total.textContent = ch.length + " of " + OLD_FILES.length + " checked, " + fmtSize(ch.reduce((a, e) => a + (e.bytes || 0), 0)); };
+  boxes.forEach(b => { b.onchange = sum; }); sum();
+  const go = el("button", { class: "primary", onclick: async () => {
+    const paths = boxes.filter(b => b.checked).map(b => b.dataset.path); if (!paths.length) { close(); return; }
+    if (!confirm("Delete " + total.textContent + "?\n\nThese folders are gone for good (their old paths and frames). Runs and MDs in use are not touched.")) return;
+    close(); busy(true, "deleting " + paths.length + " old folder(s)");
+    try { const r = await api("/api/delete_old", { workdir: sys.workdir, paths, dry: false });
+      log("deleted " + r.deleted.length + " old folder(s), " + fmtSize(r.bytes) + " freed" + (Object.keys(r.skipped).length ? "\nskipped: " + Object.entries(r.skipped).map(([p, w]) => p + " (" + w + ")").join(", ") : ""), "ok"); }
+    catch (e) { log(e.message, "bad"); }
+    busy(false); await refreshOldFiles(); listFiles(filesDir);
+  } }, "Delete the checked");
+  ov.append(el("div", { class: "dlg" }, el("h3", {}, "Old files"), el("div", { class: "hint" },
+    "Folders kept aside when a run, a state MD or an MD piece was written anew (transitions_failed/, md_old/, md_partial_old/), in this project and its temperatures. Nothing reads them any more; they only keep the old paths for a look back."),
+    tb, el("div", { class: "row" }, total), el("div", { class: "row" }, go, el("button", { onclick: close }, "Cancel"))));
+  ov.onclick = e => { if (e.target === ov) close(); };
+  document.body.append(ov);
+};
 // a folder double-clicked in the file browser becomes the project: its name is the project name, its parent
 // the place where a new project name makes a sibling folder; system.json in it is loaded, else its toml / engine files are read
 async function openProject(dir) {

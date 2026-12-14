@@ -2125,6 +2125,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, api_job(query.get("id", "")))
             elif path == "/api/files":
                 self._json(200, api_files(query.get("dir") or self.workdir))
+            elif path == "/api/old_files":   # folders kept aside (transitions_failed/, md_old/ ...) with sizes
+                from infretis.tools.designer import oldfiles   # pylint: disable=import-outside-toplevel
+                self._json(200, {"entries": oldfiles.old_entries(query.get("workdir") or self.workdir)})
             else:
                 self._json(404, {"error": "not found"})
         except Exception as err:  # pylint: disable=broad-except
@@ -2140,6 +2143,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, api_auto(body["system"]))
             elif self.path == "/api/system":
                 self._json(200, api_system_save(body["system"], self.workdir))
+            elif self.path == "/api/delete_old":   # only folders on the old_files list of this project
+                from infretis.tools.designer import oldfiles   # pylint: disable=import-outside-toplevel
+                self._json(200, oldfiles.delete_old(body.get("workdir") or self.workdir, list(body.get("paths") or []),
+                                                    dry=bool(body.get("dry", True))))
             elif self.path == "/api/theme":
                 if body.get("theme") not in THEMES:
                     raise ValueError(f"not a colour theme: {body.get('theme')!r}")
