@@ -2688,17 +2688,23 @@ async function commitProjectName(now) {
 }
 $("#sysname").addEventListener("change", () => commitProjectName(false));
 // restart the server in place (newest code); unsaved changes are saved first, then the page waits and reloads
+let RESTARTING = false;
 $("#btn-restart-server").onclick = async () => {
-  if (!confirm("Restart the InfRETISsimo server with the newest code?\n\nThe SLURM jobs of the runs go on. Analyses or Generate still running in InfRETISsimo are cut off. The page reloads by itself.")) return;
+  // ask only when the restart would cut something off (an analysis, Generate, ... running in InfRETISsimo itself)
+  let busyJobs = [];
+  try { busyJobs = (await api("/api/restart_server", { dry: true })).cut_off || []; } catch (e) { /* an older server: ask */ busyJobs = ["(unknown)"]; }
+  if (busyJobs.length && !confirm("Restart the InfRETISsimo server with the newest code?\n\nStill running in InfRETISsimo, cut off by the restart: " + busyJobs.join(", ") + ".\nThe SLURM jobs of the runs go on. The page reloads by itself.")) return;
+  if (RESTARTING) return;   // one restart at a time (a second press while it restarts does nothing)
+  RESTARTING = true;
   if (SAVE_DIR && saveSnap() !== LAST_SAVED) await autoSaveNow();
-  let r; try { r = await api("/api/restart_server", {}); } catch (e) { log("restart: " + e.message.split("\n")[0], "bad"); return; }
+  let r; try { r = await api("/api/restart_server", {}); } catch (e) { RESTARTING = false; log("restart: " + e.message.split("\n")[0], "bad"); return; }
   busy(true, "restarting the server" + (r.cut_off && r.cut_off.length ? " (cut off: " + r.cut_off.join(", ") + ")" : ""));
   await new Promise(res => setTimeout(res, 1500));
   for (let i = 0; i < 60; i++) {
     try { const x = await fetch("/api/engines", { cache: "no-store" }); if (x.ok) { location.reload(); return; } } catch (e) { /* still starting */ }
     await new Promise(res => setTimeout(res, 1000));
   }
-  busy(false); log("the server did not come back within a minute: infretissimo status / log", "bad");
+  busy(false); RESTARTING = false; log("the server did not come back within a minute: infretissimo status / log", "bad");
 };
 // the server keeps the code it loaded at its start: mark ⟳ Server once infretis / inftools changed since (F7)
 let STALE_SEEN = "", SERVER_START = "";

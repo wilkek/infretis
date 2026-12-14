@@ -9,7 +9,9 @@ one per core of the job (SLURM: the cores it was given, at most 16; elsewhere at
 Only computations that read the project go here: whatever keeps state in the server (jobs, submits, locks) stays
 in the server process. Workers call functions by module and name (``run("infretis.tools.designer.generate",
 "status", system, wd)``); a broken pool (a worker killed) is started anew and the call is made in the server.
-The workers load the code at their start: ⟳ Server (encore) brings new code to them as well.
+The workers load the code at their start: ⟳ Server (encore) brings new code to them as well. ⟳ Server replaces the
+server process in place (exec, same pid): ``shutdown`` ends the workers first, and ``reap_leftovers`` ends those an
+earlier image of the process left behind (they would wait for work for ever, ~80 MB each).
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import importlib
 import multiprocessing as mp
 import os
+import signal
 import threading
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -69,6 +72,59 @@ def run(module: str, name: str, *args: Any, **kwargs: Any) -> Any:
             if _POOL is p:
                 _POOL = None
         return _call(module, name, args, kwargs)
+
+
+def shutdown() -> None:
+    """End the pool and its worker processes now (before the server replaces itself)."""
+    global _POOL   # pylint: disable=global-statement
+    with _LOCK:
+        p, _POOL = _POOL, None
+    if p is None:
+        return
+    procs = list((getattr(p, "_processes", None) or {}).values())
+    try:
+        p.shutdown(wait=False, cancel_futures=True)
+    except Exception:  # pylint: disable=broad-except
+        pass
+    for proc in procs:
+        try:
+            proc.terminate()
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+
+def _leftovers(me: int) -> list:
+    """multiprocessing processes (pool workers, resource tracker) whose parent is ``me``."""
+    out = []
+    for d in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/stat", encoding="utf-8") as fh:
+                ppid = int(fh.read().rsplit(")", 1)[1].split()[1])
+            if ppid != me:
+                continue
+            with open(f"/proc/{d}/cmdline", "rb") as fh:
+                cmd = fh.read().replace(b"\0", b" ").decode(errors="replace")
+        except (OSError, ValueError, IndexError):
+            continue
+        if "from multiprocessing." in cmd:
+            out.append(int(d))
+    return out
+
+
+def reap_leftovers() -> int:
+    """End the worker processes an earlier image of this process left (a server just started has spawned none
+    yet, so every multiprocessing child of it is a leftover). Returns how many."""
+    pids = _leftovers(os.getpid())
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    if pids:
+        print(f"compute: ended {len(pids)} worker process(es) left by the server before its restart", flush=True)
+    return len(pids)
 
 
 def info() -> Dict[str, Any]:

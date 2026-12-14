@@ -1332,6 +1332,10 @@ def restart_self(delay: float = 0.5) -> None:
         sys.stderr.flush()
         argv = list(getattr(sys, "orig_argv", []) or [sys.executable] + sys.argv)
         print(f"===== restart in place {time.strftime('%Y-%m-%d %H:%M:%S')} (button) =====", flush=True)
+        try:
+            workers.shutdown()     # the pool's processes would outlive the exec
+        except Exception:  # pylint: disable=broad-except
+            pass
         os.execv(sys.executable, [sys.executable] + argv[1:])
     threading.Thread(target=_go, daemon=True).start()
 
@@ -1368,9 +1372,12 @@ def api_code_stale() -> Dict[str, Any]:
     return {"stale": sorted(stale), "started": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(SERVER_STARTED))}
 
 
-def api_restart_server() -> Dict[str, Any]:
+def api_restart_server(dry: bool = False) -> Dict[str, Any]:
+    """Restart in place; ``dry``: only what a restart would cut off (the page asks before it only then)."""
     with JOBS_LOCK:
         running = [j.get("label") for j in JOBS.values() if not j.get("done")]
+    if dry:
+        return {"cut_off": running}
     restart_self()
     return {"restarting": True, "pid": os.getpid(), "cut_off": running}
 
@@ -2444,7 +2451,7 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/api/temperature_series":
                 self._json(HTTPStatus.OK, workers.run(SRV, "api_temperature_series", body, self.workdir))
             elif self.path == "/api/restart_server":
-                self._json(HTTPStatus.OK, api_restart_server())
+                self._json(HTTPStatus.OK, api_restart_server(bool((body or {}).get("dry"))))
             elif self.path == "/api/code_stale":
                 self._json(HTTPStatus.OK, api_code_stale())
             elif self.path == "/api/arrhenius_plot":
@@ -2716,6 +2723,10 @@ def _serve(workdir: str, port: int, host: str) -> int:
         request_queue_size = 64   # a page asks several things at once; the default 5 refuses connections while they run
 
     server = _Server((host, port), Handler)
+    try:
+        workers.reap_leftovers()   # workers an earlier image of this process (⟳ Server: exec in place) left
+    except Exception as exc:  # pylint: disable=broad-except
+        print(f"compute: could not check for leftover workers ({exc})", flush=True)
     job = os.environ.get("SLURM_JOB_ID")
     st = _read_state(port)
     if job and st and str(st.get("jobid")) == job:   # play --slurm: tell the login nodes that it listens, and where
