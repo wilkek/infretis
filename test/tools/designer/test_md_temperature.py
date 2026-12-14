@@ -36,3 +36,38 @@ def test_md_temperature_on_a_plain_dump(tmp_path):
         _, _, v, _, _ = read_lammpstrj_full(str(tmp_path / "md_0.lammpstrj"), i, natoms)
         ref.append(float(np.sum(v ** 2) / (3 * natoms)))
     assert np.allclose(temps, ref)
+
+
+def test_timestep_check_nve_thermostat_and_blowup(tmp_path):
+    """Time step check of a state MD: conserved energy without a thermostat is stable, a temperature far below the
+    target is reported, energy drift without a thermostat and blow-ups make the state unstable."""
+    rng = np.random.default_rng(3)
+    n = 2000
+    ek = 150 + 8 * rng.standard_normal(n)
+    vp = -25000 - ek + 0.02 * rng.standard_normal(n)              # E_tot conserved to 0.02
+    T = ek * 300 / 300                                            # at its target
+    c = pages.timestep_check(list(T), list(ek), list(vp), 150.0, 0.2, thermostat=False)
+    assert c["verdict"] == "ok" and c["nve"] and not c["unstable"]
+    cold = pages.timestep_check(list(T), list(ek), list(vp), 300.0, 0.2, thermostat=False)   # NVE at half the target
+    assert cold["verdict"] == "bad" and not cold["unstable"] and "thermostat" in cold["lines"][-1][0]
+    drift = pages.timestep_check(list(T), list(ek), list(vp + np.linspace(0, 40, n)), 150.0, 0.2, thermostat=False)
+    assert drift["verdict"] == "bad" and drift["unstable"]
+    langevin = pages.timestep_check(list(T), list(ek), list(vp + 5 * rng.standard_normal(n)), 150.0, 0.2, thermostat=True)
+    assert langevin["verdict"] == "ok" and not langevin["unstable"]
+    hot = list(T)
+    hot[1500] = 2000.0
+    assert pages.timestep_check(hot, None, None, 150.0)["unstable"]
+    nan = list(T)
+    nan[1200] = float("nan")
+    assert pages.timestep_check(nan, None, None, 150.0)["verdict"] == "bad"
+    assert pages.timestep_check([1.0] * 5, None, None, 1.0) is None
+
+
+def test_md_thermostat_from_the_input(tmp_path):
+    (tmp_path / "input").mkdir()
+    f = tmp_path / "input" / "lammps.input"
+    f.write_text("fix 1 all nve\nfix qeq all qeq/reaxff 1 0.0 10.0 1e-6 reaxff\n")
+    assert pages.md_thermostat(str(tmp_path)) is False
+    f.write_text("fix 1 mobile nve/asphere\nfix 2 mobile langevin 0.1 0.1 1 4 angmom 10\n# fix 3 all nvt\n")
+    assert pages.md_thermostat(str(tmp_path)) is True
+    assert pages.md_thermostat(str(tmp_path / "none")) is None

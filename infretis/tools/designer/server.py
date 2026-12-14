@@ -979,6 +979,41 @@ def network_into(src: Dict[str, Any], sysd: Dict[str, Any]) -> List[str]:
     return out
 
 
+def api_exclude_temperatures(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """'does not occur' of one arrow (body: id, exclude = the reason, or empty / None: it occurs) into every other
+    temperature of the series of the open project: whether a reaction occurs is the same at every temperature. The
+    open project is left out (the page saves it). Members without that arrow are listed in ``missing``. Not in a
+    series: nothing to do."""
+    from infretis.tools.designer import temperature as TS
+
+    src = body["system"]
+    wd = _workdir(src, default_workdir)
+    tid, why = body["id"], body.get("exclude") or None
+    if not os.path.isfile(os.path.join(wd, "system.json")):
+        return {"written": [], "missing": []}
+    written, missing = [], []
+    for m in TS.members(TS.base_of(wd)):
+        if os.path.realpath(m["workdir"]) == os.path.realpath(wd):
+            continue
+        fname = os.path.join(m["workdir"], "system.json")
+        with open(fname, encoding="utf-8") as fh:
+            sysd = json.load(fh)
+        t = next((x for x in sysd.get("transitions") or [] if x.get("id") == tid), None)
+        if t is None:
+            missing.append(m["T"])
+            continue
+        if (t.get("exclude") or None) == why:
+            continue
+        if why:
+            t["exclude"] = why
+        else:
+            t.pop("exclude", None)
+        with open(fname, "w", encoding="utf-8") as fh:
+            json.dump(sysd, fh, indent=1)
+        written.append(m["T"])
+    return {"written": written, "missing": missing}
+
+
 RUN_ALL_WHAT = ("md", "retis", "retis+restart", "restart", "stop", "generate")
 
 
@@ -1988,6 +2023,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_predictive(body, self.workdir, progress), "predictive")})
             elif self.path == "/api/temperatures":
                 self._json(HTTPStatus.OK, api_temperatures(body, self.workdir))
+            elif self.path == "/api/exclude_temperatures":
+                self._json(HTTPStatus.OK, api_exclude_temperatures(body, self.workdir))
             elif self.path == "/api/run_all_temperatures":
                 if body.get("async"):
                     self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_run_all_temperatures(body, self.workdir, progress), "run all temperatures")})

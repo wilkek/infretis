@@ -386,6 +386,17 @@
   .wdshow .wd-head { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; } .wdshow .wd-tail { flex:none; color:var(--ink); }
   .wdshow:empty::before, .wdshow.none .wd-head::before { content:"no project folder yet"; font-style:italic; }
   header .wdbtn { padding:5px 7px; }
+  #svg g.edge .xmark path { fill:none; stroke:var(--bad); stroke-width:3.2; stroke-linecap:round; stroke-dasharray:none; opacity:1; }
+  #svg g.edge .xmark path.halo { stroke:var(--panel); stroke-width:8; }
+  #svg g.state .sxmark line { stroke:var(--bad); stroke-width:4; stroke-linecap:round; opacity:.85; pointer-events:none; }
+  #svg g.state .sxmark line.halo { stroke:var(--panel); stroke-width:9; opacity:.7; }
+  #svg g.state .sxmark { pointer-events:visiblePainted; }
+  .dtcheck { margin:10px 0 4px; padding:9px 13px; border-radius:10px; border:1px solid var(--line); border-left:5px solid var(--ok); background:color-mix(in srgb, var(--ok) 7%, var(--panel)); }
+  .dtcheck.warn { border-left-color:var(--warn); background:color-mix(in srgb, var(--warn) 9%, var(--panel)); }
+  .dtcheck.bad { border-left-color:var(--bad); background:color-mix(in srgb, var(--bad) 8%, var(--panel)); }
+  .dtcheck > b { display:block; margin-bottom:3px; }
+  .dtcheck .dtl { display:flex; gap:7px; margin-top:2px; } .dtcheck .dti { flex:none; width:12px; text-align:center; font-weight:700; }
+  .dtcheck .dtl.ok .dti { color:var(--ok); } .dtcheck .dtl.warn .dti { color:var(--warn); } .dtcheck .dtl.bad .dti { color:var(--bad); } .dtcheck .dtl.info { color:var(--muted); }
   #tsel { width:150px; display:none; } #tsel.on { display:inline-block; }   /* only in a temperature series */
   /* ⌂ Home: da capo (back to the start), a house with a note for a door, a larger target than the other buttons
      (the ::after reaches into the gaps next to it); the RETISsimo logo leads home as well */
@@ -509,6 +520,32 @@
   nav#steps .pgroup .step, nav#steps .pgroup .step.current { align-self:center; padding:4px 8px 4px 6px; border-bottom:none; border-radius:7px; box-shadow:none; background:none; }
   nav#steps .pgroup .step:hover { background:rgba(255,255,255,.7); }
   nav#steps .pgroup .step.current { font-weight:600; color:var(--ink); }
+  /* the page bar as a score: the pages are its movements (I Scheme, II MD, III RETIS, IV Rates, V CV analysis) on a
+     staff, tied together; the active one in the colours of the logo, the one with the next step breathes */
+  nav#steps { height:62px; padding:0 18px; position:relative; background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, var(--panel)), var(--panel) 85%); }
+  nav#steps::before { content:""; position:absolute; left:0; right:0; top:50%; height:25px; transform:translateY(-50%); pointer-events:none;
+    background:repeating-linear-gradient(180deg, color-mix(in srgb, var(--accent) 13%, transparent) 0 1px, transparent 1px 6px); }
+  nav#steps .pgroup { position:relative; z-index:1; min-height:44px; margin:9px 12px 9px 0; border-radius:13px; background:var(--panel);
+    box-shadow:0 1px 3px rgba(15,23,42,.08); transition:transform .15s, box-shadow .15s, border-color .15s; }
+  nav#steps .pgroup + .pgroup::before { content:""; position:absolute; left:-13px; top:50%; width:12px; height:2px; margin-top:-1px; border-radius:1px;
+    background:color-mix(in srgb, var(--accent) 40%, var(--line)); pointer-events:none; }
+  nav#steps .pgroup.folded:hover { transform:translateY(-1px); box-shadow:0 5px 14px rgba(79,70,229,.2); }
+  nav#steps .plabel { gap:8px; font-size:12px; letter-spacing:.08em; padding:0 13px 0 9px; }
+  nav#steps .pgroup.folded .plabel { padding:0 6px 0 9px; } nav#steps .pgroup.folded.bare .plabel { padding:0 14px 0 9px; }
+  nav#steps .plabel .pnum { display:inline-flex; align-items:center; justify-content:center; min-width:24px; height:24px; padding:0 5px; box-sizing:border-box; border-radius:999px;
+    font:italic 700 13px/1 Georgia, "Times New Roman", serif; letter-spacing:0; text-transform:none;
+    background:color-mix(in srgb, var(--muted) 14%, transparent); color:var(--muted); transition:background .2s, color .2s; }
+  nav#steps .pgroup.done .plabel .pnum { background:var(--ok); color:#fff; }
+  nav#steps .pgroup.on, html[data-theme=dark] nav#steps .pgroup.on { border-color:transparent; background:var(--panel); box-shadow:0 0 0 2px var(--accent), 0 6px 20px rgba(79,70,229,.28); }
+  nav#steps .pgroup.on .plabel, html[data-theme=dark] nav#steps .pgroup.on:not(.folded) .plabel { align-self:stretch; margin:-1px 4px -1px -1px; padding:0 15px 0 10px; border-right:none; border-radius:13px 0 0 13px;
+    background:linear-gradient(135deg, var(--accent), var(--accent2) 70%, #db2777); color:#fff; }
+  nav#steps .pgroup.on .plabel .pnum { background:rgba(255,255,255,.24); color:#fff; }
+  nav#steps .pgroup.on .plabel:hover, html[data-theme=dark] nav#steps .pgroup.on:not(.folded) .plabel:hover { color:#fff; }
+  nav#steps .pgroup.folded.next { border-color:var(--accent); animation:nextBreath 2.6s ease-in-out infinite; }
+  @keyframes nextBreath { 0%, 100% { box-shadow:0 0 0 0 rgba(79,70,229,.35), 0 1px 3px rgba(15,23,42,.08); } 50% { box-shadow:0 0 0 6px rgba(79,70,229,0), 0 1px 3px rgba(15,23,42,.08); } }
+  nav#steps .pgroup .pfold { font-size:12px; }
+  nav#steps .todo-text { position:relative; z-index:1; flex:0 1 380px; min-width:150px; }
+  @media (prefers-reduced-motion: reduce) { nav#steps .pgroup.folded.next { animation:none; } nav#steps .pgroup { transition:none; } }
   /* regenerate menu: placed by script inside the window (position:fixed) */
   #regen-menu { position:fixed; z-index:70; min-width:min(420px, calc(100vw - 16px)); max-width:calc(100vw - 16px); overflow:auto; }
   #regen-menu button { white-space:normal; }
@@ -1006,9 +1043,10 @@ function renderSteps() {
     return row;
   };
   const anim = [];
-  groups.forEach(g => {
-    const box = el("div", { class: "pgroup" + (g.page === PAGE ? " on" : ""), title: PAGE_HELP[g.page] + (g.idx.length > 1 ? "\nsteps " + (g.idx[0] + 1) + "–" + (g.idx[g.idx.length - 1] + 1) + " are all done on this page" : "") },
-      el("span", { class: "plabel", onclick: () => { if (PAGE !== g.page) showPage(g.page); } }, PAGE_NAME[g.page]));
+  groups.forEach((g, gi) => {
+    // the pages as the movements of a piece: I Scheme, II MD, ... (a numeral each; green when all its steps are done)
+    const box = el("div", { class: "pgroup" + (g.page === PAGE ? " on" : "") + (g.idx.every(i => steps[i].done) ? " done" : ""), title: PAGE_HELP[g.page] + (g.idx.length > 1 ? "\nsteps " + (g.idx[0] + 1) + "–" + (g.idx[g.idx.length - 1] + 1) + " are all done on this page" : "") },
+      el("span", { class: "plabel", onclick: () => { if (PAGE !== g.page) showPage(g.page); } }, el("span", { class: "pnum", "aria-hidden": "true" }, ["I", "II", "III", "IV", "V", "VI", "VII"][gi] || String(gi + 1)), PAGE_NAME[g.page]));
     if (g.page !== PAGE) {
       // folded: only the page name and how far its steps are (the active page shows its steps)
       const nd = g.idx.filter(i => steps[i].done).length, all = nd === g.idx.length, here = g.idx.includes(cur), warn = g.idx.some(i => (steps[i].warn || []).length);
@@ -1260,12 +1298,14 @@ function draw() {
       const dot = document.createElementNS(svgNS, "circle"); dot.setAttribute("cx", fork.x); dot.setAttribute("cy", fork.y); dot.setAttribute("r", 5); dot.setAttribute("class", "fork");
       g.append(hit, p, dot);
       labelAt = trunk;   // the trunk carries the order parameter and the run tag, on its outer side
+      if (t.exclude) g.append(crossMark(trunk, t));   // does not occur: one cross on the trunk of the run
     }
     targets.forEach((tgt, k) => {
       const path = multi ? arrowPath(fork, tgt, 10, false, true) : arrowPath(a, tgt, 28); const { d, mx, my } = path;
       const hit = document.createElementNS(svgNS, "path"); hit.setAttribute("d", d); hit.setAttribute("class", "hit");
       const p = document.createElementNS(svgNS, "path"); p.setAttribute("d", d); p.setAttribute("marker-end", marker);
       g.append(hit, p);
+      if (t.exclude && !multi) g.append(crossMark(path, t));   // does not occur: a cross on the arrow
       // the text of an arrow is one block on its outer side (the side it bends to): the rate (or why there is
       // none) next to the arrow, the order parameter beyond it; the reverse arrow bends the other way
       const lines = [];
@@ -1318,6 +1358,13 @@ function draw() {
       g.append(r, trk, bar, t1, t2);
     } else g.append(r, bar, t1, t2);
     r.after(svgEl("line", { class: "stripe", x1: 7, x2: 7, y1: 18, y2: 50 }));
+    const shaky = stateUnstable(s);
+    if (shaky.length) {   // not stable in its MD: a red cross over the box, the reasons as tooltip
+      g.classList.add("unstable");
+      const x = svgEl("g", { class: "sxmark" }); const tip = document.createElementNS(svgNS, "title"); tip.textContent = "not stable in MD:\n" + shaky.join("\n"); x.append(tip);
+      ["halo", ""].forEach(c => [[10, 6, bw - 10, 62], [bw - 10, 6, 10, 62]].forEach(([x1, y1, x2, y2]) => x.append(svgEl("line", { x1, y1, x2, y2, class: c }))));
+      g.append(x);
+    }
     g.addEventListener("mousedown", ev => { if (ev.button === 0) startDrag(ev, s); });
     g.addEventListener("contextmenu", ev => { ev.preventDefault(); ev.stopPropagation(); unselect(s); });
     g.onclick = ev => { ev.stopPropagation(); if (justDragged()) return; if (PAGE === "rates") { if (mdOf(s)) { MD_TAB = s.id; showPage("md"); } return; } if (mode === "connect") connectClick(s); else if (mode === "endstate") endStateClick(s); else if (multi.includes(s.id)) { renderInspector(); } else select({ type: "state", id: s.id }); };
@@ -2020,10 +2067,30 @@ function excludeRow(t) {
   const box = el("div", { class: "row" });
   const cb = el("input", { type: "checkbox", "data-keep": "1" }); cb.checked = !!t.exclude;
   const why = el("input", { type: "text", "data-keep": "1", size: 26, placeholder: "why (too fast, T explodes, ...)", value: t.exclude && t.exclude !== true ? String(t.exclude) : "" });
-  const apply = async () => { if (cb.checked) t.exclude = why.value.trim() || "set by hand"; else delete t.exclude; draw(); updateRunButtons(); await saveQuiet(); if (PAGE === "retis") renderRetisPage(false); };
+  const apply = () => setExclude(t, cb.checked ? why.value.trim() || "set by hand" : null);
   cb.onchange = apply; why.onchange = () => { if (cb.checked) apply(); };
-  box.append(el("label", { title: "The transition does not occur (or not in RETIS): Generate writes no run for it and Run RETIS skips it. The arrow stays in the drawing, grey and dashed." }, cb, " does not occur"), why);
+  box.append(el("label", { title: "The transition does not occur (or not in RETIS): Generate writes no run for it and Run RETIS skips it. The arrow stays in the drawing, grey and dashed. In a temperature series: for every temperature." }, cb, " does not occur"), why);
   return box;
+}
+// the cross on an arrow that does not occur (t.exclude): a red X with a halo in the page colour, its reason as tooltip;
+// at the middle of the (quadratic) arrow path pa (arrowPath: ends x1/y1, x2/y2, control point mx/my)
+function crossMark(pa, t) {
+  const x = 0.25 * pa.x1 + 0.5 * pa.mx + 0.25 * pa.x2, y = 0.25 * pa.y1 + 0.5 * pa.my + 0.25 * pa.y2;
+  const g = document.createElementNS(svgNS, "g"); g.setAttribute("class", "xmark"); g.setAttribute("transform", "translate(" + x + "," + y + ")");
+  const tip = document.createElementNS(svgNS, "title"); tip.textContent = "does not occur" + (t.exclude !== true && t.exclude !== "set by hand" ? ": " + t.exclude : "") + " (no run)"; g.append(tip);
+  ["halo", ""].forEach(c => ["M-7,-7 L7,7", "M7,-7 L-7,7"].forEach(d => { const l = document.createElementNS(svgNS, "path"); l.setAttribute("d", d); if (c) l.setAttribute("class", c); g.append(l); }));
+  return g;
+}
+// does not occur (why: the reason) or occurs (null): here and in every other temperature of the series (a reaction
+// occurs at all temperatures or at none; server: api_exclude_temperatures)
+async function setExclude(t, why) {
+  if (why) t.exclude = why; else delete t.exclude;
+  draw(); updateRunButtons(); renderInspector(); await saveQuiet(); if (PAGE === "retis") renderRetisPage(false);
+  if (!(TEMPS && TEMPS.members && TEMPS.members.length > 1)) return;
+  try { sync(); const r = await api("/api/exclude_temperatures", { system: sys, id: t.id, exclude: why });
+    const all = TEMPS.members.length - 1 - r.missing.length;
+    log(runName(t) + (why ? ": does not occur" : ": occurs") + " — in all " + (all + 1) + " temperatures" + (r.missing.length ? " (not drawn at T = " + r.missing.join(", ") + ": Generate runs in all temperatures brings the network there)" : ""), r.missing.length ? "warn" : "ok"); }
+  catch (e) { log("the other temperatures keep their setting for " + runName(t) + " (" + e.message.split("\n")[0] + "; ⟳ Server?)", "warn"); }
 }
 // hop vectors of an arrow per arrow head (Δr of the migrating defect, e.g. Å): for the x / y / z / plane / axis
 // components of k(T) in the temperature series (temperature.py); several equivalent channels separated by ";"
@@ -2392,7 +2459,22 @@ function mdOf(x) { if (x && typeof x === "object") x = x.id; return Object.value
 function mdActive(m) { return !!(m && (m.active !== undefined ? m.active : m.slurm && /^(RUNNING|PENDING|REQUEUED|SUSPENDED|CONFIGURING|COMPLETING)/.test(m.slurm.state || ""))); }
 function mdFailed(m) { return !!(m && !m.done && m.failure); }
 function mdAllDone() { const v = Object.values(MD || {}); return v.length > 0 && v.every(m => m.done); }
-function mdTag(s) { const m = mdOf(s); if (!m) return ""; return m.done ? " · MD ✓" : mdActive(m) ? " · MD running" : mdFailed(m) ? " · MD failed" : ""; }
+function mdTag(s) { const m = mdOf(s); if (!m) return ""; return m.done ? " · MD " + (mdTempOff(m) || "✓") : mdActive(m) ? " · MD running" : mdFailed(m) ? " · MD failed" : ""; }
+// a done MD more than 10 % off its target temperature (pages.md_stability): "⚠ T 144/300"
+function mdTempOff(m) { const st = m && m.stability; if (!st || st.T_dev === null || st.T_dev === undefined || Math.abs(st.T_dev) < 0.1) return ""; return "⚠ T " + (+st.T_mean.toPrecision(3)) + "/" + (+st.T_target.toPrecision(3)); }
+// why a state is not stable in its MD: the dynamics (pages.md_stability: blown up, energy drifting without a thermostat)
+// or the state leaves itself in plain MD (a run from it reaches λ_B in the MD of the start state: too fast for RETIS)
+function stateUnstable(s) {
+  const out = [], m = mdOf(s);
+  ((m && m.stability && m.stability.unstable) || []).forEach(x => out.push(x));
+  sys.transitions.filter(t => t.from === s.id && !t.exclude).forEach(t => {
+    const v = RATES[t.id], name = runName(t);
+    let ms = null; try { ms = MDSTATS[name] || null; } catch (e) { ms = null; }   // MDSTATS: declared further down (the first draw may come first)
+    if (v && v.outcome && /fast/.test(v.outcome.outcome || "")) out.push(name + ": " + (v.outcome.reason || "the transition happens in plain MD"));
+    else if (ms && ms.too_fast) out.push(name + ": " + ms.too_fast);
+  });
+  return out;
+}
 function fmtInt(n) { return Math.round(n).toLocaleString("en-US").replace(/,/g, " "); }
 function fmtDur(sec) { return sec < 90 ? Math.round(sec) + " s" : sec < 5400 ? Math.round(sec / 60) + " min" : sec < 172800 ? (sec / 3600).toFixed(1) + " h" : (sec / 86400).toFixed(1) + " days"; }
 // frames of an MD that is not done yet (running, or stopped part way: Run MD / Restart RETIS continue it)
@@ -3010,8 +3092,12 @@ function redrawRates() { renderRatesSide(); if (PAGE !== "rates") return; draw()
 function panelRate(v) { const fr = figRate(v); if (!fr) return rateText(v); return fr.text.replace(/^k = /, "") + " " + (SEC[fr.unit] ? unitInv(fr.unit) : "/" + fr.unit) ; }
 function renderRatesPanel(box) {
   box.innerHTML = ""; box.append(el("h3", {}, "Rates"), el("div", { class: "hint" }, "A figure of the rate network. Drag the states and the rate boxes to arrange it (Ctrl+A: everything at once; double-click a box: back next to its arrow); nothing can be deleted here. Click an arrow for its RETIS page, a state for its MD page. Without a rate the arrow is dashed and says why. Fit (bottom right) shows the whole figure."));
-  const tb = el("table", {}, el("tr", {}, el("th", {}, "run"), el("th", {}, "rate / state")));
-  sys.transitions.forEach(t => { const v = RATES[t.id], note = arrowNote(t, v); tb.append(el("tr", {}, el("td", {}, el("span", { class: "dot " + (v ? runDot(v, t) : (t.exclude ? "off" : "")) }), " " + runName(t)), el("td", { class: note && note[1] === "bad" ? "bad" : "" }, note ? note[0] : v ? (v.rate ? panelRate(v) : runState(v)) : "not generated"))); });
+  const series = TEMPS && TEMPS.members && TEMPS.members.length > 1;
+  const tb = el("table", {}, el("tr", {}, el("th", { title: "the box: ticked, the reaction occurs and gets a run; unticked, it does not occur (no run, a cross on the arrow)" + (series ? ", at every temperature of the series" : "") }, "occurs · run"), el("th", {}, "rate / state")));
+  sys.transitions.forEach(t => { const v = RATES[t.id], note = arrowNote(t, v);
+    const cb = el("input", { type: "checkbox", title: (t.exclude ? "does not occur" + (t.exclude !== true && t.exclude !== "set by hand" ? ": " + t.exclude : "") + " — tick: it occurs" : "occurs — untick: does not occur (no run)") + (series ? " (all temperatures)" : "") });
+    cb.checked = !t.exclude; cb.onchange = () => setExclude(t, cb.checked ? null : "set by hand");
+    tb.append(el("tr", {}, el("td", {}, cb, " ", el("span", { class: "dot " + (v ? runDot(v, t) : (t.exclude ? "off" : "")) }), " " + runName(t)), el("td", { class: note && note[1] === "bad" ? "bad" : "" }, note ? note[0] : v ? (v.rate ? panelRate(v) : runState(v)) : "not generated"))); });
   box.append(tb);
   if (Object.keys(STATUS || {}).length) box.append(el("div", { class: "row" }, analyseAllButton()));
   box.append(freeEnergyCard());
@@ -3468,6 +3554,13 @@ async function renderMdPage(force) {
   catch (e) { body.innerHTML = ""; body.append(el("div", { class: "bad" }, e.message)); return; }
   drawMdBody(MDPAGE);
 }
+// time step and temperature of a state MD (pages.timestep_check, after the skipped start): energy conservation without a
+// thermostat, the mean temperature against the target, blow-ups
+function dtCheckBox(c) {
+  const head = { ok: "✓ Time step stable, the MD is at its temperature", warn: "⚠ Time step / temperature: check", bad: "✗ Time step / temperature: a problem" }[c.verdict];
+  return el("div", { class: "dtcheck " + c.verdict, title: "from the frames after the skipped start; moves with the skip line" }, el("b", {}, head),
+    ...c.lines.map(([t, k]) => el("div", { class: "dtl " + k }, el("span", { class: "dti" }, { ok: "✓", info: "·", warn: "⚠", bad: "✗" }[k] || "·"), t)));
+}
 function drawMdBody(pg) {
   const body = $("#md-body"); body.innerHTML = "";
   SHOWN = { page: "md", name: pg.id, sig: mdSig(Object.values(MD || {}).find(x => x.id === pg.id)) };
@@ -3497,6 +3590,7 @@ function drawMdBody(pg) {
     fixedBy.length ? el("span", { class: "hint" }, "— fixed: " + fixedBy.join(", ") + " started with it") :
       el("span", { class: "hint" }, "— drag the dark line in any plot; λ_A / λ_B of the runs come from the frames after it"),
     fixedBy.length ? "" : el("button", { onclick: () => onend(pg.skip_default) }, "default (" + (100 * pg.skip_default).toFixed(0) + " %)")));
+  if (pg.dt_check) body.append(dtCheckBox(pg.dt_check));
   const cards = el("div", { class: "cards" });
   const tp = (pg.temp || []).map((v, i) => [i * (pg.every || 1), v]);
   const tplot = linePlot({ title: "Temperature", subtitle: pg.temp_source || "", series: [{ pts: tp, color: "#dc2626" }], xrange: [0, pg.frames], xlabel: "frame", ylabel: "T",

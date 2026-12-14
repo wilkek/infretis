@@ -325,6 +325,163 @@ def cached_md_temperature(mdir: str, fr: Dict[str, Any], engine: Dict[str, Any])
         return _TEMP_CACHE[key]
 
 
+THERMOSTAT_FIXES = ("langevin", "nvt", "npt", "nph", "temp/berendsen", "temp/rescale", "temp/csvr", "temp/csld", "gld", "gle",
+                    "rigid/nvt", "rigid/npt", "tgnvt", "tgnpt", "nvk")
+
+
+def md_thermostat(mdir: str) -> Optional[bool]:
+    """Whether the LAMMPS input of a state MD (input/*.input / *.in) holds the temperature: a fix of THERMOSTAT_FIXES
+    (fix langevin, nvt, nve/dotc/langevin, ...); None when there is no LAMMPS input to read."""
+    files = [os.path.join(mdir, "input", f) for f in sorted(os.listdir(os.path.join(mdir, "input")))] \
+        if os.path.isdir(os.path.join(mdir, "input")) else []
+    files = [f for f in files if f.endswith((".input", ".in")) or os.path.basename(f).startswith("in.")]
+    if not files:
+        return None
+    for f in files:
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    w = line.split("#", 1)[0].split()
+                    if len(w) >= 4 and w[0] == "fix" and any(k in w[3] for k in THERMOSTAT_FIXES):
+                        return True
+        except OSError:
+            continue
+    return False
+
+
+def timestep_check(temp: List[Optional[float]], ekin: Optional[List[Optional[float]]], vpot: Optional[List[Optional[float]]],
+                   target: Optional[float], skip: float = 0.2, thermostat: Optional[bool] = None) -> Optional[Dict[str, Any]]:
+    """Is the time step of the state MD stable, and is the MD at its temperature? From the frames after the skipped
+    start (per frame: temperature, and kinetic / potential energy when the engine reported them).
+
+    - blown up: a temperature or energy that is not finite, or a temperature above 3 x the target;
+    - energy: without a thermostat (NVE) the total energy is conserved when the time step is stable: its fluctuation
+      and its drift over the MD are compared with the fluctuation of the kinetic energy (ratio < 0.05: conserved,
+      the time step is stable; above that in a run without a thermostat (``thermostat`` False, from its input):
+      0.05 - 0.2 at the edge, more: too large). With a thermostat the total energy is not conserved and only the
+      temperature tells (a too large step heats a Langevin run);
+    - temperature: the mean after the skip against the target (3 % ok, 10 % warning, more: wrong ensemble).
+
+    Returns {verdict: ok / warn / bad, lines: [[text, ok / warn / bad / info], ...], numbers} or None (no data)."""
+    def tail(xs):
+        xs = list(xs or [])
+        return xs[int(len(xs) * min(max(skip, 0.0), 0.9)):]
+
+    T = tail(temp)
+    if len(T) < 10:
+        return None
+    lines: List[List[str]] = []
+    nums: Dict[str, Any] = {}
+    unstable: List[str] = []   # the dynamics of the state are not stable (blown up, energy drifting without a thermostat)
+    bad_vals = [x for x in T if x is not None and not np.isfinite(x)]
+    Tf = np.array([x for x in T if x is not None and np.isfinite(x)], dtype=float)
+    if bad_vals:
+        lines.append([f"{len(bad_vals)} frames with a temperature that is not finite: the MD blew up (time step too large, or overlapping atoms at the start)", "bad"])
+        unstable.append("the MD blew up (temperature not finite)")
+    if target and len(Tf) and Tf.max() > 3 * target:
+        lines.append([f"temperature up to {Tf.max():.4g} (target {target:g}): the MD blows up in places, a smaller time step is needed", "bad"])
+        unstable.append(f"temperature up to {Tf.max():.4g} (target {target:g})")
+    conserved = None
+    if ekin and vpot and len(ekin) == len(temp) and len(vpot) == len(temp):
+        pairs = [(i, a, b) for i, (a, b) in enumerate(zip(tail(ekin), tail(vpot))) if a is not None and b is not None]
+        if len(pairs) >= 10:
+            idx = np.array([p[0] for p in pairs], dtype=float)
+            ek = np.array([p[1] for p in pairs], dtype=float)
+            et = ek + np.array([p[2] for p in pairs], dtype=float)
+            if np.all(np.isfinite(et)):
+                slope = np.polyfit(idx, et, 1)[0] if np.ptp(idx) > 0 else 0.0
+                sd_e, sd_k, drift = float(np.std(et)), float(np.std(ek)), float(slope * np.ptp(idx))
+                ratio = max(sd_e, abs(drift)) / sd_k if sd_k > 0 else float("inf")
+                nums.update(etot_sd=sd_e, etot_drift=drift, ekin_sd=sd_k, ratio=ratio)
+                conserved = ratio < 0.05
+                if conserved:
+                    lines.append([f"total energy conserved (fluctuation {sd_e:.3g}, drift {drift:+.3g} over the MD, against {sd_k:.3g} of the kinetic energy): "
+                                  "NVE with a stable time step", "ok"])
+                elif thermostat:
+                    lines.append([f"total energy not conserved, as expected with the thermostat of the input (fluctuation {sd_e:.3g} against "
+                                  f"{sd_k:.3g} of the kinetic energy): the temperature below tells whether the time step is stable", "info"])
+                elif thermostat is False:
+                    lines.append([f"total energy not conserved without a thermostat (fluctuation {sd_e:.3g}, drift {drift:+.3g} over the MD, "
+                                  f"against {sd_k:.3g} of the kinetic energy; ratio {ratio:.2f}): "
+                                  + ("the time step is at the edge" if ratio < 0.2 else "the time step is too large (try half)"), "warn" if ratio < 0.2 else "bad"])
+                    if ratio >= 0.2:
+                        unstable.append(f"total energy drifts without a thermostat (ratio {ratio:.2f}): time step too large")
+                else:
+                    lines.append([f"total energy not conserved (fluctuation {sd_e:.3g}, drift {drift:+.3g}, kinetic energy {sd_k:.3g}; ratio {ratio:.2f}): "
+                                  "fine with a thermostat; without one (NVE) the time step is too large", "info" if ratio < 0.2 else "warn"])
+    if target and len(Tf):
+        mean = float(Tf.mean())
+        dev = mean / target - 1.0
+        nums.update(T_mean=mean, T_target=target, T_dev=dev)
+        txt = f"mean temperature {mean:.4g} after the skipped start, target {target:g} ({100 * dev:+.1f} %)"
+        if abs(dev) < 0.03:
+            lines.append([txt, "ok"])
+        elif abs(dev) < 0.10:
+            lines.append([txt + ": a bit off (a thermostat that is too weak, a short MD, or a time step at the edge)", "warn"])
+        elif conserved:
+            lines.append([txt + ": NVE without a thermostat does not hold the temperature. The kinetic energy went into the potential energy "
+                          "(a minimised start structure takes about half of it), so the state is not sampled at the target temperature, "
+                          "and λ_A / λ_B placed from this MD are too narrow. Use a thermostat for the state MD (or equilibrate at T first).", "bad"])
+        else:
+            lines.append([txt + (": too hot, the time step is too large for the thermostat" if dev > 0 else ": too cold, the thermostat does not hold the temperature"), "bad"])
+    if not lines:
+        return None
+    order = {"ok": 0, "info": 0, "warn": 1, "bad": 2}
+    worst = max(order[x[1]] for x in lines)
+    return {"verdict": ["ok", "warn", "bad"][worst], "lines": lines, "numbers": nums, "nve": conserved, "unstable": unstable}
+
+
+def md_stability(system: Dict[str, Any], mdir: str) -> Optional[Dict[str, Any]]:
+    """The time step check of a done state MD for its box in the drawing (md_status), cheap: only from the engine's
+    per-frame data in md_frames.json (cached until it changes), never from the frames themselves. Returns {verdict,
+    unstable: [reasons], T_dev, T_mean, T_target} or None."""
+    from infretis.tools.designer.engines import ENGINES
+    from infretis.tools.designer.place_interfaces import skip_of
+
+    try:
+        vals = {f["key"]: f.get("default") for f in ENGINES[system["engine"]["class"]]["fields"]}
+        vals.update(system["engine"].get("settings") or {})
+        target: Optional[float] = float(vals.get("temperature"))
+    except (TypeError, ValueError, KeyError):
+        target = None
+    s = {**gen.DEFAULTS, **system.get("settings", {})}
+    c = md_timestep_check(mdir, None, target, skip_of(mdir, float(s.get("md_skip", 0.2))))
+    if not c:
+        return None
+    n = c.get("numbers") or {}
+    return {"verdict": c["verdict"], "unstable": c.get("unstable") or [], "T_dev": n.get("T_dev"), "T_mean": n.get("T_mean"),
+            "T_target": n.get("T_target")}
+
+
+_CHECK_CACHE: Dict[Any, Optional[Dict[str, Any]]] = {}
+
+
+def md_timestep_check(mdir: str, temps: Optional[List[Optional[float]]], target: Optional[float],
+                      skip: float) -> Optional[Dict[str, Any]]:
+    """timestep_check on the full per-frame data of md_frames.json (the engine's temperature and energies), or on the
+    sampled temperatures when the engine reported none; kept until md_frames.json changes."""
+    fjson = os.path.join(mdir, "md_frames.json")
+    try:
+        key = (os.path.abspath(mdir), os.path.getmtime(fjson), os.path.getsize(fjson), target, skip,
+               None if temps is None else len(temps))
+    except OSError:
+        return None
+    if key not in _CHECK_CACHE:
+        if len(_CHECK_CACHE) > 64:
+            _CHECK_CACHE.clear()
+        try:
+            with open(fjson, encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, ValueError):
+            meta = {}
+        thermo = md_thermostat(mdir)
+        if meta.get("temp") and any(t is not None for t in meta["temp"]):
+            _CHECK_CACHE[key] = timestep_check(meta["temp"], meta.get("ekin"), meta.get("vpot"), target, skip, thermo)
+        else:
+            _CHECK_CACHE[key] = timestep_check(temps or [], None, None, target, skip, thermo) if temps else None
+    return _CHECK_CACHE[key]
+
+
 def md_page(system: Dict[str, Any], workdir: str, state_id: str) -> Dict[str, Any]:
     """Everything the MD page of a state shows, except the lambda traces (those come from md_stats)."""
     gen.normalize(system)
@@ -351,6 +508,7 @@ def md_page(system: Dict[str, Any], workdir: str, state_id: str) -> Dict[str, An
             out["target_temperature"] = float(vals.get("temperature"))
         except (TypeError, ValueError, KeyError):
             pass
+        out["dt_check"] = md_timestep_check(mdir, out.get("temp"), out.get("target_temperature"), float(out["skip"] or 0.0))
     else:
         out["done"] = False
     if out["exists"]:

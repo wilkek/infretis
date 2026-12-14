@@ -1054,3 +1054,22 @@ def test_generate_in_all_temperatures_takes_the_rate_network(tmp_path):
     assert len(TS._load(warm)["states"]) == 2                                     # not selected: untouched
     again = S.api_run_all_temperatures({"system": src, "what": "generate", "dry": True, "members": [cold]}, base)
     assert again["members"][0]["actions"] == ["generate"]                          # nothing left to copy
+
+
+def test_exclude_reaches_every_temperature(tmp_path):
+    """'does not occur' of an arrow is the same at every temperature of the series."""
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+
+    base, cold, warm = _runall_series(tmp_path)
+    src = TS._load(warm)                                          # the open project: a member
+    r = S.api_exclude_temperatures({"system": src, "id": "t2", "exclude": "too fast"}, warm)
+    assert sorted(r["written"]) == [0.8, 1.0] and r["missing"] == []
+    for d in (base, cold):
+        assert next(t for t in TS._load(d)["transitions"] if t["id"] == "t2")["exclude"] == "too fast"
+    assert "exclude" not in next(t for t in TS._load(warm)["transitions"] if t["id"] == "t2")   # the page saves its own
+    assert S.api_exclude_temperatures({"system": src, "id": "t2", "exclude": "too fast"}, warm)["written"] == []
+    r = S.api_exclude_temperatures({"system": src, "id": "t2", "exclude": None}, warm)
+    assert sorted(r["written"]) == [0.8, 1.0]
+    assert all("exclude" not in t for d in (base, cold) for t in TS._load(d)["transitions"])
+    assert S.api_exclude_temperatures({"system": src, "id": "nope", "exclude": "x"}, warm)["missing"] == [0.8, 1.0]

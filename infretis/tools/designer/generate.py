@@ -1148,6 +1148,12 @@ def md_status(system: Dict[str, Any], workdir: str) -> Dict[str, Any]:
         fr = md_frames(mdir, system["engine"]["class"])
         if fr:
             info.update(done=True, frames=fr.get("n"), source=fr["source"], files=fr.get("files", []))
+            try:   # time step / temperature of the MD (pages.md_stability; cached, from md_frames.json only)
+                from infretis.tools.designer.pages import md_stability
+
+                info["stability"] = md_stability(system, mdir)
+            except Exception:  # pylint: disable=broad-except
+                info["stability"] = None
         if info["exists"]:
             sl = slurm_info(mdir)
             if sl:
