@@ -401,14 +401,27 @@ def stored_paths(tdir: str) -> Dict[str, int]:
     if not PackedStore.is_packed(load):
         return {"paths": 0, "with_frames": 0}
     store = PackedStore(load, readonly=True)
-    with_frames = sum(1 for pn, r in store.records.items() if _has_frames(store, r))
+    listed: Dict[str, set] = {}   # one listing per chunk folder, not an isfile per path (thousands on a slow disk took 25 s)
+    with_frames = sum(1 for pn, r in store.records.items() if _has_frames(store, r, listed))
     return {"paths": len(store.records), "with_frames": with_frames,
             "keeps_frames": not bool((cfg.get("output") or {}).get("delete_old", True))}
 
 
-def _has_frames(store, rec) -> bool:
+def _has_frames(store, rec, listed: Optional[Dict[str, set]] = None) -> bool:
+    """Whether the chunk with the frames of a path is still on disk; ``listed``: a cache of folder listings."""
     chunk = getattr(rec, "chunk", None)
-    return chunk is not None and os.path.isfile(store.chunk_file(chunk))
+    if chunk is None:
+        return False
+    path = store.chunk_file(chunk)
+    if listed is None:
+        return os.path.isfile(path)
+    folder, name = os.path.split(path)
+    if folder not in listed:
+        try:
+            listed[folder] = set(os.listdir(folder))
+        except OSError:
+            listed[folder] = set()
+    return name in listed[folder]
 
 
 def evaluate(tdir: str, names: Optional[List[str]] = None, system: Optional[Dict[str, Any]] = None,
