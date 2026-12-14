@@ -1073,3 +1073,58 @@ def test_exclude_reaches_every_temperature(tmp_path):
     assert sorted(r["written"]) == [0.8, 1.0]
     assert all("exclude" not in t for d in (base, cold) for t in TS._load(d)["transitions"])
     assert S.api_exclude_temperatures({"system": src, "id": "nope", "exclude": "x"}, warm)["missing"] == [0.8, 1.0]
+
+
+def test_network_change_reaches_every_temperature(tmp_path):
+    """A save of one temperature carries its change of the rate network into the others (no extra step); their own
+    probes and what the save did not touch stay."""
+    import copy
+    import json
+
+    from infretis.tools.designer import server as S
+    from infretis.tools.designer import temperature as TS
+
+    base, cold, warm = _runall_series(tmp_path)
+    c = TS._load(cold)
+    c["transitions"][0]["probe"] = {"note": "measured at 0.8"}
+    S.api_system_save(c, cold)                                     # only its probe changed: nobody else written
+    c["layout"] = {"labels": {"t2": [5, 5]}}                       # a label of its own, not saved by the page
+    with open(os.path.join(cold, "system.json"), "w") as fh:
+        json.dump(c, fh)
+    before = {d: TS._load(d) for d in (base, warm)}
+    src = TS._load(warm)
+    assert S.api_system_save(copy.deepcopy(src), warm)["network"]["T"] == []
+    assert {d: TS._load(d) for d in (base, warm)} == before
+    new = copy.deepcopy(src)                                       # at T = 1.2: a new state, an arrow edited, a label moved
+    new["states"].append({"id": "s3", "name": "other", "x": 2, "y": 0, "xyz": src["states"][0]["xyz"], "natoms": 3})
+    new["states"][1]["name"] = "unbound"
+    new["transitions"][0]["targets"] = ["s2", "s3"]
+    new["transitions"][0]["probe"] = {"note": "measured at 1.2"}
+    new["layout"] = {"labels": {"t1": [1, 2]}}
+    r = S.api_system_save(new, warm)
+    assert sorted(r["network"]["T"]) == [0.8, 1.0] and r["network"]["problem"] is None
+    for d in (base, cold):
+        x = TS._load(d)
+        assert [s["name"] for s in x["states"]] == ["bound", "unbound", "other"]
+        assert x["transitions"][0]["targets"] == ["s2", "s3"]
+    assert TS._load(cold)["transitions"][0]["probe"] == {"note": "measured at 0.8"}   # its own probe
+    assert TS._load(base)["transitions"][0]["probe"] == {}
+    assert TS._load(cold)["layout"] == {"labels": {"t2": [5, 5], "t1": [1, 2]}}       # only the moved label
+    assert TS._load(cold)["engine"]["settings"]["temperature"] == 0.8                 # its own temperature
+    gone = copy.deepcopy(new)                                      # removing an arrow and a state
+    gone["transitions"] = gone["transitions"][:1]
+    gone["transitions"][0]["targets"] = ["s2"]
+    gone["states"] = gone["states"][:2]
+    assert sorted(S.api_system_save(gone, warm)["network"]["T"]) == [0.8, 1.0]
+    for d in (base, cold):
+        x = TS._load(d)
+        assert [t["id"] for t in x["transitions"]] == ["t1"] and len(x["states"]) == 2
+    # not in a series: a plain save
+    solo = tmp_path / "solo"
+    solo.mkdir()
+    one = copy.deepcopy(TS._load(base))
+    one.pop("temperature_of", None)
+    one["workdir"] = str(solo)
+    S.api_system_save(one, str(solo))
+    one["states"] = one["states"][:1]
+    assert S.api_system_save(one, str(solo))["network"]["T"] == []

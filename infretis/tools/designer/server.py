@@ -1789,13 +1789,128 @@ def api_import_toml(body: Dict[str, Any]) -> Dict[str, Any]:
     return gen.import_toml(body["content"])
 
 
+def _by_id(items: Any) -> Dict[str, Any]:
+    return {x["id"]: x for x in items or [] if isinstance(x, dict) and "id" in x}
+
+
+def network_delta_into(old: Dict[str, Any], new: Dict[str, Any], sysd: Dict[str, Any]) -> List[str]:
+    """What changed in the rate network (NETWORK_KEYS) from ``old`` to ``new`` (one temperature saved by the page),
+    into the system ``sysd`` of another temperature of the series, in place. Only the change travels: a state or
+    arrow added, removed or edited, a label moved, the CV library; what the other temperature has and this save did
+    not touch stays as it is there. An arrow keeps its own ``probe`` (measured at that temperature), as in
+    network_into. Returns the changes made, one short line each."""
+    import copy
+
+    out: List[str] = []
+    for key, keep in (("states", ()), ("transitions", ("probe",))):
+        o, n = _by_id(old.get(key)), _by_id(new.get(key))
+        items = list(sysd.get(key) or [])
+        pos = {x.get("id"): i for i, x in enumerate(items) if isinstance(x, dict)}
+        what = "state" if key == "states" else "arrow"
+        for k in [k for k in o if k not in n]:
+            if k in pos:
+                items = [x for x in items if not (isinstance(x, dict) and x.get("id") == k)]
+                pos = {x.get("id"): i for i, x in enumerate(items) if isinstance(x, dict)}
+                out.append(f"− {what} {o[k].get('name', k)}")
+        for k, x in n.items():
+            if k in o and o[k] == x:
+                continue
+            item = copy.deepcopy(x)
+            here = items[pos[k]] if k in pos else None
+            for kk in keep:
+                item[kk] = copy.deepcopy((here or {}).get(kk) or {})
+            if here is None:
+                items.append(item)
+                pos[k] = len(items) - 1
+                out.append(f"+ {what} {x.get('name', k)}")
+            elif here != item:
+                items[pos[k]] = item
+                out.append(f"{what} {x.get('name', k)} changed")
+        if out or items != list(sysd.get(key) or []):
+            sysd[key] = items
+    o, n = old.get("layout") or {}, new.get("layout") or {}
+    if o != n:
+        lay = copy.deepcopy(sysd.get("layout") or {})
+        for k in set(o) | set(n):
+            if o.get(k) == n.get(k):
+                continue
+            ok, nk = o.get(k, {}), n.get(k, {})
+            if isinstance(ok, dict) and isinstance(nk, dict) and isinstance(lay.get(k, {}), dict):
+                sub = lay.setdefault(k, {})
+                for kk in set(ok) | set(nk):   # e.g. labels: only the moved ones
+                    if ok.get(kk) != nk.get(kk):
+                        if kk in nk:
+                            sub[kk] = copy.deepcopy(nk[kk])
+                        else:
+                            sub.pop(kk, None)
+                if not sub:
+                    lay.pop(k, None)
+            elif k in n:
+                lay[k] = copy.deepcopy(n[k])
+            else:
+                lay.pop(k, None)
+        if lay != (sysd.get("layout") or {}):
+            sysd["layout"] = lay
+            out.append("label positions changed")
+    if (old.get("cvs") or None) != (new.get("cvs") or None) and (sysd.get("cvs") or None) != (new.get("cvs") or None):
+        if new.get("cvs") is None:
+            sysd.pop("cvs", None)
+        else:
+            sysd["cvs"] = copy.deepcopy(new["cvs"])
+        out.append("CV library changed")
+    return out
+
+
+def network_to_temperatures(old: Dict[str, Any], new: Dict[str, Any], wd: str) -> Dict[str, Any]:
+    """The change of the rate network made by a save of ``wd`` (old -> new) into every other temperature of its
+    series (network_delta_into), so the network is the same at all temperatures without an extra step. Not in a
+    series, or nothing in the network changed: nothing to do. Returns {"T": [temperatures written], "problem"}."""
+    from infretis.tools.designer import temperature as TS
+
+    res: Dict[str, Any] = {"T": [], "problem": None}
+    if all((old.get(k) or None) == (new.get(k) or None) for k in NETWORK_KEYS):
+        return res
+    try:
+        ms = TS.members(TS.base_of(wd))
+    except (OSError, ValueError) as err:
+        res["problem"] = str(err)
+        return res
+    for m in ms:
+        if os.path.realpath(m["workdir"]) == os.path.realpath(wd):
+            continue
+        fname = os.path.join(m["workdir"], "system.json")
+        try:
+            with open(fname, encoding="utf-8") as fh:
+                sysd = json.load(fh)
+            if not network_delta_into(old, new, sysd):
+                continue
+            tmp = fname + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(sysd, fh, indent=1)
+            os.replace(tmp, fname)
+            res["T"].append(m["T"])
+        except (OSError, ValueError) as err:
+            res["problem"] = f"{m['name']}: {err}"
+    return res
+
+
 def api_system_save(system: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
+    """system.json of the project; in a temperature series the change of the rate network goes into the other
+    temperatures as well (network_to_temperatures)."""
     wd = _workdir(system, default_workdir)
     os.makedirs(wd, exist_ok=True)
     fname = os.path.join(wd, "system.json")
+    try:
+        with open(fname, encoding="utf-8") as fh:
+            old = json.load(fh)
+    except (OSError, ValueError):
+        old = None
     with open(fname, "w", encoding="utf-8") as fh:
         json.dump(system, fh, indent=1)
-    return {"saved": fname}
+    out: Dict[str, Any] = {"saved": fname}
+    if isinstance(old, dict) and old.get("temperature_of") == system.get("temperature_of"):
+        out["network"] = network_to_temperatures(old, system, wd)
+    return out
 
 
 def api_system_load(workdir: str) -> Dict[str, Any]:

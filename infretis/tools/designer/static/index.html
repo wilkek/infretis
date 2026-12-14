@@ -2307,9 +2307,12 @@ async function autoSaveNow() {
   const snap = saveSnap();
   try {
     const body = JSON.parse(JSON.stringify(sys)); body.workdir = SAVE_DIR; body.name = SAVE_DIR.replace(/\/+$/, "").split("/").pop();
-    await api("/api/system", { system: body });
+    const r = await api("/api/system", { system: body });
     LAST_SAVED = snap; PENDING_SNAP = null;
-    saveStateText("saved ✓ " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }), "ok");
+    const net = (r && r.network) || {}, Ts = net.T || [];   // a temperature series: the network change went into the others too
+    saveStateText("saved ✓ " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })
+      + (Ts.length ? " · rate network also at T = " + Ts.join(", ") : ""), net.problem ? "warn" : "ok");
+    if (net.problem) log("the rate network did not reach every temperature: " + net.problem, "warn");
   } catch (e) { saveStateText("not saved: " + e.message.split("\n")[0], "bad"); }
   SAVING = false;
 }
