@@ -138,7 +138,8 @@ SETTINGS_HELP = {
                      "(lambda_B check: P_cross still falls steeply right at lambda_B, lambda_B on the barrier), move "
                      "lambda_B one step further into B for the next round: the next low quantile of the end state's "
                      "MD (0.1, 0.5, 1, 2, 5, 10, 20 %). Only when at least 20 paths reach lambda_B, at most twice, "
-                     "never during production.",
+                     "never during production. After such a move, lambda_B goes back once to an earlier (lower) "
+                     "value when the paths turn out to be committed before it: shorter paths, the same rate.",
     "extra_rounds": "infinit: at most this many setup rounds (as long as the last one) added before the production "
                     "run while the crossing probability does not reach lambda_B yet, or right after lambda_B moved. "
                     "0: never.",
