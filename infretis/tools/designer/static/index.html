@@ -1161,48 +1161,65 @@ let SCHEME_VIEW = null;   // zoom and origin of the drawing page while the Rates
 const PAGE_NOTE = { scheme: 261.63, md: 293.66, retis: 329.63, rates: 349.23, cv: 392.00 };
 let AUDIO = null;
 function soundOn() { return localStorage.getItem("designer.sound") !== "off"; }
-// one bell voice for every sound: fundamental + soft overtones; shine adds a slightly detuned twin (a warm shimmer)
+// one voice for every sound, a soft keyboard: triangle + sine with a few quiet partials, a low-pass that mellows
+// each note as it fades, a light room reverb; shine adds a slightly detuned twin (a warm chorus)
+function roomImpulse(sec, decay) {
+  const r = AUDIO.sampleRate, n = Math.floor(sec * r), b = AUDIO.createBuffer(2, n, r);
+  for (let ch = 0; ch < 2; ch++) { const d = b.getChannelData(ch); for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / n, decay); }
+  return b;
+}
 function audioOut() {
   AUDIO = AUDIO || new (window.AudioContext || window.webkitAudioContext)();
   if (AUDIO.state === "suspended") AUDIO.resume();
-  if (!AUDIO._out) {   // a gentle limiter so chords never clip
-    const c = AUDIO.createDynamicsCompressor(); c.threshold.value = -14; c.knee.value = 10; c.ratio.value = 4; c.attack.value = 0.004; c.release.value = 0.25;
-    c.connect(AUDIO.destination); AUDIO._out = c;
+  if (!AUDIO._out) {   // bus -> (dry + reverb) -> gentle limiter, so chords never clip
+    const c = AUDIO.createDynamicsCompressor(); c.threshold.value = -16; c.knee.value = 12; c.ratio.value = 3; c.attack.value = 0.005; c.release.value = 0.3;
+    c.connect(AUDIO.destination);
+    const bus = AUDIO.createGain(), rev = AUDIO.createConvolver(), wet = AUDIO.createGain();
+    rev.buffer = roomImpulse(1.8, 2.8); wet.gain.value = 0.28;
+    bus.connect(c); bus.connect(rev); rev.connect(wet); wet.connect(c); AUDIO._out = bus;
   }
   return AUDIO._out;
 }
-function bell(f, at = 0, dur = 0.9, amp = 0.14, shine = false, attack = 0.012) {
-  const dest = audioOut(), t = AUDIO.currentTime + 0.02 + at, out = AUDIO.createGain();
-  out.gain.setValueAtTime(0.0001, t); out.gain.exponentialRampToValueAtTime(amp, t + attack); out.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-  out.connect(dest);
-  const parts = [[1, 1, "sine", 0], [2, 0.22, "sine", 0], [3, 0.05, "triangle", 0]];
-  if (shine) parts.push([1, 0.45, "sine", 6], [2, 0.1, "sine", -5]);   // detuned by a few cents
-  parts.forEach(([m, a, type, cents]) => {
-    const o = AUDIO.createOscillator(), g = AUDIO.createGain(); o.type = type; o.frequency.value = f * m; o.detune.value = cents; g.gain.value = a;
-    o.connect(g); g.connect(out); o.start(t); o.stop(t + dur + 0.05);
+function bell(f, at = 0, dur = 0.9, amp = 0.14, shine = false, attack = 0.008) {
+  const dest = audioOut(), t = AUDIO.currentTime + 0.03 + at, out = AUDIO.createGain(), lp = AUDIO.createBiquadFilter();
+  out.gain.setValueAtTime(0.0001, t); out.gain.exponentialRampToValueAtTime(amp, t + attack);
+  out.gain.exponentialRampToValueAtTime(amp * 0.35, t + attack + Math.min(0.35, 0.4 * dur)); out.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  lp.type = "lowpass"; lp.Q.value = 0.4; lp.frequency.setValueAtTime(Math.min(9000, f * 7), t); lp.frequency.exponentialRampToValueAtTime(Math.max(350, f * 1.6), t + dur);
+  lp.connect(out); out.connect(dest);
+  const parts = [[1, 0.7, "triangle", 0], [1, 0.6, "sine", 0], [2, 0.12, "sine", 0], [4, 0.025, "sine", 0]];
+  if (shine) parts.push([1, 0.35, "sine", 7], [1, 0.3, "sine", -6]);
+  parts.forEach(([m, g0, type, cents]) => {
+    const o = AUDIO.createOscillator(), g = AUDIO.createGain(); o.type = type; o.frequency.value = f * m; o.detune.value = cents; g.gain.value = g0;
+    o.connect(g); g.connect(lp); o.start(t); o.stop(t + dur + 0.05);
   });
 }
 function playNote(p) {
   const f = PAGE_NOTE[p]; if (!f || !soundOn()) return;
   try { bell(f); } catch (e) { /* no audio in this browser: silent */ }
 }
-// small tunes in C major that answer what was done, each its own little shape:
-//   home: a soft rise of a fourth (so → do) that settles on a quiet, warm C-major chord, generate: a rising arpeggio that builds, go (Run MD / Run RETIS / Restart): a
-//   leap up and away, tidy (repair, old folders deleted): a quick sweep down that lands softly, stop: a calm
-//   falling fifth, insight (analysis done): two bright notes, converged: the fanfare of a finished lesson, a run
-//   up the scale into a shimmering full chord with sparkles above it
+// small phrases in C major, each with its chords (an eighth note = 0.12 s), each its own little shape:
+//   home: mi re do over IV – V – I (coming home), generate: an arpeggio that builds up to the full chord,
+//   go (Run MD / Run RETIS / Restart): a pickup that climbs to the fifth over I – V, tidy (repair, old folders
+//   deleted): a pentatonic run down that lands on I, stop: a calm amen cadence (IV – I), insight (analysis done):
+//   a turn up to the octave, converged: the fanfare of a finished lesson, IV – V – I under a run up to the
+//   octave, a full chord with a chorus and a sparkling arpeggio above it
 const NOTE = n => 261.63 * 2 ** (n / 12);   // semitones from middle C
+const E8 = 0.12;
+const chord = (ns, at, dur, amp, shine = true, attack = 0.02) => ns.map(n => [n, at, dur, amp, shine, attack]);
 const MOTIF = {
-  home:      [[7, 0, 0.6, 0.06, false, 0.03], [12, 0.14, 1.5, 0.075, false, 0.035],
-              [0, 0.14, 1.6, 0.03, true, 0.12], [4, 0.14, 1.6, 0.025, true, 0.12], [-12, 0.14, 1.7, 0.03, false, 0.15]],
-  generate:  [[0, 0, 0.5, 0.09], [4, 0.08, 0.5, 0.09], [7, 0.16, 0.5, 0.1], [12, 0.24, 1.0, 0.12, true]],
-  go:        [[7, 0, 0.35, 0.08], [12, 0.09, 0.45, 0.1], [19, 0.18, 1.1, 0.12, true]],
-  tidy:      [[24, 0, 0.3, 0.05], [19, 0.05, 0.3, 0.055], [16, 0.1, 0.3, 0.06], [12, 0.15, 0.9, 0.1], [7, 0.15, 0.9, 0.05]],
-  stop:      [[7, 0, 0.5, 0.08], [0, 0.18, 1.0, 0.09]],
-  insight:   [[16, 0, 0.5, 0.08], [19, 0.1, 0.9, 0.09]],
-  converged: [[12, 0, 0.35, 0.09], [14, 0.07, 0.35, 0.09], [16, 0.14, 0.35, 0.1], [19, 0.21, 0.4, 0.1],
-              [12, 0.32, 1.8, 0.08, true], [16, 0.32, 1.8, 0.07, true], [19, 0.32, 1.8, 0.07, true], [24, 0.32, 2.0, 0.1, true], [0, 0.32, 1.6, 0.05],
-              [31, 0.46, 0.7, 0.03], [36, 0.54, 0.8, 0.035], [40, 0.62, 0.9, 0.03], [43, 0.7, 1.1, 0.028]],
+  home:      [[16, 0, 0.5, 0.07], [14, E8, 0.5, 0.065], [12, 2 * E8, 1.6, 0.08],
+              ...chord([-7, -3, 0], 0, 0.5, 0.022), ...chord([-5, -1, 2], E8, 0.5, 0.022), ...chord([-12, -5, 0, 4], 2 * E8, 1.7, 0.024)],
+  generate:  [[0, 0, 0.6, 0.06], [4, E8 / 2, 0.6, 0.06], [7, E8, 0.6, 0.065], [12, 1.5 * E8, 1.3, 0.08], ...chord([-12, 0, 4, 7], 1.5 * E8, 1.3, 0.022)],
+  go:        [[7, 0, 0.4, 0.06], [12, E8, 0.5, 0.07], [14, 1.5 * E8, 0.4, 0.06], [19, 2 * E8, 1.3, 0.08, true],
+              ...chord([-12, -5, 4], E8, 0.6, 0.022), ...chord([-5, 2, 7, 11], 2 * E8, 1.3, 0.02)],
+  tidy:      [[21, 0, 0.35, 0.045], [19, E8 / 2, 0.35, 0.05], [16, E8, 0.35, 0.05], [14, 1.5 * E8, 0.35, 0.055], [12, 2 * E8, 1.2, 0.075],
+              ...chord([-12, -5, 0, 4], 2 * E8, 1.3, 0.022)],
+  stop:      [[9, 0, 0.6, 0.055], [7, 2 * E8, 1.3, 0.06], ...chord([-7, -3, 0], 0, 0.7, 0.022), ...chord([-12, -5, 0, 4], 2 * E8, 1.4, 0.022)],
+  insight:   [[16, 0, 0.4, 0.055], [19, E8, 0.4, 0.06], [24, 2 * E8, 1.1, 0.07], ...chord([-12, 4, 7], 0, 1.4, 0.02)],
+  converged: [...chord([-7, -3, 0, 5], 0, 0.4, 0.024), [12, 0, 0.3, 0.07], [16, E8 / 2, 0.3, 0.07],
+              ...chord([-5, -1, 2, 7], E8, 0.4, 0.024), [19, E8, 0.3, 0.075], [23, 1.5 * E8, 0.3, 0.07],
+              [24, 2 * E8, 2.0, 0.1, true], ...chord([-24, -12, -5, 4, 7, 12, 16], 2 * E8, 2.2, 0.026),
+              [28, 3 * E8, 0.9, 0.03], [31, 3.5 * E8, 0.9, 0.03], [36, 4 * E8, 1.2, 0.032], [40, 4.5 * E8, 1.4, 0.026]],
 };
 function playMotif(name) {
   const m = MOTIF[name]; if (!m || !soundOn()) return;
