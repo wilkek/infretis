@@ -750,10 +750,10 @@
   <span id="save-state" class="hint" title="everything is saved by itself as system.json in the project folder, about a second after a change (Ctrl+S: at once)"></span>
   <div class="hactions">   <!-- the action buttons: always the second row of the header, from its left edge -->
   <button id="btn-auto" title="pick an order parameter for every arrow without one">Detect all order parameters</button>
-  <span class="split"><button id="btn-generate" class="primary" title="write the folders: md/<state>/ (an MD job per state) and one run directory per arrow">Generate runs</button><button id="btn-regen" class="primary" title="Regenerate: apply updated settings to runs that have started, start runs anew, or write the state MDs anew">▾</button>
+  <span class="split"><button id="btn-generate" title="write the folders: md/<state>/ (an MD job per state) and one run directory per arrow; when runs exist already, it asks which of them to write anew from scratch (none by default)">Generate runs</button><button id="btn-regen" title="apply updated settings to runs that have started (keep their paths), or write the state MDs anew; from scratch: Generate runs itself">▾</button>
     <div id="regen-menu" class="menu" hidden>
       <button data-mode="settings">Regenerate runs: apply the current settings (keep paths and progress)</button>
-      <button data-mode="anew">Regenerate runs from scratch (old folders to transitions_failed/)</button>
+      
       <button data-mode="md">Regenerate MD (done MDs to md_old/; Run MD runs them again)</button>
       <button data-what="generate" id="gen-all-temps" hidden>Generate runs in all temperatures (this rate network into each first)</button>
     </div></span>
@@ -2342,6 +2342,7 @@ async function autoSaveNow() {
   SAVING = false;
 }
 setInterval(() => {   // save once a change has settled (the same state at two checks in a row), not during a drag
+  updateGenerateButton();   // a drawn arrow or state may need Generate
   if (!SAVE_DIR) { saveStateText(sys.states.length || sys.transitions.length ? "not saved yet: give the project a name (Enter)" : "", "warn"); return; }
   if (BUSY || SAVING || drag || skipDragging) return;
   const snap = saveSnap(); if (snap === LAST_SAVED) return;
@@ -2592,11 +2593,15 @@ document.addEventListener("click", () => { const m = $("#regen-menu"); if (m) m.
 document.querySelectorAll("#regen-menu button").forEach(b => b.onclick = (ev) => { ev.stopPropagation(); $("#regen-menu").hidden = true; if (b.dataset.what) runAllTemps(b.dataset.what); else regenerateDialog(b.dataset.mode); });
 // redo (Run MD ▾ Redo MD…): the checked state MDs are written anew and submitted at once (a failed last job counts
 // as inspected); a state whose MD job is queued or running is greyed out: stop it first
-async function regenerateDialog(mode, redo = false) {
-  if (!needName()) return; sync(); busy(true, "checking what Regenerate would change");
-  let plan; try { plan = await api("/api/regenerate", { system: sys, mode, dry: true }); } catch (e) { log(e.message, "bad"); busy(false); return; }
+// pick (Generate runs, when runs exist already): Generate and "from scratch" are one action at different times of the
+// simulation; the dialog only asks which existing runs to write anew (none checked by default) and returns their names
+// (null: cancelled); Generate writes the missing ones and these
+async function regenerateDialog(mode, redo = false, pick = false) {
+  if (!needName()) return null; sync(); busy(true, pick ? "checking the runs written already" : "checking what Regenerate would change");
+  let plan; try { plan = await api("/api/regenerate", { system: sys, mode, dry: true }); } catch (e) { log(e.message, "bad"); busy(false); return null; }
   busy(false);
-  const ov = el("div", { id: "overlay" }), close = () => ov.remove();
+  let settle = () => {}; const result = new Promise(res => { settle = res; });
+  const ov = el("div", { id: "overlay" }), close = (v = null) => { ov.remove(); settle(v); };
   const tb = el("table", {}), boxes = [];
   plan.items.forEach(it => {
     const cb = el("input", { type: "checkbox" }); cb.checked = it.ok && mode !== "anew"; cb.disabled = !it.ok; cb.dataset.name = it.name; boxes.push(cb);
@@ -2607,9 +2612,13 @@ async function regenerateDialog(mode, redo = false) {
   const syncAll = () => { const n = live.filter(b => b.checked).length; all.checked = live.length > 0 && n === live.length; all.indeterminate = n > 0 && n < live.length; };
   all.disabled = !live.length; all.onchange = () => { live.forEach(b => { b.checked = all.checked; }); syncAll(); };
   live.forEach(b => { b.onchange = syncAll; }); syncAll();
-  tb.prepend(el("tr", {}, el("td", {}, all), el("td", { colspan: 2 }, el("b", {}, "check all"), el("span", { class: "hint" }, " (" + live.length + " of " + boxes.length + " can be regenerated)"))));
+  tb.prepend(el("tr", {}, el("td", {}, all), el("td", { colspan: 2 }, el("b", {}, "check all"), el("span", { class: "hint" }, " (" + live.length + " of " + boxes.length + (pick ? " can be written anew)" : " can be regenerated)")))));
   const go = el("button", { class: "primary", onclick: async () => {
     const names = boxes.filter(b => b.checked).map(b => b.dataset.name);
+    if (pick) {
+      if (names.length && !confirm("Generate runs: write " + names.join(", ") + " anew?\n\nThey start from zero; their old folders are kept in transitions_failed/.")) return;
+      close(names); return;
+    }
     if (!names.length) { close(); return; }
     if (redo) {
       if (!confirm("Redo the MD of " + names.join(", ") + "?\n\nTheir MD folders are written anew with the current settings (a finished MD is kept in md_old/) and the MD jobs are submitted now.")) return;
@@ -2627,12 +2636,14 @@ async function regenerateDialog(mode, redo = false) {
     try { const r = await api("/api/regenerate", { system: sys, mode, names, dry: false }); log(REGEN_TITLE[mode] + ":\n" + r.items.filter(i => r.applied.includes(i.name)).map(i => i.name + ": " + (i.done || i.action)).join("\n") + "\nnext: " + (mode === "md" ? "Run MD" : "Restart the runs (RETIS sheet) or Run RETIS"), "ok"); }
     catch (e) { log(e.message, "bad"); }
     busy(false); await refreshAll(); renderInspector();
-  } }, redo ? "Redo the MD of the checked" : mode === "settings" ? "Apply to the checked runs" : "Regenerate the checked");
-  if (redo) boxes.forEach(b => { b.checked = false; }); if (redo) syncAll();   // redo: nothing checked by default
-  ov.append(el("div", { class: "dlg" }, el("h3", {}, redo ? "Redo MD" : REGEN_TITLE[mode]), el("div", { class: "hint" }, redo ? "The MD of the checked states is written anew with the current settings (ensemble, length, time step, input) and submitted at once; a finished MD is kept in md_old/, a failed last job counts as inspected. States whose MD job is queued or running are greyed out: stop that job first." : REGEN_INTRO[mode]), tb,
-    el("div", { class: "row" }, go, el("button", { onclick: close }, "Cancel"))));
+  } }, pick ? "Generate" : redo ? "Redo the MD of the checked" : mode === "settings" ? "Apply to the checked runs" : "Regenerate the checked");
+  if (redo || pick) { boxes.forEach(b => { b.checked = false; }); syncAll(); }   // redo / generate: nothing checked by default
+  ov.append(el("div", { class: "dlg" }, el("h3", {}, pick ? "Generate runs" : redo ? "Redo MD" : REGEN_TITLE[mode]), el("div", { class: "hint" }, pick ?
+      "Runs and MD folders that do not exist yet are written. Check the runs to write anew from scratch with the current settings: they start from zero, their old folders are kept in transitions_failed/, a failed last job counts as inspected. Nothing checked: the existing runs stay as they are." : redo ? "The MD of the checked states is written anew with the current settings (ensemble, length, time step, input) and submitted at once; a finished MD is kept in md_old/, a failed last job counts as inspected. States whose MD job is queued or running are greyed out: stop that job first." : REGEN_INTRO[mode]), tb,
+    el("div", { class: "row" }, go, el("button", { onclick: () => close() }, "Cancel"))));
   ov.onclick = e => { if (e.target === ov) close(); };
   document.body.append(ov);
+  return result;
 }
 $("#btn-stopall").onclick = async () => {
   if (!needName()) return; sync();
@@ -2666,7 +2677,14 @@ async function loadProjectFrom(dir, pre = null) { SAVE_DIR = null; forgetProject
       updateRunButtons(); renderSteps(); draw(); fitIfOut();
       busy(true, at ? "status of " + STATUS_AT.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false }) + " shown; loading the current one" : "loading the status of the MDs and runs"); await refreshAll(); if (g !== PROJ_GEN) return; if (PAGE === "rates") { renderRatesSide(); draw(); renderInspector(); fitZoom(false); } else fitIfOut(); } } catch (e) { log(e.message, "bad"); } busy(false); }
 $("#btn-auto").onclick = async () => { sync(); busy(true, "detecting order parameters"); try { const r = await api("/api/auto", { system: sys }); sys = r.system; resetUndo(); log("order parameters chosen for " + r.chosen.length + " transitions", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); draw(); renderInspector(); };
-$("#btn-generate").onclick = async () => { if (!needName()) return; sync(); busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; markSaved(sys.workdir || $("#workdir").value); log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
+$("#btn-generate").onclick = async () => { if (!needName()) return; sync();
+  let anew = [];   // runs written already: Generate is their "from scratch" too (asked, none by default)
+  if (Object.values(STATUS || {}).some(v => v.exists)) { anew = await regenerateDialog("anew", false, true); if (anew === null) return; }
+  if (anew.length) { busy(true, "writing " + anew.length + " run(s) anew");
+    try { const rr = await api("/api/regenerate", { system: sys, mode: "anew", names: anew, dry: false });
+      log("Generate runs, written anew:\n" + rr.items.filter(i => rr.applied.includes(i.name)).map(i => i.name + ": " + (i.done || i.action)).join("\n"), "ok"); }
+    catch (e) { log(e.message, "bad"); busy(false); await refreshAll(); return; } }
+  busy(true, "generating the MD and run directories"); try { const r = await runJob("/api/generate", { system: sys }, "generating"); sys = r.system; resetUndo(); MD = r.md || {}; markSaved(sys.workdir || $("#workdir").value); log("generated:\n" + r.made.join("\n") + "\n(" + r.workdir + ")\nnext: Run MD (an MD job per state), then Run RETIS", "ok"); } catch (e) { log(e.message, "bad"); } busy(false); await refreshAll(); renderInspector(); };
 $("#btn-submit").onclick = async () => {
   if (!needName()) return; sync(); busy(true, "checking the jobs");
   const show = r => Object.entries(r).filter(([k]) => k !== "_new").map(([k, v]) => k + ": " + v).join("\n");
@@ -3052,8 +3070,25 @@ function mdDot(m) { return m.done ? "done" : mdActive(m) ? "running" : mdFailed(
 function runDot(v, t) { return (t && t.exclude) || v.excluded || v.outcome ? "off" : v.finished || runConverged(v) ? "done" : runActive(v) ? "running" : runFailed(v) ? "failed" : v.exists ? "open" : ""; }
 // Run MD / Run RETIS: green = something to submit, yellow = everything open is running (not pressable),
 // red = a job failed and nobody looked at it yet (not pressable until inspected on its page), white = nothing to do
+// Generate runs in colour only when it is needed and possible, as the Run buttons: a state or arrow (that occurs) has
+// no folder yet, and every such arrow has its order parameter; else a plain button (it still writes runs anew)
+function updateGenerateButton() {
+  const bg = $("#btn-generate"), br = $("#btn-regen"); if (!bg) return;
+  const arrows = (sys.transitions || []).filter(t => !t.exclude);
+  const known = STATUS_KNOWN || (STATUS && Object.keys(STATUS).length);
+  const missing = known ? arrows.filter(t => { const v = RATES[t.id]; return !v || !v.exists; }) : [];
+  const ids = new Set(arrows.flatMap(t => [t.from].concat(targetsOf(t))));
+  const noMd = known ? (sys.states || []).filter(st => ids.has(st.id) && (m => !m || !(m.generated || m.done || m.exists))(mdOf(st))) : [];
+  const ready = arrows.length > 0 && arrows.every(t => t.op);
+  const on = ready && (missing.length > 0 || noMd.length > 0);
+  [bg, br].forEach(b => b && b.classList.toggle("primary", on));
+  bg.title = (on ? "to write: " + [...missing.map(runName), ...noMd.map(x => "MD of " + x.name)].join(", ") + ". "
+    : !ready && arrows.length ? "every arrow needs its order parameter first. " : "every run and MD folder is written. ")
+    + "Writes md/<state>/ (an MD job per state) and one run directory per arrow; when runs exist already, it asks which of them to write anew from scratch (none by default)";
+}
 function setRunButton(b, cls, disabled, title) { b.className = cls; b.title = title; if (!BUSY) b.disabled = disabled; }
 function updateRunButtons() {
+  updateGenerateButton();
   const md = Object.values(MD || {});
   const mdFail = md.filter(m => mdFailed(m) && !m.failure.inspected), mdOpen = md.filter(m => !m.done && !mdActive(m) && m.generated), mdRun = md.filter(mdActive);
   const names = a => a.map(m => m.state || m.name).join(", ");
@@ -4255,7 +4290,7 @@ function troubleCards(v, pg, t) {
   } }, runConverged(v) ? "▶ Continue (without auto-stop)" : v.started ? "▶ Restart" : "▶ Start");
   const failedNow = runFailed(v) && !v.failure.inspected;
   restart.disabled = !!v.finished;
-  restart.title = failedNow ? "the last job failed (" + (v.failure.reason || v.failure.state) + "): Restart resumes it where it stopped and marks the failure as inspected" : v.finished ? "finished: all infinit rounds are done (Regenerate from scratch to run it again)" : v.started ? "sbatch run.sh of this run (resumes where it stopped)" : "sbatch run.sh of this run (it places its interfaces from the state MDs first)";
+  restart.title = failedNow ? "the last job failed (" + (v.failure.reason || v.failure.state) + "): Restart resumes it where it stopped and marks the failure as inspected" : v.finished ? "finished: all infinit rounds are done (Generate runs writes it anew to run it again)" : v.started ? "sbatch run.sh of this run (resumes where it stopped)" : "sbatch run.sh of this run (it places its interfaces from the state MDs first)";
   [rin, min, protocol, x10, apply, anew, regenSettings, regenAnew, checkPaths].forEach(b => { b.disabled = busyRun; });
   if (!v.started) checkPaths.disabled = true;
   regenSettings.title = "write this run again with the project's current settings; a started run keeps its paths and progress (rounds still to come, maxlength, pL, skip, run.sh ...)";

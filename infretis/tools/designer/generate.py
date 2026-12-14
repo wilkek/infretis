@@ -867,7 +867,7 @@ FAIL_REASONS = [
     (re.compile(r"Too many workers defined", re.I),
      "infinit continued with only lambda_A and lambda_B after a round in which no path got past lambda_A, so there "
      "were fewer ensembles than workers (fixed in inftools_packed: it keeps the interfaces of that round). "
-     "Its infretis.toml has only the two interfaces now: Regenerate this run from scratch"),
+     "Its infretis.toml has only the two interfaces now: Generate runs and check this run to write it anew"),
     (re.compile(r"cannot convert float NaN|estimate_interface_positions|update_toml_interfaces", re.I),
      "infinit could not place interfaces (P_cross has not decayed yet)"),
     (re.compile(r"Unphysical|guard|temperature|kinetic", re.I), "unstable dynamics (unphysical frames / temperature explosion)"),
