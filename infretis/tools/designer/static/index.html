@@ -771,6 +771,7 @@
   <button id="btn-copyto" title="copy this project into another folder: its system.json (drawing, settings, engine and its files); not its MDs and runs. Then open the copy or stay here.">⧉ Copy to…</button>
   <button id="btn-restart-server" title="restart the designer server with the newest code (as infretissimo encore); the SLURM jobs of the runs go on, the page reloads by itself">⟳ Server</button>
   <button id="btn-theme" title="colour theme: auto / light / dark">◐</button>
+  <button id="btn-sound" title="a note when a page is clicked (do re mi fa so)">🔊</button>
   <span id="save-state" class="hint" title="everything is saved by itself as system.json in the project folder, about a second after a change (Ctrl+S: at once)"></span>
   <div class="hactions">   <!-- the action buttons: always the second row of the header, from its left edge -->
   <button id="btn-auto" title="pick an order parameter for every arrow without one">Detect all order parameters</button>
@@ -1112,11 +1113,11 @@ function renderSteps() {
   groups.forEach((g, gi) => {
     // the pages as the movements of a piece: 1 Scheme, 2 MD, ... (a number each; green when all its steps are done)
     const box = el("div", { class: "pgroup" + (g.page === PAGE ? " on" : "") + (g.idx.every(i => steps[i].done) ? " done" : ""), title: PAGE_HELP[g.page] + (g.idx.length > 1 ? "\nsteps " + (g.idx[0] + 1) + "–" + (g.idx[g.idx.length - 1] + 1) + " are all done on this page" : "") },
-      el("span", { class: "plabel", onclick: () => { if (PAGE !== g.page) showPage(g.page); } }, el("span", { class: "pnum", "aria-hidden": "true" }, String(gi + 1)), PAGE_NAME[g.page]));
+      el("span", { class: "plabel", onclick: () => { if (PAGE !== g.page) { playNote(g.page); showPage(g.page); } } }, el("span", { class: "pnum", "aria-hidden": "true" }, String(gi + 1)), PAGE_NAME[g.page]));
     if (g.page !== PAGE) {
       // folded: only the page name and how far its steps are (the active page shows its steps)
       const nd = g.idx.filter(i => steps[i].done).length, all = nd === g.idx.length, here = g.idx.includes(cur), warn = g.idx.some(i => (steps[i].warn || []).length);
-      box.classList.add("folded"); if (here && !all) box.classList.add("next"); box.onclick = () => showPage(g.page);
+      box.classList.add("folded"); if (here && !all) box.classList.add("next"); box.onclick = () => { if (PAGE !== g.page) { playNote(g.page); showPage(g.page); } };
       box.title += "\n" + g.idx.map(i => (steps[i].done ? "✓ " : i === cur ? "→ " : "· ") + (i + 1) + " " + steps[i].name).join("\n");
       if (changed && g.page === prev) { const row = stepRow(g); box.append(row); anim.push([row, "closing"]); }   // the page just left folds up
       const badge = el("span", { class: "pfold" + (all ? " done" : here ? " current" : "") + (changed && g.page === prev ? " appear" : "") }, (all ? "✓" : g.idx.length > 1 ? nd + "/" + g.idx.length : here ? "→" : "·") + (warn ? " ⚠" : ""));
@@ -1155,6 +1156,28 @@ const STEP_PAGE = ["scheme", "scheme", "scheme", "scheme", "scheme", "md", "reti
 const PAGE_NAME = { scheme: "Scheme", md: "MD", retis: "RETIS", rates: "Rates", cv: "CV analysis" };
 const PAGE_HELP = { cv: "CV analysis page: collective variables on the stored paths, their free energy and their predictive power", scheme: "the drawing: engine, states, arrows, order parameters", md: "MD page: one sheet per state (temperature, λ, skipped start, failures)", retis: "RETIS page: one sheet per run (flux, crossing probability, rate, block errors, free energy)", rates: "the scheme with the rates (read-only); click an arrow or a state to open its page" };
 let SCHEME_VIEW = null;   // zoom and origin of the drawing page while the Rates page shows its fitted figure
+// the pages as a scale: do re mi fa so for Scheme, MD, RETIS, Rates, CV analysis, played softly (a short bell-like
+// tone made in the browser) when a page is clicked, never when the page switches by itself; 🔊 / 🔇 in the header
+const PAGE_NOTE = { scheme: 261.63, md: 293.66, retis: 329.63, rates: 349.23, cv: 392.00 };
+let AUDIO = null;
+function soundOn() { return localStorage.getItem("designer.sound") !== "off"; }
+function playNote(p) {
+  const f = PAGE_NOTE[p]; if (!f || !soundOn()) return;
+  try {
+    AUDIO = AUDIO || new (window.AudioContext || window.webkitAudioContext)();
+    if (AUDIO.state === "suspended") AUDIO.resume();
+    const t = AUDIO.currentTime, out = AUDIO.createGain();
+    out.gain.setValueAtTime(0.0001, t); out.gain.exponentialRampToValueAtTime(0.14, t + 0.015); out.gain.exponentialRampToValueAtTime(0.0001, t + 0.9);
+    out.connect(AUDIO.destination);
+    [[1, 1, "sine"], [2, 0.22, "sine"], [3, 0.05, "triangle"]].forEach(([m, a, type]) => {   // fundamental + soft overtones
+      const o = AUDIO.createOscillator(), g = AUDIO.createGain(); o.type = type; o.frequency.value = f * m; g.gain.value = a;
+      o.connect(g); g.connect(out); o.start(t); o.stop(t + 0.95);
+    });
+  } catch (e) { /* no audio in this browser: silent */ }
+}
+function updateSoundButton() { const b = $("#btn-sound"); if (b) { b.textContent = soundOn() ? "🔊" : "🔇"; b.title = "a note when a page is clicked (do re mi fa so): " + (soundOn() ? "on" : "off"); } }
+$("#btn-sound").onclick = () => { localStorage.setItem("designer.sound", soundOn() ? "off" : "on"); updateSoundButton(); playNote(PAGE); };
+updateSoundButton();
 function showPage(p) {
   if (p === "predictive") p = "cv";   // old remembered place: predictive power lives on the CV analysis page
   if (p === "rates" && PAGE !== "rates") SCHEME_VIEW = { z: ZOOM, x: VIEW_X, y: VIEW_Y };
