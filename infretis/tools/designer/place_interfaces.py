@@ -184,6 +184,28 @@ def lambda_b_guesses_of(rundir: str, log=print) -> Optional[List[float]]:
     return lambda_b_guesses(lams, float(config["simulation"]["interfaces"][-1]))
 
 
+def run_path(rundir: str) -> str:
+    """Absolute path of a run folder as the shell sees it. run.sh changes into the run by its path in the project and
+    calls this module with "."; when transitions/ is outsourced (a symlink to another disk), $PWD keeps the project
+    path but os.getcwd() gives the other disk, from which ../../md/<state> would leave the project."""
+    if os.path.isabs(rundir):
+        return os.path.normpath(rundir)
+    pwd = os.environ.get("PWD")
+    try:
+        if pwd and os.path.samefile(pwd, os.getcwd()):
+            return os.path.normpath(os.path.join(pwd, rundir))
+    except OSError:
+        pass
+    return os.path.abspath(rundir)
+
+
+def md_dir(rundir: str, rel: str) -> str:
+    """The MD folder ``rel`` ([designer] md, e.g. ../../md/<state>) of a run: from the run's path in the project,
+    else from its real place (a run folder linked in from elsewhere)."""
+    cands = [os.path.normpath(os.path.join(rundir, rel)), os.path.normpath(os.path.join(os.path.realpath(rundir), rel))]
+    return next((c for c in cands if os.path.isdir(c)), cands[0])
+
+
 def md_of_run(rundir: str, config: Dict[str, Any]) -> Tuple[Dict[str, Any], List[Tuple[str, str]]]:
     """MD folders of a run's states: ({key: (mdir, frames)}, [(key, mdir) without MD])."""
     d = config.get("designer") or {}
@@ -191,7 +213,7 @@ def md_of_run(rundir: str, config: Dict[str, Any]) -> Tuple[Dict[str, Any], List
     found: Dict[str, Any] = {}
     missing = []
     for key, rel in (d.get("md") or {}).items():
-        mdir = os.path.normpath(os.path.join(rundir, rel))
+        mdir = md_dir(rundir, rel)
         fr = gen.md_frames(mdir, engine_class)
         if not fr or not fr.get("frames"):
             missing.append((key, mdir))
@@ -202,7 +224,7 @@ def md_of_run(rundir: str, config: Dict[str, Any]) -> Tuple[Dict[str, Any], List
 
 def md_signature(rundir: str) -> str:
     """Changes when the MD of a state or the run's order parameter changes (cache key of md_stats.json)."""
-    rundir = os.path.abspath(rundir)
+    rundir = run_path(rundir)
     with open(os.path.join(rundir, "infretis.toml"), "rb") as fh:
         config = tomli.load(fh)
     h = hashlib.sha1(json.dumps(config.get("orderparameter", {}), sort_keys=True, default=str).encode())
@@ -211,7 +233,7 @@ def md_signature(rundir: str) -> str:
         h.update(str(os.path.getmtime(os.path.join(rundir, mod))).encode())
     exts = gen.TRAJ_EXT.get(config["engine"]["class"], (".xyz",)) + (".json",)
     for key, rel in sorted(((config.get("designer") or {}).get("md") or {}).items()):
-        mdir = os.path.normpath(os.path.join(rundir, rel))
+        mdir = md_dir(rundir, rel)
         h.update(key.encode())
         if os.path.isdir(mdir):
             for f in sorted(os.listdir(mdir)):
@@ -268,7 +290,7 @@ def histogram(lam: List[float], bins: int = 24) -> Dict[str, Any]:
 
 def stats(rundir: str) -> Dict[str, Any]:
     """The run's order parameter on the MD of its states (read-only)."""
-    rundir = os.path.abspath(rundir)
+    rundir = run_path(rundir)
     sig = md_signature(rundir)
     with open(os.path.join(rundir, "infretis.toml"), "rb") as fh:
         config = tomli.load(fh)
@@ -358,7 +380,7 @@ def write_outcome(rundir: str, outcome: str, reason: str) -> None:
 
 
 def place(rundir: str, log=print) -> int:
-    rundir = os.path.abspath(rundir)
+    rundir = run_path(rundir)
     toml_file = os.path.join(rundir, "infretis.toml")
     with open(toml_file, "rb") as fh:
         config = tomli.load(fh)

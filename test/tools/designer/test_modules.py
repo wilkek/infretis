@@ -1128,3 +1128,24 @@ def test_network_change_reaches_every_temperature(tmp_path):
     S.api_system_save(one, str(solo))
     one["states"] = one["states"][:1]
     assert S.api_system_save(one, str(solo))["network"]["T"] == []
+
+
+def test_place_interfaces_finds_the_md_of_an_outsourced_run(tmp_path, monkeypatch):
+    """transitions/ outsourced (a symlink to another disk): run.sh changes into the run by its project path and calls
+    place_interfaces with "."; the state MDs at ../../md/<state> are found from the project path ($PWD), not from
+    the other disk."""
+    from infretis.tools.designer import place_interfaces as P
+
+    proj, disk = tmp_path / "proj", tmp_path / "disk"
+    (proj / "md" / "A").mkdir(parents=True)
+    (disk / "transitions" / "A_to_B").mkdir(parents=True)
+    os.symlink(disk / "transitions", proj / "transitions")
+    run = proj / "transitions" / "A_to_B"
+    monkeypatch.chdir(run)
+    monkeypatch.setenv("PWD", str(run))
+    assert os.path.abspath(".") == os.path.realpath(run) != str(run)        # what Python alone sees
+    assert P.run_path(".") == str(run)
+    assert P.md_dir(P.run_path("."), "../../md/A") == str(proj / "md" / "A")
+    assert P.md_dir(str(run), "../../md/A") == str(proj / "md" / "A")
+    monkeypatch.setenv("PWD", "/nowhere")                                    # no usable $PWD: the physical path
+    assert P.run_path(".") == os.path.realpath(run)
