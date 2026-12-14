@@ -208,7 +208,7 @@
   header .brand { display:inline-flex; align-items:center; }
   /* the "Inf": an infinity sign at 60 degrees to the ground with a spine and curl, a treble clef */
   header .brand svg.clef { width:auto; height:30px; background:none; margin:0 -2px 0 -4px; flex:none; }
-  header .brand > strong { font-size:17px; font-weight:800; letter-spacing:-.01em; background:linear-gradient(90deg, var(--accent), var(--accent2) 60%, #db2777);
+  header .brand > strong { font-size:17px; font-weight:800; letter-spacing:-.01em; background:linear-gradient(90deg, var(--logo-1), var(--logo-2) 60%, var(--logo-3));
           -webkit-background-clip:text; background-clip:text; color:transparent; }
   header .brand + .hint { margin:-2px 8px 0 -4px; font-size:11.5px; }
   /* the tagline as a path on note lines: the staff lines are interfaces, λ_A lowest and λ_B on top (heavier) */
@@ -216,7 +216,7 @@
   header svg.tagline .staff line { stroke:#94a3b8; stroke-width:.6; }
   header svg.tagline .staff line.edge { stroke:#475569; stroke-width:.9; }
   header svg.tagline text { font-size:11.5px; font-style:italic; fill:var(--muted); letter-spacing:.01em; }
-  header svg.tagline .note { fill:var(--accent2); } header svg.tagline .stem { stroke:var(--accent2); stroke-width:1; }
+  header svg.tagline .note { fill:var(--logo-2); } header svg.tagline .stem { stroke:var(--logo-2); stroke-width:1; }
   header input[type=text], label.f input[type=text], label.f input[type=number], label.f select, label.f textarea {
           border:1px solid var(--line); border-radius:8px; padding:6px 9px; background:#fff; transition:border-color .15s, box-shadow .15s; }
   header input[type=text]:focus, label.f input:focus, label.f select:focus, label.f textarea:focus {
@@ -397,15 +397,21 @@
   .dtcheck > b { display:block; margin-bottom:3px; }
   .dtcheck .dtl { display:flex; gap:7px; margin-top:2px; } .dtcheck .dti { flex:none; width:12px; text-align:center; font-weight:700; }
   .dtcheck .dtl.ok .dti { color:var(--ok); } .dtcheck .dtl.warn .dti { color:var(--warn); } .dtcheck .dtl.bad .dti { color:var(--bad); } .dtcheck .dtl.info { color:var(--muted); }
+  /* the colours of the logo (indigo, violet, pink) in both themes: --logo-1..3 for the name, the clef and the note
+     (lighter on the dark page), --logo-f1..3 for the filled surfaces with white text (Home, the active page) */
+  :root { --logo-1:#4f46e5; --logo-2:#7c3aed; --logo-3:#db2777; --logo-f1:#4f46e5; --logo-f2:#7c3aed; --logo-f3:#db2777; --logo-glow:79,70,229; }
+  html[data-theme=dark] { --logo-1:#8b93ff; --logo-2:#b38bfa; --logo-3:#f472b6; --logo-f1:#5b5ff0; --logo-f2:#8b5cf6; --logo-f3:#d63384; --logo-glow:139,147,255; }
+  header .brand svg.clef #clefgrad stop:first-child { stop-color:var(--logo-1); } header .brand svg.clef #clefgrad stop:last-child { stop-color:var(--logo-2); }
+  header .brand svg.clef circle { fill:var(--logo-2); }
   #tsel { width:150px; display:none; } #tsel.on { display:inline-block; }   /* only in a temperature series */
   /* ⌂ Home: a house with a note for a door, a larger target than the other buttons
      (the ::after reaches into the gaps next to it); the RETISsimo logo leads home as well */
   #btn-home { position:relative; display:inline-flex; align-items:center; gap:7px; min-height:38px; padding:4px 15px 4px 10px; border:0; border-radius:999px;
-    background:linear-gradient(135deg, var(--accent), var(--accent2) 65%, #db2777); color:#fff; font-weight:700; letter-spacing:.01em;
-    box-shadow:0 2px 8px rgba(79,70,229,.35), inset 0 1px 0 rgba(255,255,255,.25); transition:transform .12s, box-shadow .12s, filter .12s; }
+    background:linear-gradient(135deg, var(--logo-f1), var(--logo-f2) 65%, var(--logo-f3)); color:#fff; font-weight:700; letter-spacing:.01em;
+    box-shadow:0 2px 8px rgba(var(--logo-glow),.35), inset 0 1px 0 rgba(255,255,255,.25); transition:transform .12s, box-shadow .12s, filter .12s; }
   #btn-home::after { content:""; position:absolute; inset:-6px -5px; border-radius:999px; }
-  #btn-home:hover:not(:disabled) { background:linear-gradient(135deg, var(--accent), var(--accent2) 65%, #db2777); border:0; filter:brightness(1.1);
-    transform:translateY(-1px); box-shadow:0 5px 16px rgba(124,58,237,.45), inset 0 1px 0 rgba(255,255,255,.3); }
+  #btn-home:hover:not(:disabled) { background:linear-gradient(135deg, var(--logo-f1), var(--logo-f2) 65%, var(--logo-f3)); border:0; filter:brightness(1.1);
+    transform:translateY(-1px); box-shadow:0 5px 16px rgba(var(--logo-glow),.45), inset 0 1px 0 rgba(255,255,255,.3); }
   #btn-home:active:not(:disabled) { transform:translateY(0); filter:brightness(.97); }
   #btn-home svg { width:24px; height:24px; flex:none; background:none; border:0; fill:none; stroke:currentColor; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; overflow:visible; }
   #btn-home svg ellipse { fill:currentColor; stroke:none; }
@@ -521,27 +527,27 @@
   nav#steps .pgroup .step.current { font-weight:600; color:var(--ink); }
   /* the page bar as a score: the pages are its movements (1 Scheme, 2 MD, 3 RETIS, 4 Rates, 5 CV analysis) on a
      staff, tied together; the active one in the colours of the logo, the one with the next step breathes */
-  nav#steps { height:62px; padding:0 18px; position:relative; background:linear-gradient(180deg, color-mix(in srgb, var(--accent) 5%, var(--panel)), var(--panel) 85%); }
+  nav#steps { height:62px; padding:0 18px; position:relative; background:linear-gradient(180deg, color-mix(in srgb, var(--logo-1) 5%, var(--panel)), var(--panel) 85%); }
   nav#steps::before { content:""; position:absolute; left:0; right:0; top:50%; height:25px; transform:translateY(-50%); pointer-events:none;
-    background:repeating-linear-gradient(180deg, color-mix(in srgb, var(--accent) 13%, transparent) 0 1px, transparent 1px 6px); }
+    background:repeating-linear-gradient(180deg, color-mix(in srgb, var(--logo-1) 13%, transparent) 0 1px, transparent 1px 6px); }
   nav#steps .pgroup { position:relative; z-index:1; min-height:44px; margin:9px 12px 9px 0; border-radius:13px; background:var(--panel);
     box-shadow:0 1px 3px rgba(15,23,42,.08); transition:transform .15s, box-shadow .15s, border-color .15s; }
   nav#steps .pgroup + .pgroup::before { content:""; position:absolute; left:-13px; top:50%; width:12px; height:2px; margin-top:-1px; border-radius:1px;
-    background:color-mix(in srgb, var(--accent) 40%, var(--line)); pointer-events:none; }
-  nav#steps .pgroup.folded:hover { transform:translateY(-1px); box-shadow:0 5px 14px rgba(79,70,229,.2); }
+    background:color-mix(in srgb, var(--logo-1) 40%, var(--line)); pointer-events:none; }
+  nav#steps .pgroup.folded:hover { transform:translateY(-1px); box-shadow:0 5px 14px rgba(var(--logo-glow),.2); }
   nav#steps .plabel { gap:8px; font-size:12px; letter-spacing:.08em; padding:0 13px 0 9px; }
   nav#steps .pgroup.folded .plabel { padding:0 6px 0 9px; } nav#steps .pgroup.folded.bare .plabel { padding:0 14px 0 9px; }
   nav#steps .plabel .pnum { display:inline-flex; align-items:center; justify-content:center; min-width:24px; height:24px; padding:0 5px; box-sizing:border-box; border-radius:999px;
     font-size:12.5px; font-weight:700; line-height:1; font-variant-numeric:tabular-nums; letter-spacing:0; text-transform:none;
     background:color-mix(in srgb, var(--muted) 14%, transparent); color:var(--muted); transition:background .2s, color .2s; }
   nav#steps .pgroup.done .plabel .pnum { background:var(--ok); color:#fff; }
-  nav#steps .pgroup.on, html[data-theme=dark] nav#steps .pgroup.on { border-color:transparent; background:var(--panel); box-shadow:0 0 0 2px var(--accent), 0 6px 20px rgba(79,70,229,.28); }
+  nav#steps .pgroup.on, html[data-theme=dark] nav#steps .pgroup.on { border-color:transparent; background:var(--panel); box-shadow:0 0 0 2px var(--logo-f2), 0 6px 20px rgba(var(--logo-glow),.28); }
   nav#steps .pgroup.on .plabel, html[data-theme=dark] nav#steps .pgroup.on:not(.folded) .plabel { align-self:stretch; margin:-1px 4px -1px -1px; padding:0 15px 0 10px; border-right:none; border-radius:13px 0 0 13px;
-    background:linear-gradient(135deg, var(--accent), var(--accent2) 70%, #db2777); color:#fff; }
+    background:linear-gradient(135deg, var(--logo-f1), var(--logo-f2) 70%, var(--logo-f3)); color:#fff; }
   nav#steps .pgroup.on .plabel .pnum { background:rgba(255,255,255,.24); color:#fff; }
   nav#steps .pgroup.on .plabel:hover, html[data-theme=dark] nav#steps .pgroup.on:not(.folded) .plabel:hover { color:#fff; }
   nav#steps .pgroup.folded.next { border-color:var(--accent); animation:nextBreath 2.6s ease-in-out infinite; }
-  @keyframes nextBreath { 0%, 100% { box-shadow:0 0 0 0 rgba(79,70,229,.35), 0 1px 3px rgba(15,23,42,.08); } 50% { box-shadow:0 0 0 6px rgba(79,70,229,0), 0 1px 3px rgba(15,23,42,.08); } }
+  @keyframes nextBreath { 0%, 100% { box-shadow:0 0 0 0 rgba(var(--logo-glow),.35), 0 1px 3px rgba(15,23,42,.08); } 50% { box-shadow:0 0 0 6px rgba(var(--logo-glow),0), 0 1px 3px rgba(15,23,42,.08); } }
   nav#steps .pgroup .pfold { font-size:12px; }
   nav#steps .todo-text { position:relative; z-index:1; flex:0 1 380px; min-width:150px; }
   @media (prefers-reduced-motion: reduce) { nav#steps .pgroup.folded.next { animation:none; } nav#steps .pgroup { transition:none; } }
