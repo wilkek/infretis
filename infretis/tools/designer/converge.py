@@ -29,6 +29,33 @@ import tomli
 DEFAULTS = {"converge_every": 30.0, "converge_tol": 0.05, "converge_checks": 3, "converge_min_reactive": 10}
 
 
+def logical_abspath(path: str) -> str:
+    """Absolute path of ``path`` as the shell sees it: through a symlink (outsourced runs: transitions/ links to
+    another disk) $PWD keeps the link, os.getcwd() does not. Files of the project (../../system.json) are found
+    only from the logical path."""
+    if os.path.isabs(path):
+        return os.path.normpath(path)
+    pwd = os.environ.get("PWD")
+    try:
+        if pwd and os.path.samefile(pwd, os.getcwd()):
+            return os.path.normpath(os.path.join(pwd, path))
+    except OSError:
+        pass
+    return os.path.abspath(path)
+
+
+def project_dir(tdir: str) -> str:
+    """Project folder of a run (the one with system.json): two levels above the run folder, taken as text on the
+    logical path (``..`` through a symlinked transitions/ would leave the project), else on the physical one."""
+    tried = []
+    for base in (logical_abspath(tdir), os.path.realpath(tdir)):
+        cand = os.path.normpath(os.path.join(base, "..", ".."))
+        if os.path.isfile(os.path.join(cand, "system.json")):
+            return cand
+        tried.append(cand)
+    raise FileNotFoundError("no system.json in " + " or ".join(dict.fromkeys(tried)))
+
+
 def settings(tdir: str) -> Dict[str, Any]:
     with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
         d = tomli.load(fh).get("designer") or {}
@@ -64,7 +91,7 @@ def check(tdir: str) -> Dict[str, Any]:
     """One analysis of the run (the RETIS page's inft wham)."""
     from infretis.tools.designer import pages
 
-    with open(os.path.join(tdir, "..", "..", "system.json"), encoding="utf-8") as fh:
+    with open(os.path.join(project_dir(tdir), "system.json"), encoding="utf-8") as fh:
         system = json.load(fh)
     res = pages.run_wham(system, tdir)
     entry = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "production": in_production(tdir), "status": res.get("status"),
@@ -95,7 +122,7 @@ def alive(pid: Optional[int]) -> bool:
 
 
 def watch(tdir: str, pid: Optional[int] = None, once: bool = False) -> Optional[str]:
-    tdir = os.path.abspath(tdir)
+    tdir = logical_abspath(tdir)
     hist_file = os.path.join(tdir, "convergence.json")
     # the checks of this job count (a restarted run needs new stable checks): its SLURM job, or the infinit pid
     job = os.environ.get("SLURM_JOB_ID") or f"pid{pid}"

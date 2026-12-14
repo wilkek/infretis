@@ -7,12 +7,12 @@ Runs at the start of ``run.sh`` (before ``inft infinit``)::
 
 With ``--stats`` nothing is changed: the run's order parameter on the MD
 frames of each of its states (trace, histogram, percentiles) and the
-interfaces the 80/20 rule would give are written to OUT.json (the designer
+interfaces the 80/20 rule would give are written to OUT.json (InfRETISsimo
 shows them in the state and arrow panels).
 
 The run's ``infretis.toml`` names the MD folders of its states in
 ``[designer] md`` (``a`` = start state, ``b0``, ``b1``, ... = end states;
-``md/<state>/`` in the project).  The MD there is either the designer's own
+``md/<state>/`` in the project).  The MD there is either InfRETISsimo's own
 (``md.sh``, Run MD: ``md_frames.json``) or trajectory files put into the
 folder by hand.  The run's order parameter is evaluated on the frames and
 
@@ -298,7 +298,7 @@ def md_signature(rundir: str) -> str:
 
 def skip_of(mdir: str, default: float = 0.2) -> float:
     """Fraction of a state MD skipped at its start (equilibration) before lambda is taken from it:
-    md/<state>/md_skip.json (the line dragged in the designer), else the project default."""
+    md/<state>/md_skip.json (the line dragged in InfRETISsimo), else the project default."""
     try:
         with open(os.path.join(mdir, "md_skip.json"), encoding="utf-8") as fh:
             return min(0.95, max(0.0, float(json.load(fh)["skip"])))
@@ -482,7 +482,7 @@ def place(rundir: str, log=print) -> int:
         config = tomli.load(fh)
     d = config.get("designer") or {}
     source = d.get("interfaces_source", "margin")
-    # the production run is the last infinit round (also for runs generated before the designer added it)
+    # the production run is the last infinit round (also for runs generated before InfRETISsimo added it)
     prod = gen.production_steps_of(rundir, config)
     rounds = [int(x) for x in config["infinit"].get("steps_per_iter", [])]
     planned = gen.with_production(rounds, prod)
@@ -515,7 +515,7 @@ def place(rundir: str, log=print) -> int:
         if source == "probe":
             log(f"place_interfaces: no MD for {names}: the probe-based interfaces are kept")
             return 0
-        log(f"place_interfaces: no MD for {names}: run the state MD first (Run MD in the designer, md/<state>/md.sh) "
+        log(f"place_interfaces: no MD for {names}: run the state MD first (Run MD in InfRETISsimo, md/<state>/md.sh) "
             "or put a trajectory of the state into that folder")
         return 1
     engine = make_engine(rundir, config)

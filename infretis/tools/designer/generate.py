@@ -36,6 +36,7 @@ from infretis.tools.designer.xyz import parse_xyz
 
 DEFAULTS = {
     "workers": 8,
+    "worker_dir": "local",    # [runner] worker_dir: trial trajectories on the job's local scratch disk when it has one
     "maxlength": 20000,
     "steps_per_iter": "auto",   # auto_rounds(workers): 5 x workers, then progressively longer
     "steps": 10000,
@@ -44,12 +45,16 @@ DEFAULTS = {
     "interface_margin": 0.2,
     "n_jumps": 3,
     "seed": 0,
-    "chunk_size": 268435456,
+    "chunk_mib": 256,         # packed chunk size in MiB (written to [output] chunk_size in bytes)
     "slurm_partition": "",
     "slurm_time": "24:00:00",
     "slurm_mem": "4G",
+    "omp_threads": "",        # OMP_NUM_THREADS of every worker / state MD; empty: slurm_cpus / workers, else 1
+    "slurm_cpus": "",         # CPU cores of a run's job; empty: workers x omp_threads
+    "slurm_gpus": "",         # GPUs of a job (#SBATCH --gres=gpu:N); empty: none
+    "slurm_extra": "",        # uploaded file: extra #SBATCH lines and shell lines (modules, CUDA MPS, ...)
     "env_line": "",
-    "run_code": "live",       # live: run.sh uses the designer's checkout; frozen: a frozen copy of the committed code (codepin)
+    "run_code": "live",       # live: run.sh uses InfRETISsimo's checkout; frozen: a frozen copy of the committed code (codepin)
     "md_ensemble": "nvt",     # the state MDs: nvt (a thermostat is added when the engine input has none); nve only for special cases
     "keep_frames": "no",      # [output] delete_old = false: every path keeps its frames (CVs can be computed afterwards)
     "zero_momentum": True,
@@ -91,25 +96,42 @@ SETTINGS_HELP = {
                         "fraction of the A -> B range inside it. The MD frames replace them (80/20 rule) when a run starts.",
     "n_jumps": "tis_set.n_jumps: number of subcycle jumps of a wire-fencing (wf) move; only for the wf shooting moves.",
     "seed": "simulation.seed of the random numbers.",
-    "chunk_size": "Packed path storage: size at which a trajectory chunk file is closed and a new one started (bytes; default 256 MiB). A path is never split: a longer path makes a chunk of its own. Released frames in a chunk that is less than half used are compacted away during the run.",
+    "chunk_mib": "Packed path storage: chunk size in MiB (1 MiB = 1048576 bytes; default 256 MiB). A chunk file is closed and a new one started once it holds this much. A path is never split: a longer path makes a chunk of its own. Released frames in a chunk that is less than half used are compacted away during the run. Written to the run's [output] chunk_size in bytes.",
     "slurm_partition": "SLURM partition of run.sh (list from sinfo).",
     "slurm_time": "SLURM time limit of run.sh (hh:mm:ss).",
-    "slurm_mem": "SLURM memory of run.sh.",
+    "slurm_mem": "SLURM memory of run.sh and md.sh, e.g. 32G or 4000M. A number without a unit means GB (SLURM itself "
+                 "would read it as MB, far too little for any job).",
+    "omp_threads": "Threads per worker (OMP_NUM_THREADS in run.sh and md.sh) for engines that use OpenMP (LAMMPS with "
+                   "the OMP/KOKKOS package, GROMACS, CP2K, ...). Empty: CPU cores per run / workers (1 by default). A "
+                   "state MD job (md.sh, one simulation) gets this many cores.",
+    "slurm_cpus": "CPU cores of a run's SLURM job (--cpus-per-task). Empty: workers x threads per worker. At least the "
+                  "number of workers.",
+    "slurm_gpus": "GPUs of every run and state MD job (#SBATCH --gres=gpu:N). Empty or 0: none. The workers share "
+                  "them; to share one GPU between several workers efficiently start CUDA MPS in the extra options file.",
+    "slurm_extra": "Advanced SLURM options: a text file whose #SBATCH lines are added to the header of run.sh and md.sh "
+                   "(after InfRETISsimo's own, so they take precedence, e.g. --gres=gpu:a100:2, --constraint, --account, "
+                   "--qos, --exclusive) and whose other lines run before the simulation (e.g. module load cuda, "
+                   "nvidia-cuda-mps-control -d). Local jobs (laptop) count the cores only.",
+    "keep_frames": "Keep the frames of every path ([output] delete_old = false). Default no: a path's frames are "
+                   "released once no ensemble holds it any more, only its order data (λ and the CV columns) stays. "
+                   "With yes the CVs of the CV library can also be computed afterwards on all paths (CV analysis: "
+                   "Compute on the stored frames), at the cost of disk space: every accepted path stays on disk "
+                   "(tens to hundreds of GB for a long run of a large system).",
     "env_line": "Shell line put into run.sh before the run, e.g. 'source /path/env.sh' or 'module load ...'.",
     "md_ensemble": "Ensemble of the state MDs (they give lambda_A / lambda_B and the starting frames, so they must sample "
                    "the state at the engine temperature). nvt (default, almost always): an engine input without a "
                    "thermostat (NVE, as the RETIS paths may use it) gets a Langevin thermostat in the MD folders only; an "
                    "input with its own thermostat is kept. nve: the engine input as it is, only for special cases (e.g. "
                    "nonadiabatic dynamics); the MD then does not hold the temperature. npt: not yet.",
-    "run_code": "Code the jobs run with. live (default): the designer's own checkout; every job start (Start, "
+    "run_code": "Code the jobs run with. live (default): InfRETISsimo's own checkout; every job start (Start, "
                 "Restart, requeue) takes the code as it is then, uncommitted edits included, and a script still pinned "
                 "to a frozen copy is switched to it when it is submitted. frozen: a copy of the committed infretis / "
                 "inftools made once per commit; later edits never reach a run.",
-    "keep_frames": "Keep the frames of every path ([output] delete_old = false). Default no: a path's frames are "
-                   "released once no ensemble holds it any more, only its order data (λ and the CV columns) stays. "
-                   "With yes the CVs of the CV library can also be computed afterwards on all paths (CV analysis: "
-                   "Compute on the stored frames), at the cost of disk space: every accepted path stays on disk "
-                   "(tens to hundreds of GB for a long run of a large system).",
+    "worker_dir": "[runner] worker_dir: where the worker folders (the trial trajectories of the moves) are written. "
+                  "local: the job's scratch folder ($TMPDIR) when it is on a local disk, in a subfolder per run, else "
+                  "the run folder; empty: the run folder; or a folder of your choice. Accepted paths always go to load/, "
+                  "so nothing is lost when the scratch folder is emptied after the job; rejected trials never reach the "
+                  "shared disk.",
     "zero_momentum": "tis_set.zero_momentum: remove the total momentum when velocities are drawn (not for 1-D toy systems "
                      "or systems with frozen atoms/walls).",
     "auto_lambda_b": "infinit, after every short round: when the paths that reach lambda_B are not committed "
@@ -162,27 +184,40 @@ SLURM_TEMPLATE = """#!/bin/bash
 #SBATCH --output=slurm-%j.log
 {partition}#SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task={workers}
+#SBATCH --cpus-per-task={cpus}
 #SBATCH --time={time}
 #SBATCH --mem={mem}
-
-# generated by infretis-designer: transition {job}
+{extra_header}
+# generated by InfRETISsimo: transition {job}
 {env}
-{code}
-export OMP_NUM_THREADS=1
+{extra_setup}{code}
+export OMP_NUM_THREADS={threads}
 # absolute path: under sbatch $0 is SLURM's spool copy of this script, not this folder
 cd "{rundir}" || exit 1
 # trial trajectories an earlier job of this run left in its worker folders: nothing reads them again (accepted
 # paths are in load/; one job per run, so none is in use now)
 find . -maxdepth 1 -type d -name 'worker[0-9]*' -exec rm -rf {{}} + 2>/dev/null
 # interfaces and the starting frame from the state MD (md/<state>/, Run MD
-# in the designer, or trajectories put there by hand); a run that has
+# in InfRETISsimo, or trajectories put there by hand); a run that has
 # started (load/) keeps what it has
 python -m infretis.tools.designer.place_interfaces .
 rc=$?
 # 3: the transition happens in plain MD already (too fast for RETIS): see outcome.json
 if [ $rc -eq 3 ]; then exit 0; fi
 if [ $rc -ne 0 ]; then exit 1; fi
+# memory of the job every 5 minutes (memory.log): what the programs hold (anon)
+# and the file cache (file, of it dirty / being written back)
+# (cgroup v2; elsewhere nothing is logged)
+cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup 2>/dev/null | tail -1); cg=${{cg%%/step_*}}
+memlog=""
+if [ -f "$cg/memory.stat" ]; then
+  # "while true": a sleep that fails (it reports a failed close of its output on a full disk) must not end the log
+  ( while true; do
+      sleep 300 || sleep 60
+      echo "$(date '+%F %T') $(awk '$1 ~ /^(anon|file|file_dirty|file_writeback)$/ {{printf "%s %.2f GB  ", $1, $2 / 2^30}}' "$cg/memory.stat" 2>/dev/null)"
+    done >> memory.log ) &
+  memlog=$!
+fi
 # infinit resumes by itself: it reuses restart.toml when it matches the
 # current round, and continues from [infinit] cstep in infretis.toml
 inft infinit -toml infretis.toml &
@@ -198,6 +233,7 @@ fi
 wait $inf
 rc=$?
 [ -n "$watcher" ] && kill $watcher 2>/dev/null
+[ -n "$memlog" ] && kill $memlog 2>/dev/null
 [ -f converged.json ] && exit 0
 exit $rc
 """
@@ -207,14 +243,14 @@ MD_TEMPLATE = """#!/bin/bash
 #SBATCH --output=slurm-%j.log
 {partition}#SBATCH --nodes=1
 #SBATCH --ntasks=1
-#SBATCH --cpus-per-task=1
+#SBATCH --cpus-per-task={threads}
 #SBATCH --time={time}
 #SBATCH --mem={mem}
-
-# generated by infretis-designer: MD in state {job} ({nsteps} recorded frames)
+{extra_header}
+# generated by InfRETISsimo: MD in state {job} ({nsteps} recorded frames)
 {env}
-{code}
-export OMP_NUM_THREADS=1
+{extra_setup}{code}
+export OMP_NUM_THREADS={threads}
 cd "{mddir}"
 python -m infretis.tools.designer.probe . {conf} {nsteps} probe.json {seed} --keep
 """
@@ -256,7 +292,12 @@ def targets_of(t: Dict[str, Any]) -> List[str]:
 
 
 def normalize(system: Dict[str, Any]) -> Dict[str, Any]:
-    """Bring a design to the current layout (targets list, probe keys a/b0/b1/...)."""
+    """Bring a design to the current layout (targets list, probe keys a/b0/b1/..., chunk size in MiB)."""
+    settings = system.get("settings")
+    if isinstance(settings, dict) and "chunk_size" in settings:
+        old = settings.pop("chunk_size")   # bytes, before the setting became chunk_mib
+        if "chunk_mib" not in settings and old not in (None, ""):
+            settings["chunk_mib"] = mib_of(old)
     for t in system.get("transitions", []):
         t["targets"] = targets_of(t)
         t.pop("to", None)
@@ -439,12 +480,34 @@ def cap_setting(val: Any) -> Any:
 
 # designer setting <- (toml section path, key)
 TOML_SETTINGS = {
-    "workers": ("runner", "workers"), "steps": ("simulation", "steps"), "seed": ("simulation", "seed"),
+    "workers": ("runner", "workers"), "worker_dir": ("runner", "worker_dir"), "steps": ("simulation", "steps"), "seed": ("simulation", "seed"),
     "maxlength": ("simulation.tis_set", "maxlength"), "zero_momentum": ("simulation.tis_set", "zero_momentum"),
     "n_jumps": ("simulation.tis_set", "n_jumps"), "interface_cap": ("simulation.tis_set", "interface_cap"),
     "pL": ("infinit", "pL"), "skip": ("infinit", "skip"), "steps_per_iter": ("infinit", "steps_per_iter"),
-    "chunk_size": ("output", "chunk_size"),
 }
+# the packed chunk size: MiB in InfRETISsimo (chunk_mib), bytes in the toml ([output] chunk_size)
+MIB = 1 << 20
+CHUNK_TOML = ("output", "chunk_size")
+
+
+def chunk_bytes(s: Dict[str, Any]) -> int:
+    """[output] chunk_size (bytes) of InfRETISsimo setting chunk_mib (MiB)."""
+    val = s.get("chunk_mib")
+    if val in (None, ""):
+        val = DEFAULTS["chunk_mib"]   # empty field: the default
+    try:
+        mib = float(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"packed chunk size must be a number of MiB, not {val!r}") from None
+    if mib <= 0:
+        raise ValueError(f"packed chunk size must be positive (MiB), not {mib:g}")
+    return max(1, int(round(mib * MIB)))
+
+
+def mib_of(nbytes: Any) -> Any:
+    """chunk_mib of a byte count: an int when it is whole MiB."""
+    mib = int(nbytes) / MIB
+    return int(mib) if mib.is_integer() else mib
 # keys of a toml that every generated run sets itself: never carried over from an uploaded toml
 TOML_MANAGED = {"orderparameter", "designer", "current"}
 TOML_MANAGED_KEYS = {("infinit", "initial_conf"), ("infinit", "auto_cap"), ("infinit", "auto_lambda_b"),
@@ -470,10 +533,10 @@ def deep_merge(base: Dict[str, Any], over: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def import_toml(text: str) -> Dict[str, Any]:
-    """Engine, settings and the remaining keys of an infretis.toml, for the designer.
+    """Engine, settings and the remaining keys of an infretis.toml, for InfRETISsimo.
 
     Returns {"engine": {"class", "settings"}, "settings": {...}, "base": toml without the keys every run
-    sets itself, "notes": [...]}.  Every key the designer has no field for stays in ``base`` and is written
+    sets itself, "notes": [...]}.  Every key InfRETISsimo has no field for stays in ``base`` and is written
     into every generated infretis.toml (the generated values win where both set a key).
     """
     import tomli
@@ -484,7 +547,7 @@ def import_toml(text: str) -> Dict[str, Any]:
     cls = str(eng.get("class", eng.get("engine", ""))).lower()
     engine: Dict[str, Any] = {"class": cls if cls in ENGINES else "", "settings": {}}
     if cls not in ENGINES:
-        notes.append(f"engine class '{cls}' is not one of the designer's engines: choose it by hand")
+        notes.append(f"engine class '{cls}' is not one of InfRETISsimo's engines: choose it by hand")
     else:
         schema = ENGINES[cls]
         used = {"class", "engine"}
@@ -511,7 +574,7 @@ def import_toml(text: str) -> Dict[str, Any]:
                 val = json.dumps(val)
             elif field["type"] == "select":
                 if str(val) not in [str(o) for o in field.get("options", [])]:
-                    notes.append(f"engine.{key} = {val!r} is not one of the designer's choices; kept as written")
+                    notes.append(f"engine.{key} = {val!r} is not one of InfRETISsimo's choices; kept as written")
                 val = str(val)
             engine["settings"][key] = val
         if cls == "ase":
@@ -526,6 +589,8 @@ def import_toml(text: str) -> Dict[str, Any]:
         val = _get(cfg, sec + "." + key)
         if val is not None:
             settings[name] = val
+    if _get(cfg, ".".join(CHUNK_TOML)) is not None:
+        settings["chunk_mib"] = mib_of(_get(cfg, ".".join(CHUNK_TOML)))
     # designer-only settings (SLURM, environment line, probe) may sit in a [designer] section of the toml
     for key, val in (cfg.get("designer") or {}).items():
         if key in DEFAULTS:
@@ -562,9 +627,10 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
     workers = int(s["workers"])
     engine = engine_section(system["engine"], from_xyz)
     op = dict(op_section)
-    op["sign"] = float(op.get("sign", 1)) * sign
-    if isinstance(op_section.get("sign"), int) and abs(op["sign"]) == 1:
-        op["sign"] = int(op["sign"])
+    if "sign" in op or sign != 1:     # an own class need not know a sign
+        op["sign"] = float(op.get("sign", 1)) * sign
+        if isinstance(op_section.get("sign"), int) and abs(op["sign"]) == 1:
+            op["sign"] = int(op["sign"])
     config = {
         "infinit": {
             "pL": float(s["pL"]),
@@ -574,7 +640,8 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
             "initial_conf": conf_name,
             "steps_per_iter": with_production(rounds_setting(s), int(s["steps"])),
         },
-        "runner": {"workers": workers, "wmdrun": ["0"] * workers},
+        "runner": {"workers": workers, "wmdrun": ["0"] * workers,
+                   **({"worker_dir": str(s["worker_dir"]).strip()} if str(s.get("worker_dir") or "").strip() else {})},
         "simulation": {
             "interfaces": [lam_a, lam_b],
             "steps": int(s["steps"]),
@@ -597,7 +664,7 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
             "delete_old": True,
             "keep_maxop_trajs": True,
             "storage": "packed",
-            "chunk_size": int(s["chunk_size"]),
+            "chunk_size": chunk_bytes(s),   # bytes (designer: chunk_mib in MiB)
         },
     }
     t = spec.get("t") or {}
@@ -640,12 +707,12 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
         designer["end_state_labels"] = [str(x) for x in op_section["end_states"][:len(spec["targets"])]]
     config["designer"] = designer
     if system.get("toml_base"):
-        # an uploaded infretis.toml is the source of every key the designer does not manage itself:
+        # an uploaded infretis.toml is the source of every key InfRETISsimo does not manage itself:
         # its values win, except the run-specific keys, the engine section built from the form and
         # the settings shown in the form (they were read from the toml and may have been edited since)
         base = {k: v for k, v in system["toml_base"].items() if k not in TOML_MANAGED}
         merged = deep_merge(config, base)
-        for sec, key in TOML_MANAGED_KEYS | set(TOML_SETTINGS.values()) | {("output", "storage")}:
+        for sec, key in TOML_MANAGED_KEYS | set(TOML_SETTINGS.values()) | {CHUNK_TOML, ("output", "storage")}:
             src = _get(config, sec)
             if isinstance(src, dict) and key in src:
                 dst = merged
@@ -663,12 +730,58 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
     return config
 
 
+# modules of InfRETISsimo that a custom order parameter may use (the edited settings of a detected one)
+BUILTIN_OP_MODULES = ("op_oxdna.py", "op_designer.py")
+
+
+def custom_op_files(op: Dict[str, Any]) -> Dict[str, Any]:
+    """[orderparameter] section and files of a custom order parameter (kind "custom").
+
+    ``op["section"]`` = class, module and the constructor arguments. The module is one of InfRETISsimo's own
+    (BUILTIN_OP_MODULES: a detected order parameter with edited settings) or the user's Python file, whose
+    text is ``op["source"]``.
+    """
+    from infretis.tools.designer.ops import MODULE_SOURCE
+
+    sec = dict(op["section"])
+    mod = sec.get("module") or ""
+    if op.get("source"):
+        if mod in BUILTIN_OP_MODULES:
+            raise ValueError(f"an own order-parameter file must not be called {mod} (a module of InfRETISsimo)")
+        return {"section": sec, "files": {mod: op["source"]}}
+    if mod == "op_oxdna.py":
+        return {"section": sec, "files": {mod: ops_oxdna.module_source()}}
+    if mod == "op_designer.py":
+        return {"section": sec, "files": {mod: MODULE_SOURCE}}
+    raise ValueError(f"custom order parameter: module {mod or '(none)'} is neither InfRETISsimo's nor an uploaded file")
+
+
+def op_family(op: Dict[str, Any]) -> str:
+    """Which module family an order parameter belongs to: oxdna, generic (op_designer.py) or own:<file>.
+
+    The safeguard (ForbiddenStates) lives in InfRETISsimo's modules and combines order parameters of one family
+    only; an own file has none."""
+    kind = op.get("kind")
+    if kind == "oxdna":
+        return "oxdna"
+    if kind == "custom":
+        mod = (op.get("section") or {}).get("module") or ""
+        if op.get("source") or mod not in BUILTIN_OP_MODULES:
+            return "own:" + mod
+        return "oxdna" if mod == "op_oxdna.py" else "generic"
+    return "generic"
+
+
 def _op_files(system: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
     """[orderparameter] section and module files of a run."""
     st = _states(system)
     op = spec["op"]
     if op.get("kind") == "oxdna":
         return ops_oxdna.op_files(op)
+    if op.get("kind") == "custom":
+        from infretis.tools.designer import own_op
+
+        return own_op.complete(system, spec, custom_op_files(op))
     t = spec["t"]
     xa = parse_xyz(st[t["from"]]["xyz"])
     xbs = [parse_xyz(st[x]["xyz"]) for x in targets_of(t)]
@@ -676,7 +789,7 @@ def _op_files(system: Dict[str, Any], spec: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def code_roots() -> List[str]:
-    """Folders of the infretis and inftools packages the designer runs with (the packed-store versions)."""
+    """Folders of the infretis and inftools packages InfRETISsimo runs with (the packed-store versions)."""
     roots = []
     import infretis
 
@@ -695,18 +808,18 @@ def code_roots() -> List[str]:
 
 
 def packed_supported() -> bool:
-    """Whether the infretis the designer runs with has the packed path storage (few files per run)."""
+    """Whether the infretis InfRETISsimo runs with has the packed path storage (few files per run)."""
     import importlib.util
 
     return importlib.util.find_spec("infretis.classes.packedstore") is not None
 
 
 def code_line(mode: str = "") -> str:
-    """Shell line of run.sh / md.sh: the jobs run the same infretis / inftools as the designer (the packed-store
-    versions, which keep a run in a few files) and the designer's own helpers (place_interfaces, probe), whatever
+    """Shell line of run.sh / md.sh: the jobs run the same infretis / inftools as InfRETISsimo (the packed-store
+    versions, which keep a run in a few files) and InfRETISsimo's own helpers (place_interfaces, probe), whatever
     the environment line sets up."""
     live = code_roots()
-    note = "frozen copy of the committed code (codepin.py): later edits of the designer's checkout never reach this run"
+    note = "frozen copy of the committed code (codepin.py): later edits of InfRETISsimo's checkout never reach this run"
     if str(mode or "").strip().lower() == "live":
         roots, note = live, "live checkout (setting run_code = live): edits there reach this run at its next start"
     elif os.environ.get("INFRETISSIMO_RUN_CODE", "").lower() == "live":
@@ -717,7 +830,7 @@ def code_line(mode: str = "") -> str:
             roots = codepin.frozen(live)
         except Exception as exc:    # noqa: BLE001 - no git, no space: run with the checkout, say so
             roots, note = live, f"live checkout, the frozen copy failed ({exc})"
-    return (f"# the infretis / inftools of the designer (packed path storage: few files per run); {note}\n"
+    return (f"# the infretis / inftools of InfRETISsimo (packed path storage: few files per run); {note}\n"
             f"export PYTHONPATH={':'.join(roots)}${{PYTHONPATH:+:$PYTHONPATH}}")
 
 
@@ -760,6 +873,9 @@ def op_evaluator(system: Dict[str, Any], t: Dict[str, Any]):
     import importlib.util
     import tempfile
 
+    kwargs = _inline_kwargs(section, files["files"])
+    if "guard" in kwargs:
+        kwargs["guard"] = False             # the structures are evaluated, not a dynamics: no guard
     tmp = tempfile.mkdtemp(prefix="designer_op_")
     try:
         for fname, content in files["files"].items():
@@ -768,17 +884,92 @@ def op_evaluator(system: Dict[str, Any], t: Dict[str, Any]):
         mspec = importlib.util.spec_from_file_location(f"designer_op_{os.path.basename(tmp)}", os.path.join(tmp, section["module"]))
         mod = importlib.util.module_from_spec(mspec)
         mspec.loader.exec_module(mod)
-        op = getattr(mod, section["class"])(**{k: v for k, v in section.items() if k not in ("class", "module")})
+        if not hasattr(mod, section["class"]):
+            raise ValueError(f"{section['module']} has no class {section['class']}")
+        op = getattr(mod, section["class"])(**kwargs)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
     class _S:
         def __init__(self, xyz):
             self.pos, self.box, self.vel = xyz["pos"], xyz.get("box"), None
+            self.quat = xyz.get("quat")
+
+    oxdna = op_family(t["op"]) == "oxdna" or (
+        system.get("engine", {}).get("class") == "lammps"
+        and str(system.get("engine", {}).get("settings", {}).get("atom_style", "")).lower() == "oxdna")
 
     def f(state):
+        if oxdna:       # positions + quaternions + box of the nucleotides
+            return float(op.calculate(ops_oxdna._Sys(ops_oxdna.structure(state, system["engine"])))[0])
         return float(op.calculate(_S(parse_xyz(state["xyz"])))[0])
     return f, section, files["files"]
+
+
+def evaluate_custom_op(system: Dict[str, Any], t: Dict[str, Any], cand: Dict[str, Any]) -> Dict[str, Any]:
+    """A custom order parameter of arrow t, evaluated in the structures of its states: the candidate with
+    lambda_a, lambda_b (smallest over the heads), lambda_bs, score and warnings, as the detector gives them."""
+    st = _states(system)
+    heads = targets_of(t)
+    missing = [st[x]["name"] for x in [t["from"]] + heads if not st[x].get("xyz")]
+    if missing:
+        raise ValueError("no structure yet for " + ", ".join(missing))
+    cand = {k: v for k, v in cand.items() if k in ("label", "section", "source")}
+    sec = cand.get("section") or {}
+    if not sec.get("class") or not sec.get("module"):
+        raise ValueError("a custom order parameter needs a class and a module")
+    cand["kind"] = "custom"
+    cand["label"] = (cand.get("label") or "").strip() or f"custom: {sec['class']} ({sec['module']})"
+    cand["end_state_columns"] = None
+    cand["module"] = sec["module"]
+    files = _op_files(system, {"t": t, "op": cand, "from": t["from"], "targets": heads})
+    es = files.get("end_states")
+    if len(heads) != 1 and not es:
+        raise ValueError("a custom order parameter needs an arrow with one head, unless its class names the end "
+                         "states: END_STATES = [labels] and calculate returning [lambda, end-state code] (own_op.py)")
+    if es:
+        cand["end_state_column"], cand["end_state_codes"] = 1, list(range(1, len(heads) + 1))
+        cand["end_state_labels"], cand["start_labels"] = es["heads"], es["start"]
+        cand["rejected_states"] = [f"{' / '.join(x['states'])} ({x['label']}, code {x['code']})" for x in es["forbidden"]]
+    f, _section, _files = op_evaluator(system, {**t, "op": cand})
+    va = f(st[t["from"]])
+    vbs = [f(st[x]) for x in heads]
+    cand["lambda_a"], cand["lambda_b"], cand["lambda_bs"] = va, min(vbs), vbs
+    cand["score"] = cand["lambda_b"] - cand["lambda_a"]
+    warn = []
+    if not cand["score"] > 0:
+        warn.append(f"λ in {st[heads[0]]['name']} ({cand['lambda_b']:.4g}) is not larger than in {st[t['from']]['name']} "
+                    f"({va:.4g}): the order parameter must grow from the start state to the end state (flip its sign)")
+    if op_family(cand).startswith("own:") and not es:
+        warn.append("own module: the run gets no safeguard against the other states (ForbiddenStates lives in the "
+                    "designer's modules; an own class with END_STATES gets one, see own_op.py)")
+    if es:
+        from infretis.tools.designer import own_op
+
+        warn += own_op.structure_check(system, t, files)
+        lam_b = float(t["lambda_b"]) if t.get("lambda_b") not in (None, "") else cand["lambda_b"]
+        try:
+            cand["crossover"] = own_op.crossover(system, t, files, lam_b)
+            warn += cand["crossover"]["warnings"]
+        except Exception as exc:  # pylint: disable=broad-except
+            warn.append(f"crossover check on the state MDs failed: {exc}")
+    cand["warnings"] = warn
+    return cand
+
+
+def custom_op_start(system: Dict[str, Any], t: Dict[str, Any]) -> Dict[str, Any]:
+    """The chosen order parameter of arrow t as an editable custom one: class, module and its settings (spec
+    files read in)."""
+    if not t.get("op"):
+        raise ValueError("the arrow has no order parameter yet: detect one first, or start from an own file")
+    if t["op"].get("kind") == "custom":
+        return {k: t["op"][k] for k in ("label", "section", "source") if k in t["op"]}
+    files = _op_files(system, {"t": t, "op": t["op"], "from": t["from"], "targets": targets_of(t)})
+    sec = files["section"]
+    if sec.get("module") not in BUILTIN_OP_MODULES:
+        raise ValueError(f"this order parameter ({sec.get('class')}) cannot be edited as a custom one")
+    return {"label": "edited: " + str(t["op"].get("label", sec["class"])),
+            "section": {"class": sec["class"], "module": sec["module"], **_inline_kwargs(sec, files["files"])}}
 
 
 def forbidden_criteria(system: Dict[str, Any], spec: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[str]]:
@@ -790,7 +981,7 @@ def forbidden_criteria(system: Dict[str, Any], spec: Dict[str, Any]) -> Tuple[Li
     """
     st = _states(system)
     own = [spec["from"]] + list(spec["targets"])
-    kind = "oxdna" if spec["op"].get("kind") == "oxdna" else "generic"
+    kind = op_family(spec["op"])
     crit: List[Dict[str, Any]] = []
     notes: List[str] = []
     arrows = sorted((t for t in system["transitions"] if t.get("op") and t is not spec["t"] and len(targets_of(t)) == 1),
@@ -800,7 +991,7 @@ def forbidden_criteria(system: Dict[str, Any], spec: Dict[str, Any]) -> Tuple[Li
             continue
         why = []
         for t in arrows:
-            if targets_of(t)[0] != cid or ("oxdna" if t["op"].get("kind") == "oxdna" else "generic") != kind:
+            if targets_of(t)[0] != cid or op_family(t["op"]) != kind or kind.startswith("own:"):
                 continue
             label = f"{st[t['from']]['name']} -> {c['name']}"
             try:
@@ -875,6 +1066,10 @@ FAIL_REASONS = [
      "Its infretis.toml has only the two interfaces now: Generate runs and check this run to write it anew"),
     (re.compile(r"cannot convert float NaN|estimate_interface_positions|update_toml_interfaces", re.I),
      "infinit could not place interfaces (P_cross has not decayed yet)"),
+    (re.compile(r"Disk quota exceeded|No space left on device", re.I),
+     "the disk was full (quota): the job could not write its files"),
+    (re.compile(r"active paths whose files are missing|lacks its files", re.I),
+     "the saved state (restart.toml) and load/ do not match: active paths of the state have no files in load/"),
     (re.compile(r"Unphysical|guard|temperature|kinetic", re.I), "unstable dynamics (unphysical frames / temperature explosion)"),
     (re.compile(r"too many consecutive failures|LAMMPS \(library\) failed|Lost atoms|ERROR", re.I), "the MD engine failed"),
     (re.compile(r"Something fishy|interfaces are not sorted|interfaces not increasing", re.I), "infinit could not start (interfaces / initial paths)"),
@@ -951,8 +1146,12 @@ def production_steps_of(tdir: str, cfg: Dict[str, Any]) -> int:
     prod = int((cfg.get("designer") or {}).get("production_steps") or 0)
     if prod:
         return prod
+    if linked_run(tdir):   # a linked run's steps_per_iter is complete as it is (its own production round)
+        return 0
     try:
-        with open(os.path.join(tdir, "..", "..", "system.json"), encoding="utf-8") as fh:
+        from infretis.tools.designer.converge import project_dir
+
+        with open(os.path.join(project_dir(tdir), "system.json"), encoding="utf-8") as fh:
             return int({**DEFAULTS, **(json.load(fh).get("settings") or {})}["steps"])
     except (OSError, ValueError, KeyError, TypeError):
         return 0
@@ -1005,16 +1204,83 @@ def count_frames(path: str) -> Optional[int]:
     return None
 
 
-def md_frames(mdir: str, engine_class: str) -> Optional[Dict[str, Any]]:
+MD_COUNTS = "md_frame_counts.json"
+
+
+def _cached_count(mdir: str, fname: str, cache: Dict[str, Any]) -> Optional[int]:
+    """Frames of a trajectory put into an MD folder, counted once per file version (size, mtime): a production MD
+    of several 10 GB files would otherwise be read again on every status call."""
+    path = os.path.join(mdir, fname)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    old = cache.get(fname)
+    if old and old.get("size") == st.st_size and old.get("mtime") == st.st_mtime:
+        return old.get("n")
+    n = count_frames(path)
+    cache[fname] = {"size": st.st_size, "mtime": st.st_mtime, "n": n}
+    cache["_changed"] = True
+    return n
+
+
+_MDF_SUMMARY: Dict[str, Any] = {}   # md_frames.json -> (size, mtime_ns, summary)
+MDF_SUMMARY = ".md_frames_summary.json"   # next to it: a new process (a worker of the server) need not parse it either
+
+
+def _md_frames_summary(fjson: str) -> Optional[Dict[str, Any]]:
+    """{"source", "files", "n"} of an md_frames.json (whose frame, λ, temperature and energy lists make it MBs: one
+    page refresh parsed all of them for these three values), cached by size and modification time."""
+    try:
+        st = os.stat(fjson)
+    except OSError:
+        return None
+    key = (st.st_size, st.st_mtime_ns)
+    hit = _MDF_SUMMARY.get(fjson)
+    if hit and hit[0] == key:
+        return dict(hit[1])
+    side = os.path.join(os.path.dirname(fjson), MDF_SUMMARY)
+    summ = None
+    try:
+        with open(side, encoding="utf-8") as fh:
+            d = json.load(fh)
+        if d.get("key") == list(key):
+            summ = d["summary"]
+    except (OSError, ValueError, KeyError, AttributeError):
+        pass
+    if summ is None:
+        try:
+            with open(fjson, encoding="utf-8") as fh:
+                info = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        summ = {"source": info.get("source", "designer"), "files": info.get("files", []), "n": info.get("n")}
+        try:
+            tmp = f"{side}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"key": list(key), "summary": summ}, fh)
+            os.replace(tmp, side)
+        except OSError:
+            pass
+    _MDF_SUMMARY[fjson] = (key, summ)
+    return dict(summ)
+
+
+def md_frames(mdir: str, engine_class: str, with_frames: bool = True) -> Optional[Dict[str, Any]]:
     """The MD frames of a state folder: md_frames.json (designer MD) or trajectory files put there by hand.
 
     Returns {"source", "files", "n", "frames": [[file, idx], ...]} (frames may be None for a format whose
-    frames cannot be counted, e.g. a GROMACS trr) or None when there is no MD.
+    frames cannot be counted, e.g. a GROMACS trr) or None when there is no MD. ``with_frames=False`` leaves
+    out the frame list of hand-placed files (millions of entries for a long MD; the status needs only n).
     """
     if not os.path.isdir(mdir):
         return None
     fjson = os.path.join(mdir, "md_frames.json")
     if os.path.isfile(fjson):
+        if not with_frames:   # the status: n, source, files of a file of up to 50 MB, read once per change
+            summ = _md_frames_summary(fjson)
+            if summ is not None:
+                return summ
         with open(fjson, encoding="utf-8") as fh:
             info = json.load(fh)
         info["source"] = info.get("source", "designer")
@@ -1024,14 +1290,25 @@ def md_frames(mdir: str, engine_class: str) -> Optional[Dict[str, Any]]:
                    if f.lower().endswith(exts) and not f.startswith(("conf", "initial", "probe_", "md_")))
     if not files:
         return None
-    frames: Optional[List[Any]] = []
-    for f in files:
-        n = count_frames(os.path.join(mdir, f))
-        if n is None:
-            frames = None
-            break
-        frames.extend([f, k] for k in range(n))
-    return {"source": "external", "files": files, "n": len(frames) if frames is not None else None, "frames": frames}
+    cache: Dict[str, Any] = {}
+    try:
+        with open(os.path.join(mdir, MD_COUNTS), encoding="utf-8") as fh:
+            cache = json.load(fh)
+    except (OSError, ValueError):
+        pass
+    counts: List[Optional[int]] = [_cached_count(mdir, f, cache) for f in files]
+    if cache.pop("_changed", False):
+        try:
+            with open(os.path.join(mdir, MD_COUNTS + ".tmp"), "w", encoding="utf-8") as fh:
+                json.dump(cache, fh)
+            os.replace(os.path.join(mdir, MD_COUNTS + ".tmp"), os.path.join(mdir, MD_COUNTS))
+        except OSError:
+            pass
+    if any(n is None for n in counts):
+        return {"source": "external", "files": files, "n": None, "frames": None}
+    total = sum(int(n) for n in counts)
+    frames = [[f, k] for f, n in zip(files, counts) for k in range(int(n))] if with_frames else None
+    return {"source": "external", "files": files, "n": total, "frames": frames}
 
 
 def states_in_runs(system: Dict[str, Any]) -> List[str]:
@@ -1088,9 +1365,10 @@ def run_op_section(system: Dict[str, Any], spec: Dict[str, Any]) -> Tuple[Dict[s
     """The order parameter of a run (sign of its direction included, no safeguard) and its module files."""
     files = _op_files(system, spec)
     op = dict(files["section"])
-    op["sign"] = float(op.get("sign", 1)) * spec["sign"]
-    if isinstance(files["section"].get("sign"), int) and abs(op["sign"]) == 1:
-        op["sign"] = int(op["sign"])
+    if "sign" in op or spec["sign"] != 1:     # an own class need not know a sign
+        op["sign"] = float(op.get("sign", 1)) * spec["sign"]
+        if isinstance(files["section"].get("sign"), int) and abs(op["sign"]) == 1:
+            op["sign"] = int(op["sign"])
     return op, files["files"]
 
 
@@ -1221,10 +1499,12 @@ def write_md_dir(system: Dict[str, Any], state_id: str, mdir: str) -> str:
     with open(os.path.join(mdir, "infretis.toml"), "wb") as fh:
         tomli_w.dump(config, fh)
     partition = f"#SBATCH --partition={s['slurm_partition']}\n" if s.get("slurm_partition") else ""
+    res = slurm_resources(s, s.get("workers") or DEFAULTS["workers"])
+    res.pop("cpus")
     with open(script, "w", encoding="utf-8") as fh:
         fh.write(MD_TEMPLATE.format(job=slug(state["name"]), partition=partition, time=s.get("md_time") or s["slurm_time"],
-                                    mem=s["slurm_mem"], env=s.get("env_line", ""), code=code_line(s.get("run_code", "")), mddir=os.path.abspath(mdir),
-                                    conf=os.path.basename(conf), nsteps=frames, seed=int(s["seed"])))
+                                    mem=slurm_mem(s["slurm_mem"]), env=s.get("env_line", ""), code=code_line(s.get("run_code", "")), mddir=os.path.abspath(mdir),
+                                    conf=os.path.basename(conf), nsteps=frames, seed=int(s["seed"]), **res))
     os.chmod(script, 0o755)
     return script
 
@@ -1240,7 +1520,7 @@ def md_status(system: Dict[str, Any], workdir: str) -> Dict[str, Any]:
         info: Dict[str, Any] = {"state": state["name"], "id": sid, "dir": mdir, "exists": os.path.isdir(mdir),
                                 "generated": os.path.isfile(os.path.join(mdir, "md.sh")), "done": False, "frames": 0,
                                 "source": ""}
-        fr = md_frames(mdir, system["engine"]["class"])
+        fr = md_frames(mdir, system["engine"]["class"], with_frames=False)
         if fr:
             info.update(done=True, frames=fr.get("n"), source=fr["source"], files=fr.get("files", []))
             try:   # time step / temperature of the MD (pages.md_stability; cached, from md_frames.json only)
@@ -1269,7 +1549,7 @@ def md_status(system: Dict[str, Any], workdir: str) -> Dict[str, Any]:
 
 
 def _frame_bytes(path: str) -> int:
-    """Bytes of the first frame of a LAMMPS dump (all frames of the designer's MD have the same size, near enough)."""
+    """Bytes of the first frame of a LAMMPS dump (all frames of InfRETISsimo's MD have the same size, near enough)."""
     with open(path, "rb") as fh:
         head = fh.read(4 << 20)
     k = head.find(b"ITEM: TIMESTEP", 1)
@@ -1337,7 +1617,19 @@ def write_transition(system: Dict[str, Any], spec: Dict[str, Any], tdir: str) ->
     storage, why = storage_for(config)
     config["output"]["storage"] = storage
     config["designer"]["storage"] = why
-    if str(s.get("forbid_other_states", "yes")) == "yes":
+    if str(s.get("forbid_other_states", "yes")) == "yes" and op_family(spec["op"]).startswith("own:") and files.get("end_states"):
+        # an own class that names end states: the other states of the scheme by their end-state code (own_op.py)
+        from infretis.tools.designer import own_op
+
+        config["orderparameter"], guard_files, lines = own_op.guarded(config["orderparameter"], files)
+        for fname, content in guard_files.items():
+            with open(os.path.join(tdir, fname), "w", encoding="utf-8") as fh:
+                fh.write(content)
+        config["designer"]["safeguard"] = lines
+    elif str(s.get("forbid_other_states", "yes")) == "yes" and op_family(spec["op"]).startswith("own:"):
+        config["designer"]["safeguard_notes"] = ["none: the run uses an own order-parameter module "
+                                                 f"({files['section'].get('module')}), which has no ForbiddenStates"]
+    elif str(s.get("forbid_other_states", "yes")) == "yes":
         crit, notes = forbidden_criteria(system, spec)
         if crit:
             op = config["orderparameter"]
@@ -1363,9 +1655,9 @@ def write_transition(system: Dict[str, Any], spec: Dict[str, Any], tdir: str) ->
         tomli_w.dump(config, fh)
     partition = f"#SBATCH --partition={s['slurm_partition']}\n" if s.get("slurm_partition") else ""
     with open(os.path.join(tdir, "run.sh"), "w", encoding="utf-8") as fh:
-        fh.write(SLURM_TEMPLATE.format(job=name, partition=partition, workers=config["runner"]["workers"],
-                                       time=s["slurm_time"], mem=s["slurm_mem"], env=s.get("env_line", ""),
-                                       code=code_line(s.get("run_code", "")), rundir=os.path.abspath(tdir)))
+        fh.write(SLURM_TEMPLATE.format(job=name, partition=partition, time=s["slurm_time"], mem=slurm_mem(s["slurm_mem"]),
+                                       env=s.get("env_line", ""), code=code_line(s.get("run_code", "")), rundir=os.path.abspath(tdir),
+                                       **slurm_resources(s, config["runner"]["workers"])))
     os.chmod(os.path.join(tdir, "run.sh"), 0o755)
     return config
 
@@ -1380,6 +1672,38 @@ def slurm_mem(value: Any) -> str:
     if m:
         return m.group(1) + m.group(2)
     raise ValueError(f"SLURM memory {value!r}: give a number with a unit, e.g. 32G or 4000M")
+
+
+def slurm_resources(s: Dict[str, Any], workers: int) -> Dict[str, Any]:
+    """The resource lines of run.sh / md.sh from the settings: cores of a run (slurm_cpus, empty: one per worker),
+    threads per worker, GPUs and the uploaded extra options file (its #SBATCH lines go into the header after the
+    designer's own, which makes them win; its other lines run before the simulation)."""
+    workers = max(1, int(workers or 1))
+    def num(key):
+        try:
+            return max(0, int(str(s.get(key) or "").strip() or 0))
+        except ValueError:
+            return 0
+    omp, cpus = num("omp_threads"), num("slurm_cpus")
+    if not cpus:
+        cpus = workers * (omp or 1)
+    cpus = max(cpus, workers)
+    threads = omp or max(1, cpus // workers)
+    gpus = num("slurm_gpus")
+    head, setup = [], []
+    if gpus > 0:
+        head.append(f"#SBATCH --gres=gpu:{gpus}")
+    for line in str(s.get("slurm_extra") or "").replace("\r\n", "\n").split("\n"):
+        if line.startswith("#!"):
+            continue
+        (head if re.match(r"\s*#SBATCH\b", line) else setup).append(line.rstrip())
+    while setup and not setup[0].strip():
+        setup.pop(0)
+    while setup and not setup[-1].strip():
+        setup.pop()
+    return {"cpus": cpus, "threads": threads,
+            "extra_header": "".join(x.strip() + "\n" for x in head),
+            "extra_setup": ("# extra options file (Settings: advanced SLURM options)\n" + "\n".join(setup) + "\n") if setup else ""}
 
 
 def generate(system: Dict[str, Any], workdir: str) -> List[str]:
@@ -1402,7 +1726,9 @@ def generate(system: Dict[str, Any], workdir: str) -> List[str]:
     for sid in states_in_runs(system):
         if any(x.get("op") and sid in [x["from"]] + list(x["targets"]) for x in directions(system)):
             mdir = md_dir(workdir, st[sid])
-            done = os.path.isfile(os.path.join(mdir, "md_frames.json"))
+            # a designer MD (md_frames.json) or trajectories put there by hand (e.g. the MD of a taken-over run)
+            done = os.path.isfile(os.path.join(mdir, "md_frames.json")) or bool(
+                md_frames(mdir, system["engine"]["class"], with_frames=False))
             if done:   # never rewrite a finished MD folder (its frames, skip and the lambda caches stay valid)
                 made.append(mdir + " (MD done, kept)")
                 continue
@@ -1413,10 +1739,26 @@ def generate(system: Dict[str, Any], workdir: str) -> List[str]:
             made.append(mdir)
     readme = ["# Rate system: " + system.get("name", ""), "", "| run | transition | order parameter | lambda_A | lambda_B |",
               "|---|---|---|---|---|"]
+    st_names = {x["id"]: x["name"] for x in system["states"]}
+    linked_any = False
     for spec in directions(system):
         tdir = os.path.join(workdir, "transitions", spec["name"])
         if excluded(spec["t"]):
             made.append(tdir + f" (does not occur: {excluded(spec['t'])}; no run)")
+            continue
+        if linked_run(tdir):
+            made.append(tdir + f" (linked run {linked_run(tdir)}: not touched)")
+            try:   # its own interfaces, from its own toml
+                import tomli
+
+                with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+                    intf = tomli.load(fh)["simulation"]["interfaces"]
+                la, lb = intf[0], intf[-1]
+            except (OSError, ValueError, KeyError, IndexError):
+                la = lb = "?"
+            trans = st_names[spec["from"]] + " -> " + " or ".join(st_names[x] for x in spec["targets"])
+            readme.append(f"| {spec['name']} | {trans} | linked run: {linked_run(tdir)} (its own order parameter) | {la} | {lb} |")
+            linked_any = True
             continue
         if not spec.get("op"):
             raise ValueError(f"run {spec['name']} has no order parameter (detect one for the transition first)")
@@ -1455,6 +1797,11 @@ def generate(system: Dict[str, Any], workdir: str) -> List[str]:
                  "for d in transitions/*/; do\n  if [ ! -d \"$d/load\" ] && ! queued \"$d\"; then\n"
                  "    id=$(cd \"$d\" && sbatch --parsable $dep run.sh) && echo \"$id\" > \"$d/job.txt\"; fi\ndone\n")
     os.chmod(os.path.join(workdir, "submit_all.sh"), 0o755)
+    if linked_any:
+        readme += ["", "Runs marked *linked run* are symlinks to RETIS runs made elsewhere (e.g. production runs with",
+                   "their own job scripts). InfRETISsimo follows and analyses them (Status, RETIS page, Rates) and never",
+                   "writes into them; Restart / Stop use the start script and stop command of `linked_runs.toml` in this",
+                   "folder (without that file they are only followed)."]
     readme += ["", f"Engine: {ENGINES[system['engine']['class']]['label']}",
                "The lambda values above are provisional. `md/<state>/md.sh` runs an MD in every state (Run MD in the",
                "designer); a trajectory made elsewhere can be put into `md/<state>/` instead. When a run starts, its",
@@ -1465,18 +1812,18 @@ def generate(system: Dict[str, Any], workdir: str) -> List[str]:
                "A run with several end states (`<A>_to_<B>_or_<C>`) gives one rate k_A->(B or C); its order",
                "parameter writes a second column next to lambda, the end state a frame is in (1..N, 0 = none, see",
                "`[designer]` in the toml). The weighted share of each end state among the reactive paths splits the",
-               "rate into k_A->B and k_A->C (Status / Output in the designer, or",
+               "rate into k_A->B and k_A->C (Status / Output in InfRETISsimo, or",
                "`python -m infretis.tools.designer.endstates DIR`)."]
     with open(os.path.join(workdir, "README.md"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(readme) + "\n")
     return made
 
 
-def end_state_split(tdir: str, nskip: int = 0) -> Optional[Dict[str, Any]]:
+def end_state_split(tdir: str, nskip: int = 0, block: bool = True) -> Optional[Dict[str, Any]]:
     """Weighted share of the end states among the reactive paths (see endstates.analyse)."""
     from infretis.tools.designer.endstates import analyse
 
-    return analyse(tdir, nskip)
+    return analyse(tdir, nskip, block)
 
 
 def rate_info(system: Dict[str, Any], tdir: str) -> Optional[Dict[str, Any]]:
@@ -1509,7 +1856,7 @@ def slurm_info(tdir: str) -> Optional[Dict[str, Any]]:
     """State of the newest SLURM job of a run directory (from its slurm-<id>.log and sacct), with the first error line."""
     logs = [f for f in os.listdir(tdir) if re.fullmatch(r"slurm-\d+\.log", f)] if os.path.isdir(tdir) else []
     jobs = {int(re.findall(r"\d+", f)[0]): f for f in logs}
-    try:  # a job just submitted has no log yet: the designer notes its id
+    try:  # a job just submitted has no log yet: InfRETISsimo notes its id
         with open(os.path.join(tdir, "job.txt"), encoding="utf-8") as fh:
             jid = int(fh.read().split()[0])
         jobs.setdefault(jid, "")
@@ -1520,6 +1867,19 @@ def slurm_info(tdir: str) -> Optional[Dict[str, Any]]:
     job = max(jobs)
     log = jobs[job]
     info: Dict[str, Any] = {"job": job, "log": log, "state": "", "note": ""}
+    from infretis.tools.designer import localjobs   # pylint: disable=import-outside-toplevel
+
+    if localjobs.is_local(job):   # a local job (no SLURM on this machine): its state is kept by InfRETISsimo
+        info.update(localjobs.info(job))
+    else:
+        info.update(_sacct(job))
+    if not log:
+        return info
+    return _log_note(tdir, log, info)
+
+
+def _sacct(job: int) -> Dict[str, Any]:
+    info: Dict[str, Any] = {}
     try:
         out = subprocess.run(["sacct", "-j", str(job), "-X", "-n", "-P", "-o", "State,ExitCode,Elapsed"], capture_output=True, text=True, timeout=20).stdout
         row = next((ln for ln in out.splitlines() if ln.strip()), "")
@@ -1530,25 +1890,145 @@ def slurm_info(tdir: str) -> Optional[Dict[str, Any]]:
             info["elapsed"] = elapsed.strip()
     except Exception:  # pylint: disable=broad-except
         pass
-    if not log:
-        return info
+    return info
+
+
+# the statistics a cluster appends to every job log (TU/e umbrella: "=====" / "JOB STATISTICS" / ... "information.")
+SLURM_FOOTER = re.compile(r"^\s*JOB STATISTICS\s*$")
+
+
+def _split_footer(lines: List[str]) -> Tuple[List[str], List[str]]:
+    """(job output, cluster footer): the footer is never the job's own error message."""
+    cut = next((i for i, ln in enumerate(lines) if SLURM_FOOTER.match(ln)), None)
+    if cut is None:
+        return lines, []
+    if cut > 0 and re.fullmatch(r"=+", lines[cut - 1].strip()):
+        cut -= 1
+    return lines[:cut], lines[cut:]
+
+
+def _run_log_note(tdir: str, job: Any) -> str:
+    """The last ERROR (else WARNING) line that the job wrote into the run's own logs (linked_runs.toml: logs = [...],
+    e.g. the scratch wrapper's scratch_sync.log): only the part after the line that names the job."""
+    names = linked_cfg(tdir).get("logs") or []
+    for name in [names] if isinstance(names, str) else names:
+        try:
+            with open(os.path.join(tdir, name), encoding="utf-8", errors="replace") as fh:
+                lines = [ln.rstrip() for ln in fh.read()[-200000:].splitlines()]
+        except OSError:
+            continue
+        mine = [i for i, ln in enumerate(lines) if re.search(rf"\b{job}\b", ln)]
+        part = lines[mine[-1]:] if mine else lines[-50:]
+        # up to the start of the next job ("job <id> ..." with another id)
+        nxt = next((i for i, ln in enumerate(part[1:], 1) if re.search(r"\bjob (\d+)\b", ln)
+                    and re.search(r"\bjob (\d+)\b", ln).group(1) != str(job)), None)
+        part = part[:nxt] if nxt else part
+        for word in ("ERROR", "WARNING"):
+            hit = [ln for ln in part if word in ln]
+            if hit:
+                return f"{name}: {hit[-1].strip()}"[:400]
+    return ""
+
+
+def _log_note(tdir: str, log: str, info: Dict[str, Any]) -> Dict[str, Any]:
     try:
         with open(os.path.join(tdir, log), encoding="utf-8", errors="replace") as fh:
             lines = [ln.rstrip() for ln in fh.read()[-20000:].splitlines()]
+        lines, footer = _split_footer(lines)
         errs = [ln for ln in lines if SLURM_ERROR.search(ln) and not SLURM_NOISE.search(ln)]
         # a Python traceback ends with the exception itself ("TOMLConfigError: ..."): that says more than the
         # first line that looks like an error (often source code quoted inside the traceback)
         final = [ln for ln in lines if FINAL_EXCEPTION.match(ln)]
-        if final:
+        oom = info["state"].startswith("OUT_OF_ME") or any("oom_kill" in ln or "oom-kill" in ln for ln in lines + footer)
+        own = _run_log_note(tdir, info.get("job")) if info["state"].startswith(FAILED_STATES) else ""
+        if oom:
+            mem = next((ln.strip() for ln in footer if ln.strip().startswith("Memory Utilized")), "")
+            info["note"] = "out of memory (OOM kill)" + (f": {mem}" if mem else "") + (f"; {own}" if own else "")
+        elif final:
             info["note"] = final[-1].strip()[:200]
         elif errs:
             info["note"] = errs[0].strip()[:200]
+        elif own:
+            info["note"] = own
         elif info["state"].startswith(("FAILED", "CANCELLED", "TIMEOUT", "OUT_OF_MEM", "NODE_FAIL")):
             last = [ln for ln in lines if not SLURM_NOISE.search(ln)]
-            info["note"] = (last[-1].strip() if last else "")[:200]
+            if last or not info.get("note"):
+                info["note"] = (last[-1].strip() if last else "")[:200]
     except OSError:
         pass
     return info
+
+
+def linked_run(tdir: str) -> Optional[str]:
+    """The target of a linked run folder, else None.
+
+    A run folder that is itself a symlink (transitions/<run> -> elsewhere) is a RETIS run InfRETISsimo did not
+    write, e.g. a production run with its own job scripts on the project space, linked into a project to be
+    followed and analysed here (Status, RETIS page, Rates). InfRETISsimo never writes into it, submits, stops,
+    regenerates or moves it. (Outsourcing links the whole transitions/ folder, never a single run.)
+    """
+    if not os.path.islink(tdir) or adopted(tdir):
+        return None
+    return os.path.realpath(tdir)
+
+
+def adopted(tdir: str) -> bool:
+    """A linked run folder that InfRETISsimo has taken over (adopt.py): its infretis.toml names this project in
+    [designer] project. From then on it is a run of the project like any other (run.sh, Restart / Stop, Adjust, the
+    automatic stop when converged); its folder stays where it is (the symlink remains)."""
+    import tomli
+
+    try:
+        with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+            proj = (tomli.load(fh).get("designer") or {}).get("project")
+    except (OSError, ValueError):
+        return False
+    here = os.path.dirname(os.path.dirname(os.path.abspath(tdir)))
+    return bool(proj) and os.path.realpath(str(proj)) == os.path.realpath(here)
+
+
+LINKED_CFG = "linked_runs.toml"
+
+
+def linked_cfg(tdir: str) -> Dict[str, Any]:
+    """How InfRETISsimo starts and stops the linked runs of a project: <project>/linked_runs.toml with
+    ``start`` (job script in the run folder, submitted with sbatch from there) and ``stop`` (shell command;
+    {dir} = the run folder, {job} = its job id) and ``logs`` (the run's own log files, read for the reason when a job
+    fails without an error in its SLURM log). Optional [runs.<name>] tables override them for one run.
+    Without the file a linked run is only followed (no Restart / Stop from InfRETISsimo)."""
+    import tomli
+
+    f = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(tdir))), LINKED_CFG)
+    try:
+        with open(f, "rb") as fh:
+            cfg = tomli.load(fh)
+    except (OSError, ValueError):
+        return {}
+    own = (cfg.get("runs") or {}).get(os.path.basename(os.path.normpath(tdir))) or {}
+    return {k: own.get(k, cfg.get(k)) for k in ("start", "stop", "logs") if own.get(k, cfg.get(k))}
+
+
+def run_script(tdir: str) -> str:
+    """The job script of a run folder: run.sh, or the start script of a linked run ('' when none is set)."""
+    return linked_cfg(tdir).get("start", "") if linked_run(tdir) else "run.sh"
+
+
+def refuse_linked(tdir: str, what: str) -> None:
+    """ValueError for an action that would change a linked run (see linked_run)."""
+    target = linked_run(tdir)
+    if target:
+        raise ValueError(f"{os.path.basename(tdir)} is a linked run ({target}): InfRETISsimo only follows and "
+                         f"analyses it; {what} it there, with its own scripts")
+
+
+def archived_orders(tdir: str) -> bool:
+    """Classic path storage whose retired paths live in a compressed archive (load/paths_archive*.txt.gz, written
+    by infretis's delete_old archiving and gc_load.py): their order.txt files are gone, so a free energy over the
+    reweighted path ensemble cannot be computed from load/ (the rate does not need them)."""
+    load = os.path.join(tdir, "load")
+    # a packed store keeps every path's order block, but a run packed after classic storage had archived its
+    # retired paths (a taken-over run, adopt.py) still lacks those: the archive files tell
+    return any(os.path.isfile(os.path.join(load, f)) for f in ("paths_archive.txt.gz", "paths_archive_gc.txt.gz"))
 
 
 ACTIVE_STATES = ("RUNNING", "PENDING", "REQUEUED", "SUSPENDED", "COMPLETING", "CONFIGURING", "RESIZING", "STAGE_OUT")
@@ -1566,6 +2046,8 @@ def job_active(folder: str) -> Optional[Dict[str, Any]]:
     state = (info.get("state") or "").split()
     if state:
         return info if state[0] in ACTIVE_STATES else None
+    if info.get("local"):
+        return None
     try:
         out = subprocess.run(["squeue", "-h", "-j", str(info["job"]), "-o", "%T"], capture_output=True, text=True,
                              timeout=20).stdout.strip()
@@ -1575,6 +2057,57 @@ def job_active(folder: str) -> Optional[Dict[str, Any]]:
         info["state"] = out.split()[0]
         return info
     return None
+
+
+# when the rate of a run's last analysis counts as converged (the rule of the hand-made rate figures)
+CONVERGED_RULE = {"max_rel_err": 0.5, "tail": 0.2, "max_drift": 0.3, "min_reactive": 100}
+
+
+def analysis_converged(tdir: str) -> Optional[str]:
+    """Why the rate of the run's last analysis (inspect.json, the RETIS page's Analyse) counts as converged, else None.
+
+    In the production round, with the block error of the rate below 50 %, the running average over the last 20 % of
+    the paths within 30 % of the final value and at least 100 reactive paths. Unlike the automatic stop (converge.py,
+    which needs checks of its own job) it works on any run, also a linked one or one that keeps running."""
+    r = CONVERGED_RULE
+    try:
+        with open(os.path.join(tdir, "inspect.json"), encoding="utf-8") as fh:
+            res = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    prog = run_progress(tdir)
+    if res.get("status") != "ok" or not prog.get("rounds_total") or prog.get("cstep", -1) < prog["rounds_total"] - 1:
+        return None
+    rate = (res.get("summary") or {}).get("rate")
+    rel = (res.get("rel_err") or {}).get("rate")
+    reactive = int(res.get("reactive") or 0)
+    pts = [(float(x), float(y)) for x, y in (res.get("rate") or []) if x is not None and y is not None]
+    if not rate or rate <= 0 or rel is None or rel >= r["max_rel_err"] or reactive < r["min_reactive"] or len(pts) < 5:
+        return None
+    tail = [y for x, y in pts if x >= (1 - r["tail"]) * pts[-1][0]]
+    drift = max(abs(y - rate) for y in tail) / rate
+    if drift >= r["max_drift"]:
+        return None
+    return (f"block error {100 * rel:.0f} % (< {100 * r['max_rel_err']:.0f} %), the running rate stayed within "
+            f"{100 * drift:.0f} % of its final value over the last {100 * r['tail']:.0f} % of the paths, "
+            f"{reactive} reactive paths ({res.get('source', 'last analysis')})")
+
+
+def run_is_converged(tdir: str) -> Optional[str]:
+    """Why a run counts as converged: stopped by the automatic stop (converged.json) or by the rule on its last
+    analysis (analysis_converged); None when not."""
+    conv = run_converged(tdir)
+    if conv:
+        return conv.get("reason") or "the block error of the rate does not move anymore"
+    return analysis_converged(tdir)
+
+
+def all_runs_converged(system: Dict[str, Any], workdir: str) -> bool:
+    """Every run that occurs is finished or converged: only then do the global buttons (Run RETIS, Restart RETIS)
+    take converged runs as well (one by one, ▶ Restart on a run's RETIS sheet always continues it)."""
+    dirs = [os.path.join(workdir, "transitions", sp["name"]) for sp in directions(system) if not excluded(sp["t"])]
+    dirs = [d for d in dirs if os.path.isdir(d) and not run_outcome(d)]
+    return bool(dirs) and all(run_progress(d).get("finished") or run_is_converged(d) for d in dirs)
 
 
 def status(system: Dict[str, Any], workdir: str) -> Dict[str, Any]:
@@ -1592,7 +2125,8 @@ def status(system: Dict[str, Any], workdir: str) -> Dict[str, Any]:
                                 "to": [st[x]["name"] for x in spec["targets"]],
                                 "op": (spec["op"] or {}).get("label", ""), "workers": s.get("workers"),
                                 "excluded": excluded(t), "outcome": run_outcome(tdir), "converged": run_converged(tdir),
-                                "autostop_off": os.path.isfile(os.path.join(tdir, "autostop_off"))}
+                                "autostop_off": os.path.isfile(os.path.join(tdir, "autostop_off")),
+                                "linked": linked_run(tdir)}
         if info["exists"] and os.path.isfile(os.path.join(tdir, "infretis.toml")):
             import tomli
 
@@ -1631,6 +2165,8 @@ def status(system: Dict[str, Any], workdir: str) -> Dict[str, Any]:
                 with open(os.path.join(tdir, fname), encoding="utf-8") as fh:
                     total += sum(1 for line in fh if line.strip() and not line.startswith("#"))
             info["accepted_paths"] = total
+            if not info["converged"]:
+                info["converged_now"] = analysis_converged(tdir)
             if data:
                 info["data_file"] = data[-1]
             pcross = os.path.join(tdir, "last_infretis_pcross.txt")
@@ -1668,7 +2204,7 @@ def status(system: Dict[str, Any], workdir: str) -> Dict[str, Any]:
                 info["last_log"] = tail[-1] if tail else ""
             if len(spec["targets"]) > 1:
                 try:
-                    info["end_states"] = end_state_split(tdir)
+                    info["end_states"] = end_state_split(tdir, block=False)   # never waits for an archive
                 except Exception as err:  # pylint: disable=broad-except
                     info["end_states"] = {"error": str(err)}
         out[name] = info

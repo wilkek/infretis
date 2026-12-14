@@ -492,7 +492,7 @@ class ForbiddenState(RuntimeError):
 
 
 class ForbiddenStates(OrderParameter):
-    """The order parameter of a run plus the safeguard of the designer.
+    """The order parameter of a run plus the safeguard of InfRETISsimo.
 
     Every frame is also checked against the other states of the rate scheme
     (neither the start state nor an end state of this run): ``forbidden`` is a

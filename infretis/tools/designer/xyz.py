@@ -1,4 +1,4 @@
-"""Minimal xyz reading and writing for the designer."""
+"""Minimal xyz reading and writing for InfRETISsimo."""
 
 from __future__ import annotations
 

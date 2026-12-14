@@ -3,7 +3,7 @@
 Every extra temperature is a complete designer project of its own in ``<project>/temperatures/T<value>/``:
 a copy of the project's ``system.json`` with only the engine temperature changed (and ``temperature_of``
 pointing back to the project). It gets its own state MDs, its own λ_A and interfaces and its own runs: nothing
-is copied between temperatures, and every page and button of the designer works on it unchanged. The project
+is copied between temperatures, and every page and button of InfRETISsimo works on it unchanged. The project
 itself is the first member of its series (its own temperature).
 
 ``series`` collects the rates of all members (Status, as on the Rates page; a branching run split over its end

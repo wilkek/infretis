@@ -1,6 +1,6 @@
 """Frozen copies of the code the RETIS / MD jobs run with.
 
-The designer is developed in the same checkout it runs from (infretis_packed, inftools_packed).
+InfRETISsimo is developed in the same checkout it runs from (infretis_packed, inftools_packed).
 If run.sh pointed at that checkout, every later edit there would reach a run the next time its
 job starts (Restart, requeue, a new round in a new process). Instead, run.sh and md.sh point at a
 frozen copy of the *committed* code::
@@ -95,7 +95,7 @@ def frozen(roots: List[str], root: Optional[str] = None) -> List[str]:
                                       capture_output=True, check=True)
                 subprocess.run(["tar", "-x", "-C", sub], input=arch.stdout, check=True)
             with open(os.path.join(tmp, "FROZEN.txt"), "w", encoding="utf-8") as fh:
-                fh.write("Frozen code of RETIS / MD jobs written by the designer; never edit or delete while a job "
+                fh.write("Frozen code of RETIS / MD jobs written by InfRETISsimo; never edit or delete while a job "
                          "of a run whose run.sh names this folder can still start.\n")
                 for i in pin:
                     fh.write(f"{_name(i['top'])}: {i['top']} @ {i['head']}"

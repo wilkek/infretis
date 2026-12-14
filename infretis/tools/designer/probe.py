@@ -6,13 +6,13 @@ input files and the order parameter module are found)::
     python -m infretis.tools.designer.probe DIR CONF NSTEPS OUT.json [SEED] [--keep]
 
 The output holds the lambda values along the run and their percentiles;
-the designer places lambda_A just above the 80th percentile of the A state
+InfRETISsimo places lambda_A just above the 80th percentile of the A state
 and lambda_B at the edge of the B state towards A (the furthest its MD gets
 back towards A; the 20th percentile when it reaches lambda_A).
 
 With ``--keep`` the trajectory is kept: its files are copied into DIR as
 ``md_<k>.<ext>`` and ``md_frames.json`` lists every phase point as
-``[file, index]``.  This is the state MD of the designer (``md/<state>/``
+``[file, index]``.  This is the state MD of InfRETISsimo (``md/<state>/``
 in a project): the RETIS runs place their interfaces from these frames
 (``place_interfaces``) and start from one of them.
 

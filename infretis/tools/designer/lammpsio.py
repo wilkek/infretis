@@ -1,4 +1,4 @@
-"""LAMMPS data files and dump frames for the designer.
+"""LAMMPS data files and dump frames for InfRETISsimo.
 
 A state of a LAMMPS system can be given as an xyz file, as one frame of
 a dump (``ITEM: ATOMS id type x y z ...``) or as a data file.  The

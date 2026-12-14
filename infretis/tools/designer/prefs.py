@@ -1,4 +1,4 @@
-"""What the designer remembers between sessions (see ROADMAP.md, section 1.3).
+"""What InfRETISsimo remembers between sessions (see ROADMAP.md, section 1.3).
 
 ``~/.infretis_designer/last.json`` (per user, not per server process, so it survives restarts and a
 change of login node) holds the last project, the recent projects and, per project, the last page and

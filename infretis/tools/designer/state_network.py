@@ -113,7 +113,35 @@ def edges_from_status(system: Dict[str, Any], status: Dict[str, Any]) -> Tuple[L
             if rel is not None and np.isfinite(rel) and rel > 0:
                 e["sigma"] = e["rate"] * float(rel)
             edges.append(e)
-    return edges, missing, unit or "phase point"
+    return merge_parallel(edges), missing, unit or "phase point"
+
+
+def merge_parallel(edges: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One edge per (source, target): two runs that estimate the same arrow (e.g. free -> mono9 directly and as the
+    mono9 share of a free -> mono7 or mono9 run) are two measurements of one rate, not two channels. They are combined
+    by inverse-variance weighting of ln k (log-normal errors); without errors the plain mean of ln k is used."""
+    groups: Dict[Tuple[str, str], List[Dict[str, Any]]] = {}
+    for e in edges:
+        groups.setdefault((e["source"], e["target"]), []).append(e)
+    out = []
+    for (src, tgt), grp in groups.items():
+        if len(grp) == 1:
+            out.append(grp[0])
+            continue
+        logs = [np.log(float(e["rate"])) for e in grp]
+        if all(e.get("sigma") for e in grp):
+            sl = [np.sqrt(np.log1p((float(e["sigma"]) / float(e["rate"])) ** 2)) for e in grp]
+            w = [1.0 / x**2 for x in sl]
+            mu = float(np.dot(w, logs) / np.sum(w))
+            s_log = float(1.0 / np.sqrt(np.sum(w)))
+            rate = float(np.exp(mu))
+            m = {"source": src, "target": tgt, "rate": rate, "sigma": rate * float(np.sqrt(np.expm1(s_log**2)))}
+        else:
+            m = {"source": src, "target": tgt, "rate": float(np.exp(np.mean(logs)))}
+        m["run"] = " + ".join(e["run"] for e in grp)
+        m["combined"] = [{"run": e["run"], "rate": e["rate"], "sigma": e.get("sigma")} for e in grp]
+        out.append(m)
+    return out
 
 
 def _sub(states: List[str], edges: List[Dict[str, Any]], members: List[str]):

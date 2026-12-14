@@ -13,6 +13,7 @@ import json
 import math
 import os
 import shutil
+import shlex
 import subprocess
 import sys
 import threading
@@ -93,6 +94,19 @@ def api_detect(body: Dict[str, Any]) -> Dict[str, Any]:
         periodic=opts.get("periodic"),
     )
     return {"candidates": cands, "auto": choose(cands), "natoms": len(a["names"]), "box": a["box"], "kind": "generic"}
+
+
+def api_custom_op(body: Dict[str, Any]) -> Dict[str, Any]:
+    """Custom order parameter of one arrow.
+
+    mode "start": the arrow's chosen order parameter as an editable one (class, module, settings);
+    mode "evaluate": ``op`` = {label, section: {class, module, settings...}, source (an own file's text)}
+    evaluated in the structures of the arrow's states (lambda per state, score, warnings)."""
+    system = gen.normalize(body["system"])
+    t = next(x for x in system["transitions"] if x["id"] == body["transition"])
+    if body.get("mode") == "start":
+        return gen.custom_op_start(system, t)
+    return {"candidate": gen.evaluate_custom_op(system, t, body.get("op") or {})}
 
 
 def api_auto(system: Dict[str, Any]) -> Dict[str, Any]:
@@ -235,7 +249,13 @@ def _live_code(system: Dict[str, Any], script: str) -> None:
 
 
 def _sbatch(script: str, cwd: str, extra: Optional[List[str]] = None) -> Tuple[Optional[int], str]:
-    """sbatch a script; note the job id in job.txt (a pending job has no log yet). Returns (id, message)."""
+    """sbatch a script; note the job id in job.txt (a pending job has no log yet). Returns (id, message).
+
+    Without SLURM (a laptop) the script runs as a local job (localjobs.py): same job.txt and slurm-<id>.log."""
+    from infretis.tools.designer import localjobs
+
+    if localjobs.use_local():
+        return localjobs.submit(script, cwd, extra)
     try:   # a script written on another cluster may name a partition this one does not have
         with open(os.path.join(cwd, script), encoding="utf-8") as fh:
             part = next((ln.split("=", 1)[1].strip() for ln in fh if ln.startswith("#SBATCH --partition=")), "")
@@ -332,11 +352,18 @@ def _submit(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     new = 0
     md_jobs: Dict[str, Optional[int]] = {}   # state slug -> job id (None: done)
     md_msgs: Dict[str, str] = {}
+    all_conv: Optional[bool] = None   # every run converged (asked only when a converged run comes up)
     for spec in gen.directions(system):
         key = spec["name"]
         if wanted and key not in wanted:
             continue
         tdir = os.path.join(workdir, "transitions", key)
+        linked = gen.linked_run(tdir)
+        script = gen.run_script(tdir)
+        if linked and not script:
+            out[key] = (f"linked run ({linked}): no start script set (start = \"<job script>\" in "
+                        f"{gen.LINKED_CFG} of the project), so InfRETISsimo does not submit it")
+            continue
         if gen.excluded(spec["t"]):
             out[key] = f"does not occur ({gen.excluded(spec['t'])}): no run"
             continue
@@ -344,8 +371,8 @@ def _submit(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
         if outcome:
             out[key] = f"does not occur in RETIS: {outcome.get('reason') or outcome.get('outcome')}"
             continue
-        if not os.path.isfile(os.path.join(tdir, "run.sh")):
-            out[key] = "not generated"
+        if not os.path.isfile(os.path.join(tdir, script)):
+            out[key] = f"linked run: no {script} in {linked}" if linked else "not generated"
             continue
         active = gen.job_active(tdir)
         if active and int(active["job"]) not in cancelled:
@@ -356,10 +383,15 @@ def _submit(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
             out[key] = f"job {fail['job']} failed ({fail['reason'] or fail['state']}): inspect it on the RETIS page first"
             continue
         conv = gen.run_converged(tdir)
-        if conv and not body.get("continue_converged"):
-            out[key] = ("converged (" + conv.get("reason", "block error stable") + "): ▶ Restart on its RETIS sheet "
-                        "continues it without the automatic stop")
-            continue
+        conv_now = None if conv else gen.analysis_converged(tdir)
+        if (conv or conv_now) and not body.get("continue_converged"):
+            if all_conv is None:
+                all_conv = gen.all_runs_converged(system, workdir)
+            if not all_conv:
+                out[key] = ("converged (" + (conv.get("reason", "block error stable") if conv else conv_now) + "): ▶ Restart "
+                            "on its RETIS sheet continues it" + (" without the automatic stop" if conv else "") +
+                            "; Run / Restart RETIS take converged runs only once every run has converged")
+                continue
         resume = ""
         if os.path.isdir(os.path.join(tdir, "load")):
             prog = gen.run_progress(tdir)
@@ -381,7 +413,7 @@ def _submit(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
                 source = (tomli.load(fh).get("designer") or {}).get("interfaces_source", "")
         except (OSError, ValueError):
             source = ""
-        needs_md = not resume and source not in ("hand", "md")
+        needs_md = not linked and not resume and source not in ("hand", "md")
         blocked = []
         for sid in ([spec["from"]] + list(spec["targets"])) if needs_md else []:
             sslug = gen.slug(st[sid]["name"])
@@ -406,8 +438,9 @@ def _submit(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
             new += 1
             continue
         extra = [f"--dependency=afterok:{':'.join(str(j) for j in sorted(set(deps)))}"] if deps else []
-        _live_code(system, os.path.join(tdir, "run.sh"))
-        jid, msg = _sbatch("run.sh", tdir, extra)
+        if not linked:
+            _live_code(system, os.path.join(tdir, script))
+        jid, msg = _sbatch(script, linked or tdir, extra)
         if jid and conv:
             gen.continue_converged(tdir)
         new += 1 if jid else 0
@@ -798,11 +831,14 @@ def api_home(default_workdir: str) -> Dict[str, Any]:
     """The landing page: recent projects (newest first) with their facts."""
     from infretis.tools.designer import prefs
 
+    from infretis.tools.designer import localjobs
+
     try:
         out = subprocess.run(["squeue", "--me", "-h", "-o", "%Z"], capture_output=True, text=True, timeout=30).stdout
         jobs = [os.path.realpath(x.strip()) for x in out.splitlines() if x.strip()]
     except (OSError, subprocess.SubprocessError):
         jobs = []
+    jobs += [os.path.realpath(f) for f in localjobs.active_folders()]
     rec = []
     for r in prefs.recent():
         if r["exists"]:
@@ -1288,7 +1324,7 @@ def api_arrhenius_plot(body: Dict[str, Any], default_workdir: str) -> Dict[str, 
 
 def restart_self(delay: float = 0.5) -> None:
     """Replace this server process by a fresh one with the same arguments (same pid, so ``infretissimo status``
-    stays right): the newest code is loaded, as with ``infretissimo encore``. Background jobs of the designer
+    stays right): the newest code is loaded, as with ``infretissimo encore``. Background jobs of InfRETISsimo
     (analysis, generate) are cut off; the SLURM jobs of the runs go on."""
     def _go():
         time.sleep(delay)
@@ -1497,14 +1533,11 @@ def api_stop_run(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
     tdir = os.path.join(workdir, "transitions", body["run"])
     with SUBMIT_LOCK:
         active = gen.job_active(tdir)
-        if not active:
-            raise ValueError(f"{body['run']} has no queued or running job")
-        try:
-            proc = subprocess.run(["scancel", str(active["job"])], capture_output=True, text=True, timeout=30)
-        except FileNotFoundError as exc:
-            raise ValueError("scancel not found: is this a SLURM login node?") from exc
-        if proc.returncode != 0:
-            raise ValueError(f"scancel {active['job']} failed: {proc.stderr.strip() or proc.stdout.strip()}")
+        if not active:   # e.g. pressed again while the job syncs back and exits: nothing to do, no error
+            return {"job": None, "message": f"{body['run']} has no queued or running job (already stopped)"}
+        if gen.linked_run(tdir):
+            return {"job": active["job"], "message": _stop_linked(tdir, active["job"])}
+        _scancel([active["job"]])
     return {"job": active["job"], "message": f"job {active['job']} ({active['state'].lower()}) cancelled"}
 
 
@@ -1538,24 +1571,60 @@ def api_stop_all(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
             continue
         for name in sorted(os.listdir(root)):
             folder = os.path.join(root, name)
+            if gen.linked_run(folder) and not gen.linked_cfg(folder).get("stop"):
+                continue   # a linked run without a stop command is not InfRETISsimo's to stop
             active = gen.job_active(folder) if os.path.isdir(folder) else None
             if active:
-                jobs.append({"what": ("MD " if kind == "md" else "") + name, "job": active["job"],
+                jobs.append({"folder": folder, "what": ("MD " if kind == "md" else "") + name, "job": active["job"],
                              "state": (active.get("state") or "").split()[0].lower() if active.get("state") else ""})
+    public = [{k: v for k, v in j.items() if k != "folder"} for j in jobs]
     if body.get("dry") or not jobs:
-        return {"jobs": jobs, "message": "nothing queued or running" if not jobs else f"{len(jobs)} job(s)"}
+        return {"jobs": public, "message": "nothing queued or running" if not jobs else f"{len(jobs)} job(s)"}
     with SUBMIT_LOCK:
-        try:
-            proc = subprocess.run(["scancel"] + [str(j["job"]) for j in jobs], capture_output=True, text=True, timeout=60)
-        except FileNotFoundError as exc:
-            raise ValueError("scancel not found: is this a SLURM login node?") from exc
-        if proc.returncode != 0:
-            raise ValueError(f"scancel failed: {proc.stderr.strip() or proc.stdout.strip()}")
-    return {"jobs": jobs, "message": "cancelled: " + ", ".join(f"{j['what']} (job {j['job']})" for j in jobs)}
+        _scancel([j["job"] for j in jobs if not gen.linked_run(j["folder"])])
+        notes = [f"{j['what']}: {_stop_linked(j['folder'], j['job'])}" for j in jobs if gen.linked_run(j["folder"])]
+    return {"jobs": public, "message": "cancelled: " + ", ".join(f"{j['what']} (job {j['job']})" for j in public)
+            + ("; " + "; ".join(notes) if notes else "")}
+
+
+def _stop_linked(tdir: str, job: Any) -> str:
+    """Stop the job of a linked run with the stop command of linked_runs.toml (e.g. a script that lets the job
+    sync its node scratch back first); never a plain scancel."""
+    cmd = gen.linked_cfg(tdir).get("stop")
+    if not cmd:
+        raise ValueError(f"{os.path.basename(tdir)} is a linked run without a stop command (stop = \"...\" in "
+                         f"{gen.LINKED_CFG} of the project): stop it with its own scripts")
+    full = cmd.replace("{dir}", shlex.quote(gen.linked_run(tdir) or tdir)).replace("{job}", str(job))
+    proc = subprocess.run(full, shell=True, capture_output=True, text=True, timeout=120)
+    text = (proc.stdout + proc.stderr).strip().replace("\n", "; ")
+    if proc.returncode != 0:
+        raise ValueError(f"stop command failed ({full}): {text or proc.returncode}")
+    return text or f"stop command run: {full}"
+
+
+def _scancel(jobs: List[Any]) -> None:
+    """Cancel jobs: local ones (localjobs.py) directly, SLURM ones with scancel."""
+    from infretis.tools.designer import localjobs
+
+    local = [j for j in jobs if localjobs.is_local(j)]
+    slurm = [j for j in jobs if j not in local]
+    localjobs.cancel(local)
+    if not slurm:
+        return
+    try:
+        proc = subprocess.run(["scancel"] + [str(j) for j in slurm], capture_output=True, text=True, timeout=60)
+    except FileNotFoundError as exc:
+        raise ValueError("scancel not found: is this a SLURM login node?") from exc
+    if proc.returncode != 0:
+        raise ValueError(f"scancel failed: {proc.stderr.strip() or proc.stdout.strip()}")
 
 
 def _never_starts(job: int) -> str:
     """The squeue reason of a pending job that can never start (it waits for a job that failed), else ''."""
+    from infretis.tools.designer import localjobs
+
+    if localjobs.is_local(job):
+        return localjobs.never_starts(job)
     try:
         out = subprocess.run(["squeue", "-h", "-j", str(job), "-o", "%T %r"], capture_output=True, text=True,
                              timeout=20).stdout.split()
@@ -1595,12 +1664,17 @@ def api_restart_all(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any
             md_states.append(info["id"])
             if not f["inspected"]:
                 failed.append({"what": "MD " + key, "folder": info["dir"], "job": f["job"], "reason": f["reason"] or f["state"]})
+    all_conv = gen.all_runs_converged(system, workdir)
     for spec in gen.directions(system):
         tdir = os.path.join(workdir, "transitions", spec["name"])
+        if gen.linked_run(tdir) and not gen.run_script(tdir):
+            continue
         if spec["name"] in dead_runs:
             runs.append(spec["name"])
             continue
         if not os.path.isfile(os.path.join(tdir, "restart.toml")):
+            continue
+        if gen.run_is_converged(tdir) and not all_conv:   # converged: only its own ▶ Restart continues it
             continue
         runs.append(spec["name"])
         f = gen.failure(tdir)
@@ -1633,9 +1707,7 @@ def api_restart_all(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any
         for x in failed:
             pages.mark_inspected(x["folder"])
         if dead:
-            proc = subprocess.run(["scancel"] + [str(d["job"]) for d in dead], capture_output=True, text=True, timeout=60)
-            if proc.returncode != 0:
-                raise ValueError(f"scancel failed: {proc.stderr.strip() or proc.stdout.strip()}")
+            _scancel([d["job"] for d in dead])
             for _ in range(15):   # sbatch afterwards must not see them as queued
                 if not any(gen.job_active(d["folder"]) for d in dead):
                     break
@@ -1795,7 +1867,10 @@ def api_job_script(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]
         state = next(x for x in system["states"] if x["id"] == body["state"])
         folder, name = gen.md_dir(workdir, state), "md.sh"
     else:
-        folder, name = os.path.join(workdir, "transitions", body["run"]), "run.sh"
+        folder = os.path.join(workdir, "transitions", body["run"])
+        name = gen.run_script(folder)
+        if not name:
+            gen.refuse_linked(folder, "edit the job script of")
     with SUBMIT_LOCK:
         changed = pages.set_job_header(folder, name, body["header"])
     return {"changed": changed, "script": pages.job_script(folder, name)}
@@ -1830,7 +1905,7 @@ def api_md_file(body: Dict[str, Any], default_workdir: str) -> Dict[str, Any]:
         dst = os.path.join(mdir, os.path.basename(body["name"]))
         with open(dst, "w", encoding="utf-8") as fh:
             fh.write(body["content"])
-    # a trajectory put there by hand replaces the designer's MD
+    # a trajectory put there by hand replaces InfRETISsimo's MD
     fjson = os.path.join(mdir, "md_frames.json")
     if os.path.isfile(fjson):
         os.remove(fjson)
@@ -2268,6 +2343,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if self.path == "/api/detect":
                 self._json(200, api_detect(body))
+            elif self.path == "/api/custom_op":
+                self._json(200, api_custom_op(body))
             elif self.path == "/api/auto":
                 self._json(200, api_auto(body["system"]))
             elif self.path == "/api/system":
@@ -2321,6 +2398,10 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_retis_page(body, self.workdir, progress), "retis_page")})
                 else:
                     self._json(HTTPStatus.OK, workers.run(SRV, "api_retis_page", body, self.workdir))
+            elif self.path == "/api/job_mode":
+                from infretis.tools.designer import localjobs
+
+                self._json(HTTPStatus.OK, {"jobs": "local" if localjobs.use_local() else "slurm", "cores": os.cpu_count()})
             elif self.path == "/api/cv_status":
                 self._json(HTTPStatus.OK, api_cv_status(body, self.workdir))
             elif self.path == "/api/cv_check":
@@ -2464,7 +2545,7 @@ def _host() -> str:
 
 
 def _alive(pid: int) -> bool:
-    """True if pid is a running designer server (a reused pid of another program does not count)."""
+    """True if pid is a running InfRETISsimo server (a reused pid of another program does not count)."""
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
             cmd = fh.read().replace(b"\0", b" ").decode(errors="replace")
@@ -2506,16 +2587,125 @@ def _all_states() -> List[Dict[str, Any]]:
     return out
 
 
+def _write_state(port: int, state: Dict[str, Any]) -> None:
+    """Write the state file whole or not at all (temp file, then rename): it is read from several machines."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = f"{_state_file(port)}.{_host()}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    os.replace(tmp, _state_file(port))
+
+
+SLURM_LIVE = ("PENDING", "CONFIGURING", "RUNNING", "COMPLETING", "SUSPENDED", "REQUEUED", "RESIZING")
+
+
+def _job_info(jobid: Any) -> Optional[Tuple[str, str, str]]:
+    """(state, node, reason) of a SLURM job; state '' once squeue no longer lists it; None if squeue does not answer."""
+    try:
+        out = subprocess.run(["squeue", "-h", "-j", str(jobid), "-o", "%T|%N|%r"], capture_output=True, text=True,
+                             timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        # an id squeue no longer knows is an error ("Invalid job id"); anything else: cannot tell
+        return ("", "", "") if "invalid job id" in (out.stderr or "").lower() else None
+    line = (out.stdout or "").strip().splitlines()
+    if not line:
+        return ("", "", "")
+    state, node, reason = (line[0].split("|") + ["", ""])[:3]
+    return state.strip(), node.strip(), reason.strip()
+
+
 def _where(st: Dict[str, Any]) -> str:
-    """'running', 'gone' (stale entry) or 'elsewhere' (another machine: cannot be checked from here)."""
+    """'running', 'gone' (stale entry) or 'elsewhere' (another machine: cannot be checked from here); for a server
+    in a SLURM job (``play --slurm``, from any login node) also 'queued' and 'unknown' (squeue does not answer)."""
+    if st.get("jobid"):
+        info = _job_info(st["jobid"])
+        if info is None:
+            return "unknown"
+        state, node, _ = info
+        if state not in SLURM_LIVE:
+            return "gone"
+        if state == "PENDING" or not node:
+            return "queued"
+        st["host"] = node
+        return "running"
     if st.get("host") != _host():
         return "elsewhere"
     return "running" if _alive(int(st["pid"])) else "gone"
 
 
-def _how_to_open(port: int, host: str) -> str:
+def _how_to_open(port: int, host: str, job: bool = False) -> str:
+    if job:   # the server is on a compute node; this login node holds the end of the ssh tunnel to it
+        return (f"  open  http://localhost:{port}/   in your browser\n"
+                f"  (it runs on {host}, reached through a tunnel from {_host()}: VS Code forwards the port by itself;\n"
+                f"   otherwise first, on your own computer:  ssh -L {port}:localhost:{port} {_host()}.\n"
+                f"   connected to another login node? infretissimo play there opens the tunnel from that one)")
     return (f"  open  http://localhost:{port}/   in your browser\n"
             f"  (VS Code forwards the port by itself; otherwise first, on your own computer:  ssh -L {port}:localhost:{port} {host})")
+
+
+def _tunnel_pids(port: int) -> List[Tuple[int, str]]:
+    """(pid, command line) of this user's ssh tunnels for the port on this machine (made by _tunnel)."""
+    mark = f"127.0.0.1:{port}:localhost:{port}"
+    found = []
+    for name in os.listdir("/proc") if os.path.isdir("/proc") else []:
+        if not name.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{name}").st_uid != os.getuid():
+                continue
+            with open(f"/proc/{name}/cmdline", "rb") as fh:
+                args = fh.read().split(b"\0")
+        except OSError:
+            continue
+        cmd = " ".join(a.decode(errors="replace") for a in args if a)
+        if args and os.path.basename(args[0].decode(errors="replace")) == "ssh" and mark in cmd:
+            found.append((int(name), cmd))
+    return found
+
+
+def _close_tunnels(port: int) -> None:
+    import signal
+
+    for pid, _ in _tunnel_pids(port):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def _tunnel(port: int, node: str) -> Optional[str]:
+    """Make http://localhost:<port> of this (login) machine lead to the server on the compute node: an ssh tunnel in
+    the background (a login node lets you in on a node where you have a job). None when it is open, else why not.
+    The tunnel ends by itself with the job; one to another node (an earlier job) is closed first."""
+    for pid, cmd in _tunnel_pids(port):
+        if cmd.split()[-1] == node:
+            return None
+        _close_tunnels(port)
+        time.sleep(0.5)
+        break
+    if _port_answers(port):
+        return (f"port {port} on {_host()} is in use by another program: the tunnel needs it; "
+                f"infretissimo fine, then play --slurm with another --port")
+    log = os.path.join(STATE_DIR, f"tunnel-{port}.log")
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(f"===== tunnel {time.strftime('%Y-%m-%d %H:%M:%S')} {_host()} -> {node} =====\n")
+        fh.flush()
+        proc = subprocess.Popen(
+            ["ssh", "-N", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "ServerAliveInterval=30",
+             "-o", "ServerAliveCountMax=4", "-o", "StrictHostKeyChecking=accept-new",
+             "-L", f"127.0.0.1:{port}:localhost:{port}", node],
+            stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(80):
+        if proc.poll() is not None:
+            with open(log, encoding="utf-8", errors="replace") as fh:
+                tail = "".join(fh.readlines()[-5:])
+            return f"the ssh tunnel to {node} did not open ({log}):\n{tail}"
+        if _port_answers(port):
+            return None
+        time.sleep(0.25)
+    return f"the ssh tunnel to {node} did not open within 20 s ({log})"
 
 
 def _serve(workdir: str, port: int, host: str) -> int:
@@ -2526,10 +2716,18 @@ def _serve(workdir: str, port: int, host: str) -> int:
         request_queue_size = 64   # a page asks several things at once; the default 5 refuses connections while they run
 
     server = _Server((host, port), Handler)
-    # stop on SIGTERM ('stop') as on Ctrl+C
+    job = os.environ.get("SLURM_JOB_ID")
+    st = _read_state(port)
+    if job and st and str(st.get("jobid")) == job:   # play --slurm: tell the login nodes that it listens, and where
+        st.update(pid=os.getpid(), host=_host())
+        _write_state(port, st)
+    # stop on SIGTERM ('stop', scancel) as on Ctrl+C
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     print(f"InfRETISsimo - compose your rate network: http://{host}:{port}/  (workdir {Handler.workdir})", flush=True)
-    print(f"on a cluster: ssh -L {port}:localhost:{port} {_host()}, then open the address locally", flush=True)
+    if job:
+        print(f"in SLURM job {job} on {_host()}: on a login node, infretissimo play opens the tunnel to it", flush=True)
+    else:
+        print(f"on a cluster: ssh -L {port}:localhost:{port} {_host()}, then open the address locally", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -2545,10 +2743,13 @@ def _serve(workdir: str, port: int, host: str) -> int:
     return 0
 
 
-def _start(workdir: str, port: int, host: str) -> int:
+def _start(workdir: str, port: int, host: str, slurm: Optional[Dict[str, Any]] = None) -> int:
+    """Start the server in the background here, or (``slurm``: partition, time, cpus, mem) in a SLURM job."""
     st = _read_state(port)
     if st:
         where = _where(st)
+        if where == "running" and st.get("jobid"):
+            return _connect_job(port, st, workdir)
         if where == "running":
             print(f"already playing on {st['host']} (pid {st['pid']}, folder {st['workdir']}, since {st['started']})")
             if os.path.abspath(workdir) != st["workdir"]:
@@ -2556,6 +2757,14 @@ def _start(workdir: str, port: int, host: str) -> int:
                       "infretissimo play here (or open this folder in the page's file list)")
             print(_how_to_open(port, st["host"]))
             return 0
+        if where == "queued":
+            print(f"queued as SLURM job {st['jobid']} (folder {st['workdir']}): once it runs, infretissimo play "
+                  "opens the connection (infretissimo status: is it running?)")
+            return 0
+        if where == "unknown":
+            print(f"squeue does not answer: cannot tell whether SLURM job {st['jobid']} (port {port}) still runs; "
+                  "try again in a minute")
+            return 1
         if where == "elsewhere":
             print(f"a server on port {port} was started on {st['host']} (pid {st['pid']}, since {st['started']}); this is "
                   f"{_host()}.\n  stop it there first (ssh {st['host']}, then: infretissimo stop), or use another port (--port)")
@@ -2564,6 +2773,8 @@ def _start(workdir: str, port: int, host: str) -> int:
     if _port_answers(port):
         print(f"port {port} on {_host()} is in use by another program: choose another one with --port")
         return 1
+    if slurm is not None:
+        return _start_slurm(workdir, port, slurm)
     os.makedirs(STATE_DIR, exist_ok=True)
     log = _log_file(port)
     with open(log, "a", encoding="utf-8") as fh:
@@ -2573,8 +2784,7 @@ def _start(workdir: str, port: int, host: str) -> int:
                                 stdout=fh, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
     state = {"pid": proc.pid, "host": _host(), "port": port, "workdir": os.path.abspath(workdir),
              "started": time.strftime("%Y-%m-%d %H:%M"), "log": log}
-    with open(_state_file(port), "w", encoding="utf-8") as fh:
-        json.dump(state, fh)
+    _write_state(port, state)
     for _ in range(60):
         if proc.poll() is not None:
             os.remove(_state_file(port))
@@ -2591,17 +2801,137 @@ def _start(workdir: str, port: int, host: str) -> int:
     return 0
 
 
+SERVER_JOB = """#!/bin/bash
+#SBATCH --job-name=infretissimo-{port}
+{partition}#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task={cpus}
+#SBATCH --mem={mem}
+#SBATCH --time={time}
+#SBATCH --output={log}
+#SBATCH --open-mode=append
+# InfRETISsimo's server in a SLURM job (infretissimo play --slurm): away from the login nodes, which are restarted
+# and shared. The login node reaches it through an ssh tunnel (infretissimo play opens it).
+echo
+echo "===== start $(date '+%Y-%m-%d %H:%M:%S') on $(hostname -s) (SLURM job $SLURM_JOB_ID) ====="
+# the environment of the runs (Settings: env_line), then that of the 'play' that submitted it (a compute node does
+# not keep the library path of the login shell)
+{env}
+{exports}
+cd {workdir}
+exec {python} -m infretis.tools.designer.server serve --workdir {workdir} --port {port} --host 127.0.0.1
+"""
+
+
+def slurm_defaults(workdir: str) -> Dict[str, Any]:
+    """Partition and time of the server job: those of the runs (Settings of the project's system.json), so the
+    server lives as long as they may; partition '' = the cluster's default one."""
+    s = {"partition": "", "time": gen.DEFAULTS.get("slurm_time", "24:00:00")}
+    try:
+        with open(os.path.join(os.path.abspath(workdir), "system.json"), encoding="utf-8") as fh:
+            settings = json.load(fh).get("settings") or {}
+    except (OSError, ValueError, AttributeError):
+        settings = {}
+    s["partition"] = settings.get("slurm_partition") or ""
+    s["time"] = settings.get("slurm_time") or s["time"]
+    s["env"] = settings.get("env_line") or ""
+    return s
+
+
+def _start_slurm(workdir: str, port: int, slurm: Dict[str, Any]) -> int:
+    """play --slurm: submit the server as a SLURM job, wait (a while) until it listens, open the tunnel to it."""
+    workdir = os.path.abspath(workdir)
+    opts = {**slurm_defaults(workdir), **{k: v for k, v in slurm.items() if v not in (None, "")}}
+    if not shutil.which("sbatch"):
+        print("sbatch is not available here: play --slurm needs a SLURM cluster (play without --slurm runs it here)")
+        return 1
+    os.makedirs(STATE_DIR, exist_ok=True)
+    log = _log_file(port)
+    script = os.path.join(STATE_DIR, f"server-{port}.sbatch")
+    partition = f"#SBATCH --partition={opts['partition']}\n" if opts.get("partition") else ""
+    exports = "\n".join(f"export {k}={shlex.quote(os.environ[k])}" for k in
+                        ("PATH", "LD_LIBRARY_PATH", "PYTHONPATH", "VIRTUAL_ENV") if os.environ.get(k))
+    text = SERVER_JOB.format(port=port, partition=partition, cpus=int(opts.get("cpus") or 2),
+                             mem=opts.get("mem") or "8G", time=opts["time"], log=log, env=opts.get("env") or "",
+                             exports=exports, workdir=shlex.quote(workdir), python=shlex.quote(sys.executable))
+    with open(script + ".tmp", "w", encoding="utf-8") as fh:
+        fh.write(text)
+    os.replace(script + ".tmp", script)
+    out = subprocess.run(["sbatch", "--parsable", script], capture_output=True, text=True, cwd=workdir)
+    if out.returncode != 0:
+        print(f"sbatch refused the server job:\n{(out.stderr or out.stdout).strip()}")
+        return 1
+    jobid = out.stdout.strip().split(";")[0]
+    state = {"pid": 0, "host": "", "jobid": jobid, "port": port, "workdir": workdir,
+             "started": time.strftime("%Y-%m-%d %H:%M"), "log": log,
+             "slurm": {k: opts.get(k) for k in ("partition", "time", "cpus", "mem")}}
+    _write_state(port, state)
+    print(f"♪ submitted as SLURM job {jobid} (partition {opts.get('partition') or 'default'}, time {opts['time']})")
+    return _connect_job(port, state, workdir, wait=90)
+
+
+def _connect_job(port: int, st: Dict[str, Any], workdir: str, wait: float = 20) -> int:
+    """The server job runs (or is about to): wait until it listens, then open the tunnel from this login node."""
+    deadline = time.time() + wait
+    while True:
+        cur = _read_state(port) or {}
+        if str(cur.get("jobid")) != str(st["jobid"]):
+            print(f"SLURM job {st['jobid']} is no longer the server of port {port}; the end of {st['log']}:")
+            with open(st["log"], encoding="utf-8", errors="replace") as fh:
+                print("".join(fh.readlines()[-15:]))
+            return 1
+        where = _where(cur)
+        if where == "gone":
+            try:
+                os.remove(_state_file(port))
+            except OSError:
+                pass
+            print(f"the server job {st['jobid']} ended; the end of {st['log']}:")
+            with open(st["log"], encoding="utf-8", errors="replace") as fh:
+                print("".join(fh.readlines()[-15:]))
+            return 1
+        if where == "running" and cur.get("pid"):
+            break
+        if time.time() > deadline:
+            if where == "queued":
+                info = _job_info(st["jobid"]) or ("", "", "")
+                print(f"  still queued ({info[2] or 'waiting'}): once it runs, infretissimo play opens the connection")
+            else:
+                print(f"  SLURM job {st['jobid']} runs, its server is not listening yet: infretissimo play again in "
+                      f"a moment (infretissimo log shows how far it is)")
+            return 0
+        time.sleep(2)
+    why = _tunnel(port, cur["host"])
+    if why:
+        print(why)
+        return 1
+    print(f"♪ InfRETISsimo is playing on {cur['host']} (SLURM job {cur['jobid']}, pid {cur['pid']}, "
+          f"folder {cur['workdir']}, since {cur['started']})")
+    if os.path.abspath(workdir) != cur["workdir"]:
+        print(f"  that is not this folder ({os.path.abspath(workdir)}): to switch, infretissimo fine, then "
+              "infretissimo play --slurm here (or open this folder in the page's file list)")
+    print(_how_to_open(port, cur["host"], job=True))
+    print("  end it with:  infretissimo fine      (cancels the job; the SLURM jobs of the runs go on without it)")
+    return 0
+
+
 def _stop(port: int) -> int:
     import signal
 
     st = _read_state(port)
     if not st:
+        if _tunnel_pids(port):
+            _close_tunnels(port)
+            print(f"no server on port {port}; its leftover tunnel on {_host()} is closed")
+            return 0
         if _port_answers(port):
             print(f"port {port} answers, but not a server started with 'start' (started by hand? stop it with Ctrl+C there)")
             return 1
         print(f"no server on port {port}")
         return 0
     where = _where(st)
+    if st.get("jobid"):
+        return _stop_job(port, st, where)
     if where == "elsewhere":
         print(f"the server runs on {st['host']}, this is {_host()}: ssh {st['host']}, then: infretissimo stop")
         return 1
@@ -2624,6 +2954,35 @@ def _stop(port: int) -> int:
     return 0
 
 
+def _stop_job(port: int, st: Dict[str, Any], where: str) -> int:
+    """fine for play --slurm: scancel (SIGTERM: the server ends as on Ctrl+C), close this login node's tunnel (those
+    of other login nodes end with the job)."""
+    if where == "unknown":
+        print(f"squeue does not answer: cannot tell whether SLURM job {st['jobid']} still runs; try again in a minute")
+        return 1
+    _close_tunnels(port)
+    if where in ("running", "queued"):
+        out = subprocess.run(["scancel", str(st["jobid"])], capture_output=True, text=True)
+        if out.returncode != 0:
+            print(f"scancel {st['jobid']} failed: {(out.stderr or out.stdout).strip()}")
+            return 1
+        for _ in range(30):
+            if _where(dict(st)) == "gone":
+                break
+            time.sleep(1)
+        print(f"♪ fine. (SLURM job {st['jobid']} on {st.get('host') or 'the queue'} cancelled; "
+              "the SLURM jobs of the runs go on without it)")
+    else:
+        print("the server job had already ended")
+    cur = _read_state(port)
+    if cur and str(cur.get("jobid")) == str(st["jobid"]):
+        try:
+            os.remove(_state_file(port))
+        except OSError:
+            pass
+    return 0
+
+
 def _status(port: Optional[int]) -> int:
     states = [s for s in _all_states() if port is None or s.get("port") == port]
     if not states:
@@ -2631,10 +2990,22 @@ def _status(port: Optional[int]) -> int:
         return 0
     for st in states:
         where = _where(st)
-        text = {"running": "running", "gone": "not running anymore (stale entry, removed)",
+        job = st.get("jobid")
+        text = {"running": f"running on {st['host']}" if job else "running",
+                "gone": "not running anymore (stale entry, removed)",
+                "queued": "queued, not running yet",
+                "unknown": "cannot be checked (squeue does not answer)",
                 "elsewhere": f"started on {st['host']} (cannot be checked from {_host()})"}[where]
+        if job:
+            text += f" (SLURM job {job})"
         print(f"port {st['port']}: {text}; pid {st['pid']}, workdir {st['workdir']}, since {st['started']}, log {st['log']}")
-        if where == "running":
+        if where == "running" and job:
+            tunnel = any(c.split()[-1] == st["host"] for _, c in _tunnel_pids(int(st["port"])))
+            if tunnel:
+                print(_how_to_open(int(st["port"]), st["host"], job=True))
+            else:
+                print(f"  no tunnel to it from {_host()} yet: infretissimo play --port {st['port']} opens one")
+        elif where == "running":
             print(_how_to_open(int(st["port"]), st["host"]))
         if where == "gone":
             try:
@@ -2656,18 +3027,29 @@ def main(argv=None) -> int:
     parser.add_argument("--workdir", default=".", help="where system.json and the runs live (default: cwd)")
     parser.add_argument("--port", type=int, default=int(os.environ.get("INFRETISSIMO_PORT", DEFAULT_PORT)))
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--slurm", action="store_true",
+                        help="play / encore: run the server in a SLURM job on a compute node instead of here (login "
+                             "nodes are restarted and shared); this login node reaches it through an ssh tunnel")
+    parser.add_argument("--partition", default="", help="with --slurm: partition (default: that of the runs, Settings)")
+    parser.add_argument("--time", default="", help="with --slurm: time limit (default: that of the runs, Settings)")
+    parser.add_argument("--cpus", type=int, default=2, help="with --slurm: cores, also for its own jobs (default 2)")
+    parser.add_argument("--mem", default="8G", help="with --slurm: memory (default 8G)")
     args = parser.parse_args(argv)
+    slurm = ({"partition": args.partition, "time": args.time, "cpus": args.cpus, "mem": args.mem}
+             if args.slurm else None)
     if cmd in (None, "serve"):
         return _serve(args.workdir, args.port, args.host)
     if cmd == "start":
-        return _start(args.workdir, args.port, args.host)
+        return _start(args.workdir, args.port, args.host, slurm)
     if cmd == "stop":
         return _stop(args.port)
     if cmd == "restart":
         st = _read_state(args.port)
         workdir = st["workdir"] if st and args.workdir == "." else args.workdir
+        if slurm is None and st and st.get("jobid"):   # encore of a server job: again as a job, as it was
+            slurm = dict(st.get("slurm") or {})
         rc = _stop(args.port)
-        return rc or _start(workdir, args.port, args.host)
+        return rc or _start(workdir, args.port, args.host, slurm)
     if cmd == "status":
         return _status(None)
     if cmd == "log":

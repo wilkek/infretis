@@ -1,4 +1,4 @@
-"""The inspection pages of the designer: the MD of a state and a RETIS run.
+"""The inspection pages of InfRETISsimo: the MD of a state and a RETIS run.
 
 MD page: the temperature along the MD (as the engine reported it, or for a
 LAMMPS dump without it the translational kinetic temperature from the
@@ -83,6 +83,7 @@ def set_run_lambda(tdir: str, lambda_b: Any = None, interface_cap: Any = None) -
     (the paths of a round all have the same λ_B). Not in the production run: it has one λ_B and cap.
     ``lambda_b`` None: unchanged; ``interface_cap`` "auto", "none", a number or None (unchanged).
     """
+    gen.refuse_linked(tdir, "set λ_B / λ cap of")
     import time
 
     import tomli_w
@@ -166,7 +167,7 @@ def set_job_header(folder: str, name: str, header: str) -> List[str]:
     """Replace the #SBATCH lines of a folder's job script (the SLURM input box); returns the changed lines.
 
     Only while no job of the folder is queued or running (a running job keeps the script it started with).
-    Every line must be an #SBATCH option, and --output=slurm-%j.log stays (the designer finds the job's log
+    Every line must be an #SBATCH option, and --output=slurm-%j.log stays (InfRETISsimo finds the job's log
     and state through it). Noted in adjustments.log.
     """
     import time
@@ -181,7 +182,7 @@ def set_job_header(folder: str, name: str, header: str) -> List[str]:
     if bad:
         raise ValueError("only #SBATCH option lines, e.g. '#SBATCH --mem=32G'; not: " + "; ".join(bad))
     if not any(re.fullmatch(r"#SBATCH\s+--output=slurm-%j\.log", ln) for ln in new):
-        raise ValueError("keep '#SBATCH --output=slurm-%j.log': the designer reads the job's log and state from it")
+        raise ValueError("keep '#SBATCH --output=slurm-%j.log': InfRETISsimo reads the job's log and state from it")
     with open(path, encoding="utf-8") as fh:
         lines = fh.read().splitlines()
     old = [ln for ln in lines if ln.startswith("#SBATCH")]
@@ -634,7 +635,8 @@ def retis_page(system: Dict[str, Any], tdir: str, compute: bool = False, fe2d: O
         with open(cache, encoding="utf-8") as fh:
             res = json.load(fh)
         res["stale"] = res.get("signature") != sig
-    if (res is None or res.get("stale")) and compute:
+    # a cached failure is tried again (it may come from older code or a file that was missing for a moment)
+    if (res is None or res.get("stale") or res.get("status") != "ok") and compute:
         old2d = (res or {}).get("fe2d") or {}
         res = run_wham(system, tdir)
         res["signature"] = sig
@@ -670,7 +672,7 @@ def retis_page(system: Dict[str, Any], tdir: str, compute: bool = False, fe2d: O
     except Exception as exc:  # pylint: disable=broad-except
         res["diagnosis"] = {"error": str(exc), "ensembles": {}, "hints": []}
     res["log"], res["log_tail"] = log_tail(tdir)
-    res["script"] = job_script(tdir, "run.sh")
+    res["script"] = job_script(tdir, gen.run_script(tdir) or "run.sh")
     res["failure"] = gen.failure(tdir)
     res["outcome"] = gen.run_outcome(tdir)
     try:
@@ -713,6 +715,77 @@ def _wham_work(tdir: str, toml: str, data: str, work: str) -> Tuple[Dict[str, An
     return cfg, _rows(os.path.join(work, "all.txt"))
 
 
+MD_OVERLAY_DF = 1.0      # k_BT: the MD curve is drawn when RETIS and MD differ by more than this ...
+MD_OVERLAY_MIN_COUNT = 50   # ... in bins with at least this many MD frames
+
+
+def md_overlay(tdir: str, fe: List[List[Optional[float]]], lam_a: float) -> Optional[Dict[str, Any]]:
+    """F(λ) from the MD of the run's start state on the grid of the RETIS free energy, shifted onto it, when the
+    two disagree (more than MD_OVERLAY_DF somewhere both have data, or the RETIS minimum lies above λ_A while
+    the MD one lies below); None when they agree or there is no MD column for this run."""
+    from infretis.tools.designer import md_lambdas as ML
+    from infretis.tools.designer.place_interfaces import skip_of
+
+    pts = [(x, f) for x, f in fe if f is not None]
+    if len(pts) < 5:
+        return None
+    with open(os.path.join(tdir, "infretis.toml"), "rb") as fh:
+        cfg = tomli.load(fh)
+    rel = ((cfg.get("designer") or {}).get("md") or {}).get("a")
+    if not rel:
+        return None
+    mdir = os.path.normpath(os.path.join(tdir, rel))
+    meta, _arrays = ML.load(mdir)
+    col = ML.column(mdir, tdir, int(meta.get("n") or 0), cfg) if meta else None
+    if col is None or len(col) < 100:
+        return None
+    col = np.asarray(col, dtype=float)
+    col = col[int(skip_of(mdir) * len(col)):]
+    xs = np.array([x for x, _ in fe], dtype=float)
+    dx = float(np.median(np.diff(xs)))
+    edges = np.concatenate([xs - dx / 2, xs[-1:] + dx / 2])
+    cnt, _ = np.histogram(col, bins=edges)
+    fr = np.array([np.nan if f is None else f for _, f in fe], dtype=float)
+    fmd = np.full_like(fr, np.nan)
+    ok = cnt > 0
+    fmd[ok] = -np.log(cnt[ok] / cnt.max())
+    both = (cnt >= MD_OVERLAY_MIN_COUNT) & np.isfinite(fr)
+    if both.sum() < 6:      # an MD that sits on one value of λ (a flat order parameter in the state): no curve to compare
+        return None
+    w = cnt[both].astype(float)
+    shift = float(np.sum(w * (fr[both] - fmd[both])) / np.sum(w))     # MD onto RETIS where both have data
+    fmd += shift
+    diff = float(np.max(np.abs(fr[both] - fmd[both])))
+    x_r, x_m = float(xs[np.nanargmin(fr)]), float(xs[np.nanargmin(np.where(ok, fmd, np.nan))])
+    reasons = []
+    if diff > MD_OVERLAY_DF:
+        reasons.append(f"RETIS and the MD of the start state differ by up to {diff:.1f} k_BT where both have data")
+    if x_r > lam_a + dx and x_m < lam_a:
+        reasons.append(f"the RETIS minimum lies above λ_A (at {x_r:.3g}), the MD one below it (at {x_m:.3g})")
+    if not reasons:
+        return None
+    # independent samples of the MD: its length over twice the correlation time (first lag, on a grid of
+    # 1, 1.5, 2, 3, 4, 6, ... frames, where the autocorrelation drops below 1/e)
+    c = col - col.mean()
+    var = float(np.dot(c, c))
+    tau, lag = float(len(c)), 1.0
+    while var > 0 and lag < len(c) / 2:
+        k = int(lag)
+        if float(np.dot(c[:-k], c[k:])) / var < np.exp(-1):
+            tau = float(k)
+            break
+        lag *= 1.5 if int(lag * 1.5) > k else 2
+    n_ind = len(c) / max(1.0, 2 * tau)
+    if n_ind < 50:
+        trust = (f"the MD has only ~{n_ind:.0f} independent samples ({len(c)} frames, correlation ~{tau:.0f} frames): "
+                 "neither curve is settled; a longer MD or more paths will tell")
+    else:
+        trust = (f"the MD has ~{n_ind:.0f} independent samples: near and below λ_A trust the MD; the RETIS curve "
+                 "there comes from the [0⁻]/[0⁺] paths, which are not converged yet")
+    return {"pts": [[float(x), float(f)] for x, f, k in zip(xs, fmd, cnt) if np.isfinite(f) and k >= 5],
+            "reason": "; ".join(reasons), "trust": trust, "md": os.path.basename(mdir), "frames": int(len(col))}
+
+
 def _combo_work(tdir: str, combo: Dict[str, Any], work: str) -> Tuple[Dict[str, Any], int]:
     """all.toml / all.txt in a scratch folder: the setup rounds combined (inftools combine_data, as infinit)."""
     import contextlib
@@ -735,7 +808,7 @@ def _combo_work(tdir: str, combo: Dict[str, Any], work: str) -> Tuple[Dict[str, 
 FE2D_MAX_REL_ERR = 0.2     # the 2D free energy is computed by itself once the rate is this well converged ...
 FE2D_MIN_REACTIVE = 10     # ... from at least this many reactive paths (the button computes it at any time)
 
-# columns of order.txt (0 = step) written by the designer's order parameters
+# columns of order.txt (0 = step) written by InfRETISsimo's order parameters
 ORDER_COLUMNS = {
     "BlockOpening": ["λ", "open pairs of the block", "segment distance (SU)", "open pairs of the other block",
                      "z of segment 1 (SU)", "max backbone bond", "min backbone bond", "min excluded volume",
@@ -824,6 +897,9 @@ def run_fe2d(tdir: str, ycol: Optional[int] = None) -> Dict[str, Any]:
     cols = order_columns(tdir, cfg0)
     if not cols:
         return {"status": "the order parameter writes no second column: nothing to plot against λ", "columns": []}
+    if gen.archived_orders(tdir):
+        return {"status": "the order.txt files of retired paths are archived (load/paths_archive*.txt.gz): "
+                          "no free energy from load/", "columns": cols}
     if not ycol or int(ycol) not in [c["col"] for c in cols]:
         ycol = default_ycol(cfg0, cols)
     ycol = int(ycol)
@@ -969,8 +1045,9 @@ def adjust_run(tdir: str, steps_per_iter: Optional[List[int]] = None, maxlength:
 
     import tomli_w
 
+    # also a linked run: a stopped job takes infretis.toml / restart.toml over when it is started again
     if gen.job_active(tdir):
-        raise ValueError("the run has a queued or running job: stop it first (scancel), then adjust")
+        raise ValueError("the run has a queued or running job: Stop it first, then adjust")
     files = [f for f in ("infretis.toml", "restart.toml") if os.path.isfile(os.path.join(tdir, f))]
     cfgs = {}
     for f in files:
@@ -1000,19 +1077,24 @@ def adjust_run(tdir: str, steps_per_iter: Optional[List[int]] = None, maxlength:
                     c.setdefault("designer", {})["production_steps"] = new[-1]
     if maxlength is not None:
         maxlength = int(maxlength)
-        old = int(main["simulation"]["tis_set"].get("maxlength", 0) or 0)
+        old = int(((main.get("simulation") or {}).get("tis_set") or {}).get("maxlength", 0) or 0)
         if maxlength < 10:
             raise ValueError("maxlength must be at least 10")
         if maxlength != old:
             for c in cfgs.values():
-                c["simulation"]["tis_set"]["maxlength"] = maxlength
+                c.setdefault("simulation", {}).setdefault("tis_set", {})["maxlength"] = maxlength
             changes.append(f"maxlength {old} -> {maxlength}")
     if changes:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
         for f, c in cfgs.items():
-            with open(os.path.join(tdir, f), "wb") as fh:
+            path = os.path.join(tdir, f)
+            shutil.copy2(path, f"{path}.before_adjust_{stamp}")   # the old file stays (restart.toml is the run's state)
+            with open(path + ".tmp", "wb") as fh:
                 tomli_w.dump(c, fh)
+            os.replace(path + ".tmp", path)                         # never a half-written toml
         with open(os.path.join(tdir, "adjustments.log"), "a", encoding="utf-8") as fh:
-            fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  " + "; ".join(changes) + "\n")
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  " + "; ".join(changes)
+                     + f" (old files: *.toml.before_adjust_{stamp})\n")
     return changes
 
 
@@ -1021,6 +1103,7 @@ def run_anew(workdir: str, run: str) -> str:
     import time
 
     tdir = os.path.join(workdir, "transitions", run)
+    gen.refuse_linked(tdir, "start anew")
     if not os.path.isdir(tdir):
         raise ValueError(f"{run} has no folder (already moved aside or never generated): press Generate to write it anew")
     if gen.job_active(tdir):
@@ -1035,20 +1118,28 @@ def run_wham(system: Dict[str, Any], tdir: str) -> Dict[str, Any]:
     """inft wham on the round wham_input picks; the results reduced to plain lists."""
     if not os.path.isdir(os.path.join(tdir, "load")):
         return {"status": "the run has not started"}
-    picked = wham_input(tdir)
-    if not picked:
+    tdir = os.path.abspath(tdir)   # inft wham runs in a scratch folder: load_dir must not be relative
+    combo = setup_combination(tdir)
+    picked = None if combo else wham_input(tdir)
+    if not combo and not picked:
         return {"status": "too few paths for WHAM yet"}
-    toml, data, what = picked
     work = tempfile.mkdtemp(prefix="designer_wham_")
     try:
-        cfg, n = _wham_work(tdir, toml, data, work)
+        if combo:   # setup: every round so far (combo files of infinit + the running round)
+            what = combo["what"]
+            cfg, n = _combo_work(tdir, combo, work)
+        else:       # production (or a single round): that round alone
+            toml, data, what = picked
+            cfg, n = _wham_work(tdir, toml, data, work)
         intf = [float(x) for x in cfg["simulation"]["interfaces"]]
         lam_b = intf[-1]
         maxop = [float(ln.split()[2]) for ln in open(os.path.join(work, "all.txt"), encoding="utf-8")
                  if ln.strip() and not ln.startswith("#")]
         span = intf[-1] - intf[0]
-        fe = ["-fener", "-xcol", "1", "-nbx", "120", "-minx", f"{intf[0] - 0.3 * span:.6g}", "-maxx", f"{intf[-1] + 0.05 * span:.6g}"]
-        proc = subprocess.run(["inft", "wham", "-toml", "all.toml", "-data", "all.txt", "-nskip", str(n // 10),
+        archived = gen.archived_orders(tdir)   # retired paths' order.txt archived: rate yes, free energy no
+        fe = [] if archived else ["-fener", "-xcol", "1", "-nbx", "120", "-minx", f"{intf[0] - 0.3 * span:.6g}",
+                                  "-maxx", f"{intf[-1] + 0.05 * span:.6g}"]
+        proc = subprocess.run(["inft", "wham", "-toml", "all.toml", "-data", "all.txt", "-nskip", str(0 if combo else n // 10),
                                "-folder", "wham"] + fe, cwd=work, capture_output=True, text=True, timeout=1800)
         w = os.path.join(work, "wham")
         if proc.returncode != 0 or not os.path.isfile(os.path.join(w, "runav_rate.txt")):
@@ -1064,6 +1155,9 @@ def run_wham(system: Dict[str, Any], tdir: str) -> Dict[str, Any]:
                         "flux": (_err_avg(os.path.join(w, "errFLUX.txt")) + [None, None])[1],
                         "pcross": (_err_avg(os.path.join(w, "errPtot.txt")) + [None, None])[1]},
         }
+        if archived:
+            out["free_energy_note"] = ("no free energy: the order.txt files of retired paths are archived "
+                                       "(load/paths_archive*.txt.gz), not in load/")
         # conditional free energy along lambda (k_B T), from the reweighted path ensemble
         try:
             xs = np.loadtxt(os.path.join(w, "histo_xval.txt"))
@@ -1071,6 +1165,12 @@ def run_wham(system: Dict[str, Any], tdir: str) -> Dict[str, Any]:
             out["free_energy"] = [[float(x), float(f) if np.isfinite(f) else None] for x, f in zip(xs, fs)]
         except (OSError, ValueError):
             out["free_energy"] = []
+        try:   # the MD of the start state, drawn into the plot only where the two disagree (ROADMAP 2d)
+            ov = md_overlay(tdir, out["free_energy"], intf[0])
+            if ov:
+                out["md_overlay"] = ov
+        except Exception:  # pylint: disable=broad-except
+            pass
         last = lambda a: float(a[-1, 2]) if a.size and a.shape[1] > 2 else None  # noqa: E731
         out["summary"] = {"rate": last(rate), "flux": last(flux),
                           "pcross_b": float(pc[-1, 1]) if pc.size else None}
@@ -1093,6 +1193,7 @@ def run_wham(system: Dict[str, Any], tdir: str) -> Dict[str, Any]:
 # ----------------------------------------------------------------------------- Regenerate (apply updated settings)
 # settings applied to a started run in place, as (designer setting, toml path)
 INPLACE_TOML = [("zero_momentum", ("simulation", "tis_set", "zero_momentum")),
+                ("worker_dir", ("runner", "worker_dir")),
                 ("n_jumps", ("simulation", "tis_set", "n_jumps")),
                 ("interface_cap", ("simulation", "tis_set", "interface_cap")),
                 ("auto_cap", ("infinit", "auto_cap")),
@@ -1100,7 +1201,7 @@ INPLACE_TOML = [("zero_momentum", ("simulation", "tis_set", "zero_momentum")),
                 ("extra_rounds", ("infinit", "extra_rounds")),
                 ("converged_tol", ("infinit", "converged_tol")),
                 ("pL", ("infinit", "pL")), ("skip", ("infinit", "skip")),
-                ("chunk_size", ("output", "chunk_size")),
+                ("chunk_mib", ("output", "chunk_size")),   # bytes in the toml
                 ("delete_old", ("output", "delete_old")),  # setting keep_frames
                 ("stop_when_converged", ("designer", "stop_when_converged")),
                 ("converge_every", ("designer", "converge_every")), ("converge_tol", ("designer", "converge_tol")),
@@ -1169,6 +1270,9 @@ def _regen_run_plan(system: Dict[str, Any], spec: Dict[str, Any], tdir: str, mod
     if not spec.get("op"):
         item["action"] = "no order parameter: detect one first"
         return item
+    if gen.linked_run(tdir):
+        item["action"] = f"linked run ({gen.linked_run(tdir)}): never regenerated by InfRETISsimo"
+        return item
     active = gen.job_active(tdir) if os.path.isdir(tdir) else None
     if active:
         item["action"] = f"job {active['job']} queued or running: stop it first"
@@ -1224,7 +1328,10 @@ def _regen_run_plan(system: Dict[str, Any], spec: Dict[str, Any], tdir: str, mod
             b = None        # switched to automatic: infinit sets it at the next round
         if a != b:
             item["_toml"][path] = b
-            item["changes"].append(f"{key} {a} -> {b}")
+            if key == "chunk_mib":
+                item["changes"].append(f"packed chunk size {gen.mib_of(a) if a else a} MiB -> {gen.mib_of(b)} MiB")
+            else:
+                item["changes"].append(f"{key} {a} -> {b}")
     # the CVs of the CV library: extra order-data columns, λ and the interfaces stay; the paths from the next
     # path number on carry the new set
     from infretis.tools.designer import cvs as cvlib
@@ -1278,6 +1385,12 @@ def _regen_run_plan(system: Dict[str, Any], spec: Dict[str, Any], tdir: str, mod
     item["ok"] = bool(item["changes"])
     item["action"] = ("apply, keeping its paths and progress: " + "; ".join(item["changes"])) if item["ok"] \
         else "settings already applied: nothing to change"
+    # a failed last job does not have to be inspected first: applying the settings counts as its inspection (Run
+    # RETIS / Restart take the run again), also when the settings are already the current ones
+    fail = gen.failure(tdir)
+    if fail and not fail["inspected"]:
+        item["ok"] = True
+        item["action"] += f"; the failed job {fail['job']} ({fail['reason'] or fail['state']}) counts as inspected"
     item["note"] = KEPT_IN_PLACE + ("; " + item["cv_note"] if item.get("cv_note") else "")
     return item
 

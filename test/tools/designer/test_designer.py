@@ -438,7 +438,7 @@ chunk_size = 12345
     assert e["class"] == "lammps" and e["settings"]["library"] == "library" and e["settings"]["frozen"] == "57"
     assert e["settings"]["atom_style"] == "oxdna" and e["settings"]["lmp"] == "lmp_serial" and e["settings"]["subcycles"] == 250
     assert r["settings"] == {"workers": 3, "steps": 777, "seed": 5, "maxlength": 4321, "zero_momentum": True, "n_jumps": 2,
-                             "interface_cap": 9.0, "pL": 0.3, "skip": 0.05, "steps_per_iter": [40, 160], "chunk_size": 12345}
+                             "interface_cap": 9.0, "pL": 0.3, "skip": 0.05, "steps_per_iter": [40, 160], "chunk_mib": 12345 / (1 << 20)}
     assert "orderparameter" not in r["base"] and "interfaces" not in r["base"]["simulation"] and "wmdrun" not in r["base"]["runner"]
     assert r["base"]["engine"]["some_other_key"] == "kept" and r["base"]["infinit"]["nskip"] == 7
     assert any("some_other_key" in n for n in r["notes"]) and any("orderparameter" in n for n in r["notes"])
@@ -1016,8 +1016,7 @@ def test_stop_and_restart_one_run(tmp_path, monkeypatch):
     monkeypatch.setattr(S.subprocess, "run", lambda args, **kw: (cancelled.append(args) or Done()))
     r = S.api_stop_run({"system": s, "run": "bound_to_free"}, str(tmp_path))
     assert r["job"] == 5 and cancelled == [["scancel", "5"]]
-    with pytest.raises(ValueError):
-        S.api_stop_run({"system": s, "run": "free_to_bound"}, str(tmp_path))
+    assert "already stopped" in S.api_stop_run({"system": s, "run": "free_to_bound"}, str(tmp_path))["message"]
     # running: restart refuses; stopped: only this run goes out
     assert S.api_restart_run({"system": s, "run": "bound_to_free", "dry": True}, str(tmp_path))["new"] == 0
     active.clear()
@@ -1106,6 +1105,17 @@ def test_regenerate(tmp_path, monkeypatch):
     assert "--mem=16G" in sh and f'cd "{run}"' in sh and "designer_regen_" not in sh and "--job-name=bound_to_free" in sh
     assert (run / "load" / "keep.txt").exists() and sorted(os.listdir(run.parent)) == ["bound_to_free", "free_to_bound"]
     assert P.regenerate(s, str(tmp_path), "settings", dry=True)["items"][0]["ok"] is False   # applied: nothing left
+    # a failed last job need not be inspected first: applying the settings counts as its inspection, also with
+    # nothing left to change (the run.sh / toml stay as they are)
+    (run / "slurm-77.log").write_text("x\n")
+    monkeypatch.setattr(G, "slurm_info", lambda folder: {"job": "77", "state": "OUT_OF_MEMORY", "note": "oom"})
+    before = (run / "run.sh").read_text(), (run / "adjustments.log").read_text()
+    it = P.regenerate(s, str(tmp_path), "settings", dry=True)["items"][0]
+    assert it["ok"] and "nothing to change" in it["action"] and "job 77" in it["action"]
+    done = P.regenerate(s, str(tmp_path), "settings", names=["bound_to_free"], dry=False)["items"][0]
+    assert "77 marked as inspected" in done["done"] and G.failure(str(run))["inspected"]
+    assert ((run / "run.sh").read_text(), (run / "adjustments.log").read_text()) == before
+    assert P.regenerate(s, str(tmp_path), "settings", dry=True)["items"][0]["ok"] is False   # inspected now
     # from scratch: the old folder goes aside
     P.regenerate(s, str(tmp_path), "anew", names=["bound_to_free"], dry=False)
     assert not (run / "load").exists() and os.listdir(tmp_path / "transitions_failed")
@@ -1454,6 +1464,293 @@ def test_lambda_b_settings_and_edits_by_hand(tmp_path):
     assert g == sorted(g) and g[0] > 5.2 and g[-1] <= 6.0 + 1e-9
 
 
+def test_slurm_resources_cpus_gpus_omp_extra(tmp_path):
+    """Threads per worker (OMP), CPU cores, GPUs and the advanced options file reach run.sh and md.sh."""
+    r = G.slurm_resources({}, 8)
+    assert (r["cpus"], r["threads"], r["extra_header"], r["extra_setup"]) == (8, 1, "", "")
+    assert G.slurm_resources({"omp_threads": "4"}, 8)["cpus"] == 32
+    assert G.slurm_resources({"slurm_cpus": 32}, 8)["threads"] == 4
+    assert G.slurm_resources({"slurm_cpus": 4}, 8)["cpus"] == 8          # at least one core per worker
+    assert G.slurm_resources({"slurm_cpus": 16, "omp_threads": 1}, 8)["threads"] == 1
+    extra = "#!/bin/bash\n#SBATCH --gres=gpu:a100:2\n#SBATCH --account=abc\n\nmodule load cuda\nnvidia-cuda-mps-control -d\n"
+    s = system(workdir=str(tmp_path))
+    s["settings"].update({"omp_threads": 2, "slurm_gpus": 1, "slurm_extra": extra})
+    G.generate(s, str(tmp_path))
+    run = (tmp_path / "transitions" / "bound_to_free" / "run.sh").read_text()
+    md = (tmp_path / "md" / "bound" / "md.sh").read_text()
+    w = int(s["settings"].get("workers") or G.DEFAULTS["workers"])
+    for sh, cpus in ((run, 2 * w), (md, 2)):
+        head = sh.split("\n\n")[0]
+        assert f"#SBATCH --cpus-per-task={cpus}" in head and "export OMP_NUM_THREADS=2" in sh
+        # the file's #SBATCH lines come after the designer's own (they win), its other lines before the run
+        assert head.index("#SBATCH --gres=gpu:1") < head.index("#SBATCH --gres=gpu:a100:2") and "#SBATCH --account=abc" in head
+        assert sh.index("nvidia-cuda-mps-control -d") < sh.index("export OMP_NUM_THREADS") and sh.count("#!/bin/bash") == 1
+
+
+def test_slurm_mem_without_unit_is_gb(tmp_path):
+    """'64' in Settings must not become --mem=64 (SLURM: 64 MB; all jobs died at start)."""
+    assert [G.slurm_mem(x) for x in ("64", 64, " 32g ", "4000M", "2GB", "1T")] == ["64G", "64G", "32G", "4000M", "2G", "1T"]
+    import pytest
+    with pytest.raises(ValueError):
+        G.slurm_mem("lots")
+    s = system(workdir=str(tmp_path))
+    s["settings"]["slurm_mem"] = "64"
+    G.generate(s, str(tmp_path))
+    assert "#SBATCH --mem=64G\n" in (tmp_path / "transitions" / "bound_to_free" / "run.sh").read_text()
+    assert "#SBATCH --mem=64G\n" in (tmp_path / "md" / "bound" / "md.sh").read_text()
+
+
+def test_linked_run_is_followed_never_changed(tmp_path):
+    """A run folder that is a symlink (e.g. a production run with its own scripts on the project space) is shown
+    and analysed, but Generate, Regenerate, Run RETIS, Stop, Adjust, λ edits and Start anew leave it alone."""
+    from infretis.tools.designer import pages
+
+    ext = tmp_path / "production_run"
+    (ext / "load" / "0").mkdir(parents=True)
+    (ext / "infretis.toml").write_text('[simulation]\ninterfaces = [0.1, 0.5]\n[engine]\nclass = "turtlemd"\n'
+                                       '[infinit]\nsteps_per_iter = [10, 20, 1000]\ncstep = 1\n')
+    (ext / "restart.toml").write_text('[simulation]\ninterfaces = [0.1, 0.5]\n')
+    before = sorted(p.name for p in ext.rglob("*"))
+    wd = tmp_path / "project"
+    s = system(workdir=str(wd), both=False)
+    (wd / "transitions").mkdir(parents=True)
+    tdir = wd / "transitions" / "bound_to_free"
+    os.symlink(ext, tdir)
+    made = G.generate(s, str(wd))
+    assert any("linked run" in m for m in made)
+    assert G.linked_run(str(tdir)) == os.path.realpath(ext)
+    st = G.status(s, str(wd))["bound_to_free"]
+    assert st["linked"] == os.path.realpath(ext) and st["started"]
+    assert "linked run" in S._submit({"system": s, "runs": ["bound_to_free"]}, str(wd))["bound_to_free"]
+    plan = pages.regenerate(s, str(wd), "settings", dry=True)
+    item = next(x for x in plan["items"] if x["name"] == "bound_to_free")
+    assert not item["ok"] and "linked run" in item["action"]
+    for call in (lambda: pages.set_run_lambda(str(tdir), 0.4), lambda: pages.run_anew(str(wd), "bound_to_free")):
+        with pytest.raises(ValueError, match="linked run"):
+            call()
+    assert S.api_restart_all({"system": s, "dry": True}, str(wd))["submit"].get("bound_to_free") is None
+    with pytest.raises(ValueError, match="linked run"):   # no start script set: no SLURM box either
+        S.api_job_script({"system": s, "run": "bound_to_free", "header": "#SBATCH --output=slurm-%j.log"}, str(wd))
+    assert sorted(p.name for p in ext.rglob("*")) == before   # nothing written into the linked run
+    # a stopped linked run can be adjusted (its job reads the tomls when it starts); the old files stay
+    assert pages.adjust_run(str(tdir), None, 200000) == ["maxlength 0 -> 200000"]
+    import tomli
+    assert tomli.load(open(ext / "restart.toml", "rb"))["simulation"]["tis_set"]["maxlength"] == 200000
+    assert len(list(ext.glob("restart.toml.before_adjust_*"))) == 1 and (ext / "adjustments.log").is_file()
+    assert "already stopped" in S.api_stop_run({"system": s, "run": "bound_to_free"}, str(wd))["message"]
+    assert os.path.islink(tdir)
+    # with linked_runs.toml the run is restarted with its own job script and stopped with its own stop command
+    (ext / "go.sh").write_text("#!/bin/bash\n#SBATCH --output=slurm-%j.log\n#SBATCH --mem=32G\necho run\n")
+    (wd / "linked_runs.toml").write_text('start = "go.sh"\nstop = "echo stopping {job} in {dir}"\n')
+    assert G.run_script(str(tdir)) == "go.sh"
+    msg = S._submit({"system": s, "runs": ["bound_to_free"], "dry": True}, str(wd))
+    assert "will be submitted" in msg["bound_to_free"] and "MD" not in msg   # no state MD for a linked run
+    assert "bound_to_free" in S.api_restart_all({"system": s, "dry": True}, str(wd))["submit"]
+    assert S._stop_linked(str(tdir), 42) == f"stopping 42 in {os.path.realpath(ext)}"
+    S.api_job_script({"system": s, "run": "bound_to_free",
+                      "header": "#SBATCH --output=slurm-%j.log\n#SBATCH --mem=64G"}, str(wd))
+    assert "--mem=64G" in (ext / "go.sh").read_text() and "echo run" in (ext / "go.sh").read_text()
+    (wd / "linked_runs.toml").write_text('start = "go.sh"\n[runs.bound_to_free]\nstop = "echo own"\n')
+    assert G.linked_cfg(str(tdir)) == {"start": "go.sh", "stop": "echo own"}
+    # classic storage with archived order files: rate yes, free energy no
+    assert not G.archived_orders(str(tdir))
+    (ext / "load" / "paths_archive.txt.gz").write_bytes(b"")
+    assert G.archived_orders(str(tdir))
+
+
+def test_analysis_converged_rule(tmp_path):
+    """A run counts as converged from its last analysis: production round, block error < 50 %, running rate within
+    30 % of the final value over the last 20 % of the paths, >= 100 reactive paths."""
+    (tmp_path / "load").mkdir()
+    (tmp_path / "infretis.toml").write_text("[infinit]\nsteps_per_iter = [10, 20, 1000]\ncstep = 2\n")
+    def put(rel, tail_y, reactive=150):
+        pts = [[float(x), 1.0e-8 * (3.0 if x < 80 else tail_y)] for x in range(0, 101, 5)]
+        res = {"status": "ok", "summary": {"rate": 1.0e-8}, "rel_err": {"rate": rel}, "reactive": reactive, "rate": pts,
+               "source": "production"}
+        (tmp_path / "inspect.json").write_text(json.dumps(res))
+    put(0.3, 1.1)
+    assert "block error 30 %" in G.analysis_converged(str(tmp_path))
+    put(0.6, 1.1)
+    assert G.analysis_converged(str(tmp_path)) is None          # block error too large
+    put(0.3, 1.5)
+    assert G.analysis_converged(str(tmp_path)) is None          # running rate still moving
+    put(0.3, 1.1, reactive=20)
+    assert G.analysis_converged(str(tmp_path)) is None          # too few reactive paths
+    put(0.3, 1.1)
+    (tmp_path / "infretis.toml").write_text("[infinit]\nsteps_per_iter = [10, 20, 1000]\ncstep = 1\n")
+    assert G.analysis_converged(str(tmp_path)) is None          # not in production yet
+
+
+def test_global_buttons_skip_converged_runs_until_all_converged(tmp_path):
+    """A converged run is continued by its own ▶ Restart; Run / Restart RETIS leave it alone until every run converged."""
+    import tomli
+    import tomli_w
+
+    s = system(workdir=str(tmp_path))
+    G.generate(s, str(tmp_path))
+    names = ["bound_to_free", "free_to_bound"]
+    for n in names:
+        d = tmp_path / "transitions" / n
+        (d / "load").mkdir()
+        cfg = tomli.load(open(d / "infretis.toml", "rb"))
+        cfg["infinit"]["cstep"] = len(cfg["infinit"]["steps_per_iter"]) - 1   # in production
+        tomli_w.dump(cfg, open(d / "infretis.toml", "wb"))
+        tomli_w.dump(cfg, open(d / "restart.toml", "wb"))
+
+    def converge(n):
+        pts = [[float(x), 1.0e-8] for x in range(0, 101, 5)]
+        (tmp_path / "transitions" / n / "inspect.json").write_text(json.dumps(
+            {"status": "ok", "summary": {"rate": 1.0e-8}, "rel_err": {"rate": 0.2}, "reactive": 200, "rate": pts}))
+
+    converge(names[0])
+    out = S._submit({"system": s, "dry": True}, str(tmp_path))
+    assert out[names[0]].startswith("converged") and "will be submitted" in out[names[1]]
+    plan = S.api_restart_all({"system": s, "dry": True}, str(tmp_path))["submit"]
+    assert names[0] not in plan and "will be submitted" in plan[names[1]]
+    one = S.api_restart_run({"system": s, "run": names[0], "dry": True}, str(tmp_path))
+    assert "will be submitted" in one["message"]                         # its own Restart continues it
+    converge(names[1])
+    out = S._submit({"system": s, "dry": True}, str(tmp_path))
+    assert all("will be submitted" in out[n] for n in names)             # all converged: the global buttons take them
+    plan = S.api_restart_all({"system": s, "dry": True}, str(tmp_path))["submit"]
+    assert all("will be submitted" in plan[n] for n in names)
+
+
+def test_failure_note_skips_cluster_footer_and_reads_run_logs(tmp_path):
+    """The statistics a cluster appends to a job log are no error message; a linked run's own logs (linked_runs.toml
+    logs = [...]) give the reason, only from the part written by that job."""
+    run = tmp_path / "project" / "transitions" / "r"
+    ext = tmp_path / "ext"
+    ext.mkdir()
+    run.parent.mkdir(parents=True)
+    os.symlink(ext, run)
+    (tmp_path / "project" / "linked_runs.toml").write_text('start = "go.sh"\nlogs = ["wrap.log"]\n')
+    footer = ("\n\n==============\nJOB STATISTICS\n==============\nJob ID: 7\nState: FAILED (exit code 1)\n"
+              "Memory Utilized: 12.21 GB\nIf \"OOM Killed\" appears in the job output, or if any job step state\n"
+              "is \"OUT_OF_MEMORY\", you may have requested too little memory. Please\nsee https://x for more\ninformation.\n")
+    (ext / "slurm-7.log").write_text(footer)
+    (ext / "wrap.log").write_text("2026 [r] job 6 on node: copy\n2026 [r] ERROR: old problem\n"
+                                  "2026 [r] job 7 on node: copy\n2026 [r] ERROR: the state file lists active paths whose "
+                                  "files are missing in load/: 5:traj.txt\n2026 [r] job 8 on node: copy\n2026 [r] ERROR: later\n")
+    info = G._log_note(str(run), "slurm-7.log", {"job": 7, "state": "FAILED", "note": ""})
+    assert "active paths whose files are missing" in info["note"] and "later" not in info["note"]
+    assert "do not match" in G.fail_reason(info["note"], "FAILED")
+    (ext / "slurm-9.log").write_text("Traceback (most recent call last):\nValueError: bad input\n" + footer)
+    assert G._log_note(str(run), "slurm-9.log", {"job": 9, "state": "FAILED", "note": ""})["note"] == "ValueError: bad input"
+    oom = G._log_note(str(run), "slurm-7.log", {"job": 7, "state": "OUT_OF_MEMORY", "note": ""})["note"]
+    assert oom.startswith("out of memory") and "12.21 GB" in oom
+
+
+def test_adopt_takes_over_a_linked_run(tmp_path, monkeypatch):
+    """adopt.py: a linked run (classic load/) becomes a run of the project: load/ packed, tomls marked with the
+    project, run.sh written with the larger --mem; the folder and its symlink stay."""
+    import tomli
+    from infretis.classes.packedstore import PackedStore
+    from infretis.tools.designer import adopt
+
+    here = os.path.dirname(os.path.abspath(__file__))
+    ext = tmp_path / "production_run"
+    ext.mkdir()
+    shutil.copytree(os.path.join(here, "../../../examples/turtlemd/double_well/load_copy"), ext / "load")
+    (ext / "load" / "99" / "accepted").mkdir(parents=True)   # a leftover of a deleted path: no traj.txt, not a path
+    common = ('[simulation]\ninterfaces = [-0.99, -0.8, 1.0]\n[engine]\nclass = "turtlemd"\n'
+              '[runner]\nworkers = 2\n[output]\ndelete_old = true\n'
+              '[orderparameter]\nclass = "Position"\nmodule = "orderp.py"\n'
+              '[infinit]\nsteps_per_iter = [10, 20, 1000]\ncstep = 2\n')
+    (ext / "infretis.toml").write_text(common)
+    (ext / "restart.toml").write_text(common + '[current]\ncstep = 50\nactive = [0, 1, 2]\n')
+    (ext / "run_loop.sh").write_text("#!/bin/bash\n#SBATCH --mem=128G\n")
+    wd = tmp_path / "project"
+    s = system(workdir=str(wd), both=False)
+    s["settings"]["slurm_mem"] = "64"
+    (wd / "transitions").mkdir(parents=True)
+    with open(wd / "system.json", "w") as fh:
+        json.dump(s, fh)
+    tdir = wd / "transitions" / "bound_to_free"
+    os.symlink(ext, tdir)
+    assert G.linked_run(str(tdir))
+    monkeypatch.setattr(adopt, "jobs_in", lambda folder: ["123"])
+    with pytest.raises(RuntimeError, match="stop them first"):
+        adopt.adopt_run(str(wd), "bound_to_free")
+    monkeypatch.setattr(adopt, "jobs_in", lambda folder: [])
+    assert adopt.adopt_run(str(wd), "bound_to_free") == "taken over"
+    assert PackedStore.is_packed(str(ext / "load"))
+    assert [e for e in os.listdir(ext / "load") if e.isdigit()] == ["99"]   # the leftover stays, it is no path
+    for f in ("infretis.toml", "restart.toml"):
+        cfg = tomli.load(open(ext / f, "rb"))
+        assert cfg["output"]["storage"] == "packed" and cfg["output"]["chunk_size"] == 256 * G.MIB
+        d = cfg["designer"]
+        assert d["project"] == os.path.realpath(wd) and d["production_steps"] == 1000
+        assert d["interfaces_source"] == "hand" and d["from"] == "bound" and d["to"] == ["free"]
+        assert (ext / (f + adopt.BACKUP)).is_file()
+    assert G.linked_run(str(tdir)) is None and G.adopted(str(tdir)) and os.path.islink(tdir)
+    run_sh = (ext / "run.sh").read_text()
+    assert "#SBATCH --mem=128G" in run_sh and f'cd "{tdir}"' in run_sh
+    assert G.run_script(str(tdir)) == "run.sh"
+    # the production round is its own last round: nothing is added, the run resumes
+    prog = G.run_progress(str(tdir))
+    assert prog["planned"] == [10, 20, 1000] and not prog["finished"]
+    # another project linking the same run still only follows it
+    other = tmp_path / "other" / "transitions"
+    other.mkdir(parents=True)
+    os.symlink(ext, other / "bound_to_free")
+    assert G.linked_run(str(other / "bound_to_free"))
+
+
+def test_end_state_codes_columns_and_archive(tmp_path):
+    """The end-state split reads codes from any column (negative: from the end), falls back to the smallest /
+    largest of end_state_columns for rows without a code, and finds the last frames of archived retired paths."""
+    import gzip
+    from infretis.tools.designer import endstates
+
+    t = tmp_path / "run"
+    (t / "load" / "1").mkdir(parents=True)
+    (t / "infretis.toml").write_text('[simulation]\ninterfaces = [-5.0, -0.8]\n[designer]\nto = ["m7", "m9"]\n'
+                                     'end_state_column = -1\nend_state_codes = [7, 9]\nend_state_columns = [1, 3]\n'
+                                     'end_state_rule = "min"\n')
+    # pn, cycle, maxop ... weight (last column)
+    (t / "infretis_data.txt").write_text("1 0 -0.5 1.0\n2 0 -0.6 1.0\n3 0 -0.7 2.0\n4 0 -3.0 5.0\n")
+    # time, lambda, n7, x, n9, x, code
+    (t / "load" / "1" / "order.txt").write_text("0 -5 9 0 9 0 0\n1 -0.5 0.5 0 8 0 7\n")
+    with gzip.open(t / "load" / "paths_archive.txt.gz", "wt") as fh:
+        fh.write("# path 2 order.txt\n0 -5 9 0 9 0 0\n5 -0.6 8 0 0.6 0 9\n# path 2 energy.txt\n0 1 2\n"
+                 "# path 3 order.txt\n0 -0.7 6 0 0.7 0.1\n")   # path 3: written before the code column existed
+    r = endstates.analyse(str(t))
+    assert r["reactive_paths"] == 3 and r["missing_frames"] == 0 and r["unclear"] == 0
+    assert r["counts"] == {"m7": 1, "m9": 2}
+    assert r["weighted_fractions"]["m9"] == pytest.approx(0.75)
+
+
+def test_hand_placed_md_counts_are_cached(tmp_path, monkeypatch):
+    """Frames of trajectories put into md/<state>/ are counted once per file version; the status leaves out the
+    frame list; Generate keeps such a folder."""
+    mdir = tmp_path / "md"
+    mdir.mkdir()
+    frame = "ITEM: TIMESTEP\n0\nITEM: NUMBER OF ATOMS\n1\nITEM: BOX BOUNDS pp pp pp\n0 1\n0 1\n0 1\nITEM: ATOMS id type x y z\n1 1 0 0 0\n"
+    (mdir / "production.lammpstrj").write_text(frame * 3)
+    calls = []
+    real = G.count_frames
+    monkeypatch.setattr(G, "count_frames", lambda p: calls.append(p) or real(p))
+    fr = G.md_frames(str(mdir), "lammps")
+    assert fr["n"] == 3 and len(fr["frames"]) == 3 and len(calls) == 1
+    fr = G.md_frames(str(mdir), "lammps", with_frames=False)
+    assert fr["n"] == 3 and fr["frames"] is None and len(calls) == 1
+    (mdir / "production.lammpstrj").write_text(frame * 4)
+    os.utime(mdir / "production.lammpstrj", (1, 1))
+    assert G.md_frames(str(mdir), "lammps", with_frames=False)["n"] == 4 and len(calls) == 2
+
+
+def test_parallel_estimates_of_one_arrow_are_combined_not_added():
+    """free -> mono9 measured by a direct run and as the share of a free -> mono7 or mono9 run: one rate."""
+    from infretis.tools.designer import state_network as SN
+
+    edges = SN.merge_parallel([{"source": "F", "target": "9", "rate": 1e-8, "sigma": 1e-8, "run": "a"},
+                               {"source": "F", "target": "9", "rate": 1e-8, "sigma": 1e-8, "run": "b"},
+                               {"source": "F", "target": "7", "rate": 5e-8, "run": "b"}])
+    f9 = next(e for e in edges if e["target"] == "9")
+    assert len(edges) == 2 and f9["rate"] == pytest.approx(1e-8) and f9["sigma"] < 1e-8 and f9["run"] == "a + b"
+
+
 def test_generate_counts_as_inspection(tmp_path, monkeypatch):
     """Generate runs is the inspection of every failed last job (runs and state MDs): Run RETIS / Run MD take them
     again afterwards, as after Restart."""
@@ -1580,3 +1877,68 @@ def test_retis_anyway_for_a_too_fast_run(tmp_path, monkeypatch):
     member["transitions"][0]["retis_anyway"] = True
     S.network_delta_into(old, new, member)
     assert member["transitions"][0].get("retis_anyway") is True
+
+
+def test_play_slurm_job_state_and_fine(tmp_path, monkeypatch):
+    """play --slurm: a job script with the runs' partition, time and env_line; the state follows squeue; the
+    server in the job notes where it listens; fine cancels the job."""
+    monkeypatch.setattr(S, "STATE_DIR", str(tmp_path / "state"))
+    work = tmp_path / "proj"
+    work.mkdir()
+    (work / "system.json").write_text(json.dumps({"settings": {
+        "slurm_partition": "long.q", "slurm_time": "100:00:00", "env_line": "source /some/env.sh"}}))
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/lib/of the login shell")
+    queue, calls = {}, []
+
+    class Out:
+        def __init__(self, rc=0, out="", err=""):
+            self.returncode, self.stdout, self.stderr = rc, out, err
+
+    def run(cmd, **_):
+        calls.append(cmd)
+        if cmd[0] == "sbatch":
+            queue["42"] = ("PENDING", "", "Priority")
+            return Out(out="42\n")
+        if cmd[0] == "squeue":
+            job = cmd[cmd.index("-j") + 1]
+            return Out(out="|".join(queue[job]) + "\n") if job in queue else Out(1, err="Invalid job id specified")
+        if cmd[0] == "scancel":
+            queue.pop(cmd[1], None)
+            return Out()
+        raise AssertionError(cmd)
+
+    monkeypatch.setattr(S.subprocess, "run", run)
+    monkeypatch.setattr(S.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(S, "_port_answers", lambda port, host="127.0.0.1": False)
+    tunnels = []
+    monkeypatch.setattr(S, "_tunnel", lambda port, node: tunnels.append((port, node)))
+    clock = [1000.0]   # waiting for the queue takes no real time
+    monkeypatch.setattr(S.time, "time", lambda: clock[0])
+    monkeypatch.setattr(S.time, "sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+
+    # queued: play returns, saying so; the script carries the settings of the runs and the login environment
+    assert S.main(["play", "--slurm", "--workdir", str(work), "--port", "8799"]) == 0
+    script = (tmp_path / "state" / "server-8799.sbatch").read_text()
+    assert "#SBATCH --partition=long.q" in script and "#SBATCH --time=100:00:00" in script
+    assert "source /some/env.sh" in script and "export LD_LIBRARY_PATH='/lib/of the login shell'" in script
+    st = S._read_state(8799)
+    assert st["jobid"] == "42" and S._where(dict(st)) == "queued" and not tunnels
+
+    # it runs: the server in the job notes pid and node (as _serve does), play opens the tunnel to that node
+    queue["42"] = ("RUNNING", "node7", "None")
+    st.update(pid=1234, host="node7")
+    S._write_state(8799, st)
+    assert S.main(["play", "--port", "8799", "--workdir", str(work)]) == 0
+    assert tunnels == [(8799, "node7")]
+
+    # encore: cancelled and submitted again as a job, with the same settings
+    assert S.main(["encore", "--port", "8799"]) == 0
+    assert ["scancel", "42"] in calls and sum(c[0] == "sbatch" for c in calls) == 2
+    assert S._read_state(8799)["slurm"]["partition"] == "long.q" and S._where(S._read_state(8799)) == "queued"
+    # fine cancels it and removes the state
+    calls.clear()
+    assert S.main(["fine", "--port", "8799"]) == 0
+    assert ["scancel", "42"] in calls and S._read_state(8799) is None
+    # a job squeue no longer knows is gone
+    S._write_state(8799, {**st, "jobid": "43"})
+    assert S._where(S._read_state(8799)) == "gone"

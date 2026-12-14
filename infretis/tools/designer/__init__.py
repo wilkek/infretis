@@ -1,5 +1,5 @@
-"""Graphical designer for rate systems (states, transitions, RETIS runs).
+"""InfRETISsimo: rate systems of states and transitions, their RETIS runs and their analysis.
 
-Run ``infretis-designer --workdir DIR`` and open the printed address in a
+Run ``infretissimo --workdir DIR`` and open the printed address in a
 browser (through an SSH port forward when working on a cluster).
 """

@@ -111,11 +111,15 @@ def usage(path: str) -> Dict[str, int]:
 def running_jobs(path: str) -> List[Dict[str, str]]:
     """SLURM jobs of this user, queued or running, with their working directory inside ``path``
     (the project, or the real place of its runs). Empty without SLURM."""
+    from infretis.tools.designer import localjobs   # pylint: disable=import-outside-toplevel
+
     try:
         out = subprocess.run(["squeue", "--me", "-h", "-o", "%i|%j|%T|%Z"], capture_output=True, text=True,
                              timeout=30).stdout
     except (OSError, subprocess.SubprocessError):
-        return []
+        out = ""
+    out += "".join(f"{j['id']}|{os.path.basename(j['folder'])}|{j['state']}|{j['folder']}\n"
+                   for j in (localjobs.state(x["id"]) for x in localjobs.all_jobs()) if j.get("state") in localjobs.ACTIVE)
     roots = {_real(path)}
     jobs = []
     for line in out.splitlines():
