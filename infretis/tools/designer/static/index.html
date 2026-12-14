@@ -3233,12 +3233,13 @@ async function repairPaths(run, c, markInspected) {
 }
 function failBox(f, logName, tail, target, what) {
   const box = el("div", { class: "failbox" + (f.inspected ? " seen" : "") });
-  box.append(el("div", {}, el("b", { class: f.inspected ? "" : "bad" }, f.inspected ? "Failed (inspected): " : "Failed: "), `job ${f.job} ${String(f.state).toLowerCase()}` + (f.reason ? " — " + f.reason : "")));
+  box.append(el("div", {}, el("b", { class: f.inspected ? "" : "bad" }, f.rewritten ? "Failed with the earlier setup: " : f.inspected ? "Failed (inspected): " : "Failed: "), `job ${f.job} ${String(f.state).toLowerCase()}` + (f.reason ? " — " + f.reason : "")));
+  if (f.rewritten) box.append(el("div", { class: "hint" }, "The folder was written anew after this job (Generate, Regenerate or applied settings): the failure belongs to the old setup and holds nothing back."));
   if (f.note) box.append(el("div", { class: "hint" }, f.note));
   if (tail) box.append(el("div", { class: "hint", style: "margin-top:4px" }, "end of " + logName + ":"), el("pre", { class: "log" }, tail));
   const actions = el("div", { class: "row" });
-  if (!f.inspected) actions.append(el("button", { onclick: () => inspect(target) }, "Inspected: allow " + what + " again"), el("span", { class: "hint" }, what + " stays red until then" + (target.run ? " (or ▾ Regenerate: apply the current settings)" : "")));
-  else actions.append(el("span", { class: "hint" }, what + " submits it again."));
+  if (!f.inspected) actions.append(el("button", { onclick: () => inspect(target) }, "Inspected: allow " + what + " again"), el("span", { class: "hint" }, what + " stays red until then (or Generate runs, or ▾ apply the current settings)"));
+  else actions.append(el("span", { class: "hint" }, what + " submits it again" + (f.rewritten ? ", with the new setup." : ".")));
   box.append(actions);
   if (target.run) {
     const checking = el("span", { class: "hint" }, " · checking the active paths…");

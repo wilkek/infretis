@@ -893,7 +893,9 @@ def failure(folder: str, info: Optional[Dict[str, Any]] = None) -> Optional[Dict
     """The newest SLURM job of a folder when it failed: {job, state, note, reason, inspected}; else None.
 
     A cancelled job is not a failure (someone stopped it on purpose): the run is
-    open again and the Run button takes it.
+    open again and the Run button takes it. A failure from before the folder was written anew (its run.sh / md.sh
+    is newer than the job's log: Generate, Regenerate, applied settings) counts as inspected: it belongs to the old
+    setup ("rewritten": True), so the Run button takes the run again with the new one.
     """
     info = info if info is not None else slurm_info(folder)
     if not info or not (info.get("state") or "").startswith(FAILED_STATES):
@@ -903,8 +905,26 @@ def failure(folder: str, info: Optional[Dict[str, Any]] = None) -> Optional[Dict
             seen = fh.read().split()
     except OSError:
         seen = []
+    rewritten = rewritten_since(folder, info.get("log", ""))
     return {"job": info["job"], "state": info["state"], "note": info.get("note", ""), "log": info.get("log", ""),
-            "reason": fail_reason(info.get("note", ""), info.get("state", "")), "inspected": str(info["job"]) in seen}
+            "reason": fail_reason(info.get("note", ""), info.get("state", "")),
+            "inspected": str(info["job"]) in seen or rewritten, "rewritten": rewritten}
+
+
+def rewritten_since(folder: str, log: str) -> bool:
+    """True when the job script of ``folder`` (run.sh or md.sh) was written after the job log ``log``: the folder was
+    written anew since that job ran. Submitting touches the script only before sbatch, so never after its own log."""
+    if not log:
+        return False
+    try:
+        t_log = os.path.getmtime(os.path.join(folder, log))
+    except OSError:
+        return False
+    for script in ("run.sh", "md.sh"):
+        p = os.path.join(folder, script)
+        if os.path.isfile(p) and os.path.getmtime(p) > t_log + 1:
+            return True
+    return False
 
 
 def with_production(rounds: List[int], steps: int) -> List[int]:

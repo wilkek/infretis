@@ -1473,3 +1473,23 @@ def test_generate_counts_as_inspection(tmp_path, monkeypatch):
     assert G.failure(run)["inspected"]
     assert all(v["failure"]["inspected"] for v in G.md_status(s, str(tmp_path)).values() if v.get("failure"))
     assert not [m for m in S.api_generate(s, str(tmp_path))["made"] if "inspected" in m]   # once only
+
+
+def test_failure_before_the_folder_was_written_anew_counts_as_inspected(tmp_path, monkeypatch):
+    """A failed job whose log is older than the run's run.sh (Generate / Regenerate / applied settings wrote the
+    folder since) belongs to the old setup: inspected, so Run RETIS takes the run again."""
+    monkeypatch.setattr(G, "job_active", lambda folder: None)
+    s = system(workdir=str(tmp_path))
+    for t in s["transitions"]:
+        t["interfaces"] = [0.8, 2.9] if t["id"] == "t1" else [-2.9, -0.8]
+    G.generate(s, str(tmp_path))
+    run = tmp_path / "transitions" / "bound_to_free"
+    (run / "slurm-77.log").write_text("place_interfaces: no MD for a\n")
+    monkeypatch.setattr(G, "slurm_info", lambda folder: {"job": 77, "log": "slurm-77.log", "state": "FAILED", "note": "no MD"})
+    now = os.path.getmtime(run / "run.sh")
+    os.utime(run / "slurm-77.log", (now + 60, now + 60))       # the job ran after the folder was written: a failure
+    f = G.failure(str(run))
+    assert not f["inspected"] and not f["rewritten"]
+    os.utime(run / "slurm-77.log", (now - 600, now - 600))     # the folder was written anew after the job
+    f = G.failure(str(run))
+    assert f["inspected"] and f["rewritten"]
