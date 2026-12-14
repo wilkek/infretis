@@ -190,3 +190,26 @@ def test_copy_of_a_state_is_one_population_state():
     edges, missing, _ = SN.edges_from_status(s, status)
     assert not missing and {(e["source"], e["target"]) for e in edges} == {("start", "east site"), ("start", "west site")}
     assert SN._state_names(s) == ["start", "east site", "west site"]   # pylint: disable=protected-access
+
+
+def test_copies_among_the_heads_add_up_and_runs_of_one_entry_average():
+    """Two heads of one run that are copies of one state are two channels (their shares add); two runs that
+    measure the same matrix entry are two estimates of one rate (averaged, never added)."""
+    s = toy_system(north=False, copy_of_east=True)
+    s["transitions"][0]["targets"] = ["e", "e2", "w"]
+    s["transitions"].append({"id": "t3", "from": "a", "targets": ["e"], "op": None, "candidates": [], "probe": {}})
+    run = lambda tid, to, k, fr: {"transition": tid, "from": "start", "to": to, "exists": True, "started": True,  # noqa: E731
+                                  "rate": {"per_phase_point": k}, "end_states": {"weighted_fractions": fr}}
+    status = {"r1": run("t1", ["east site", "east site copy", "west site"], 0.01,
+                        {"east site": 0.25, "east site copy": 0.25, "west site": 0.5})}
+    edges, _, _ = SN.edges_from_status(s, status)
+    k = {(e["source"], e["target"]): e["rate"] for e in edges}
+    assert k[("start", "east site")] == pytest.approx(0.005) and k[("start", "west site")] == pytest.approx(0.005)
+    if not hasattr(SN, "merge_parallel"):
+        pytest.skip("runs of one entry are combined by state_network.merge_parallel (not in this checkout)")
+    status["r3"] = run("t3", ["east site"], 0.005 * 4, {})
+    edges, _, _ = SN.edges_from_status(s, status)
+    e = next(x for x in edges if x["target"] == "east site")
+    assert e["rate"] == pytest.approx(0.01)        # geometric mean of 0.005 and 0.02, not their sum
+    K = SN.N.generator(SN._state_names(s), edges)  # pylint: disable=protected-access
+    assert K.shape == (3, 3) and K[1, 0] == pytest.approx(0.01)

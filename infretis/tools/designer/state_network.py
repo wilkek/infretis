@@ -93,15 +93,23 @@ def edges_from_status(system: Dict[str, Any], status: Dict[str, Any]) -> Tuple[L
             if not shares:
                 missing.append({"run": name, "arrow": label, "reason": "end-state split not known yet"})
                 continue
+        # heads of one run that are copies of one state are distinct channels into it: their shares add up (one
+        # edge per run and representative); the same entry from different runs is averaged (merge_parallel)
+        per: Dict[str, List[Any]] = {}
         for tgt in to:
             f = shares.get(tgt)
             if not f:
                 missing.append({"run": name, "arrow": f"{frm} → {tgt}",
                                 "reason": f"no reactive path of {name} ends in {tgt} yet"})
                 continue
-            e = {"source": rep.get(frm, frm), "target": rep.get(tgt, tgt), "rate": float(k) * float(f), "run": name}
-            if e["target"] != tgt or e["source"] != frm:
-                e["arrow"] = f"{frm} → {tgt}"
+            into = rep.get(tgt, tgt)
+            per.setdefault(into, [0.0, []])
+            per[into][0] += float(f)
+            per[into][1].append(tgt)
+        for into, (f, heads) in per.items():
+            e = {"source": rep.get(frm, frm), "target": into, "rate": float(k) * f, "run": name}
+            if heads != [into] or e["source"] != frm:
+                e["arrow"] = f"{frm} → " + " + ".join(heads)
             if rel is not None and np.isfinite(rel) and rel > 0:
                 e["sigma"] = e["rate"] * float(rel)
             edges.append(e)
