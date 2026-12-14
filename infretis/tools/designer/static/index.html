@@ -3660,14 +3660,33 @@ function tsLines(list) {
   });
   return out;
 }
+let TS_AUTO = null;   // the project whose series card fitted by itself already
 function tempSeriesCard() {
   const box = el("div", { class: "fecard" }, el("h3", {}, "Temperature series"));
   const atIn = el("input", { type: "text", size: 8, value: TS_AT, placeholder: "T" });
-  const go = el("button", { class: "primary", onclick: async () => {
+  const fit = async () => {
     TS_AT = atIn.value.trim(); busy(true, "rates of all temperatures");
     try { sync(); TS_CUSTOM = custom.value.trim(); TSERIES = await api("/api/temperature_series", { system: sys, at: TS_AT || null, components: tsComponents() }); } catch (e) { log(e.message.split("\n")[0], "bad"); }
     busy(false); renderInspector();
-  } }, TSERIES ? "Update" : "Fit over temperatures");
+  };
+  const go = el("button", { class: "primary", title: "fit every rate there is now: the last analysis of each run, or its last automatic convergence check when that is newer", onclick: fit }, TSERIES ? "Update" : "Fit over temperatures");
+  // every run of every temperature analysed at the same time, then the fits again
+  const recalc = el("button", { title: "analyse every run of every temperature now (inft wham, as Analyse all runs, all at the same time; runs analysed with their current paths are skipped), then fit again", onclick: async () => {
+    sync(); busy(true, "analysing the runs of all temperatures");
+    try {
+      const r = await runJob("/api/analyse_series", { system: sys }, "analysing the runs of all temperatures"), lines = [];
+      let bad = false;
+      Object.entries(r.temperatures || {}).sort((a, b) => a[0] - b[0]).forEach(([T, runs]) => Object.entries(runs).forEach(([n, x]) => {
+        const sm = x.summary || {}, e = (x.rel_err || {}).rate; if (x.status === "failed" || x.status === "wham failed") bad = true;
+        lines.push("T = " + T + " " + n + ": " + (x.status !== "ok" ? x.status + (x.error ? " (" + String(x.error).split("\n").filter(Boolean).slice(-1)[0] + ")" : "")
+          : (sm.rate ? "rate " + sm.rate.toExponential(3) + (e != null ? " ± " + (100 * e).toFixed(0) + " %" : "") : "rate 0 so far") + " · " + x.n_paths + " paths" + (x.up_to_date ? " (already up to date)" : "")));
+      }));
+      if (!bad) playMotif("insight");
+      log("Rates of all temperatures:\n" + (lines.join("\n") || "no runs"), bad ? "warn" : "ok");
+    } catch (e) { log(e.message.split("\n")[0], "bad"); }
+    busy(false); await fit();
+  } }, "↻ Recalculate all rates");
+  if (!TSERIES && TS_AUTO !== (SAVE_DIR || sys.workdir) && !BUSY) { TS_AUTO = SAVE_DIR || sys.workdir; setTimeout(fit, 0); }   // the fits come by themselves when the card opens
   // direction components of k(T): axes, planes, a custom axis / plane (needs hop vectors on the arrows)
   const compBox = el("div", { class: "row" }, el("span", { class: "hint" }, "components:"));
   ["x", "y", "z", "xy", "xz", "yz"].forEach(c => { const cb = el("input", { type: "checkbox" }); cb.checked = TS_COMP.has(c); cb.onchange = () => { if (cb.checked) TS_COMP.add(c); else TS_COMP.delete(c); }; compBox.append(el("label", {}, cb, " " + c)); });
@@ -3681,7 +3700,7 @@ function tempSeriesCard() {
     catch (e) { plotMsg.textContent = e.message.split("\n")[0]; plotMsg.className = "bad"; }
     busy(false);
   } }, "Save plot");
-  box.append(el("div", { class: "row" }, go, el("span", { class: "hint" }, "predict at T ="), atIn, plotBtn), compBox, plotMsg,
+  box.append(el("div", { class: "row" }, go, recalc, el("span", { class: "hint" }, "predict at T ="), atIn, plotBtn), compBox, plotMsg,
     el("div", { class: "hint" }, TEMPS.members.length + " temperatures: ", ...TEMPS.members.slice().sort((a, b) => a.T - b.T).map(m => el("span", { style: "margin-right:8px; white-space:nowrap" }, el("span", { class: "tchip", style: "background:" + tempColor(m.T) }), String(m.T))), "(" + TEMPS.T_unit + ")"),
     tempPaletteChooser(renderInspector));
   if (TS_PLOT) {
@@ -3692,6 +3711,8 @@ function tempSeriesCard() {
   }
   const ts = TSERIES; if (!ts) return box;
   if (ts.problem) box.append(el("div", { class: "bad" }, ts.problem));
+  const short = (ts.members || []).filter(m => m.missing).sort((a, b) => a.T - b.T);
+  if (short.length) box.append(el("div", { class: "hint" }, "Without a rate yet: " + short.map(m => "T = " + m.T + " (" + m.missing + " of " + m.runs + " runs)").join(", ") + " — ↻ Recalculate all rates analyses them; a run that has not started has none."));
   const unitE = ts.kelvin ? "eV" : "energy units (k_B = 1)";
   const sigTxt = (x, e, d = 3) => x === null || x === undefined ? "–" : (+x).toPrecision(d) + (e !== null && e !== undefined ? " ± " + (+e).toPrecision(2) : "");
   // per arrow: k(T) points with error bars, the fit line, E_a

@@ -267,14 +267,15 @@ def series(base: str, at: Optional[float] = None, status_fn=None,
         sysm = gen.normalize(_load(m["workdir"]))
         st = status_fn(sysm, m["workdir"])
         edges, missing, unit = SN.edges_from_status(sysm, st)
-        units.add(unit)
+        if edges:   # a temperature without any rate yet has no unit to compare
+            units.add(unit)
         info.append({**m, "runs": len(st), "rated": len(edges), "missing": len(missing)})
         fe[fmt_T(m["T"])] = SN.analyse_edges(states, edges, missing, unit)
         for e in edges:
             a = arrows.setdefault((e["source"], e["target"]), {"source": e["source"], "target": e["target"], "points": []})
             a["points"].append({"T": m["T"], "k": e["rate"], "sigma": e.get("sigma"), "run": e["run"]})
     out: Dict[str, Any] = {"members": info, "kelvin": kel, "T_unit": "K" if kel else "reduced units (k_B = 1)",
-                           "T_base": T_base, "rate_unit": units.pop() if len(units) == 1 else None, "fe": fe}
+                           "T_base": T_base, "rate_unit": next(iter(units)) if len(units) == 1 else None, "fe": fe}
     if len(units) > 1:
         out["problem"] = "the temperatures use different rate units (per time vs per phase point): no fits"
     for a in arrows.values():

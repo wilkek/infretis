@@ -80,8 +80,22 @@ def last_frames(tdir: str, pns: List[int]) -> Dict[int, np.ndarray]:
 
 def wham_rate(tdir: str) -> Optional[Dict[str, float]]:
     """Rate (per phase point) of a run: the newest of the designer's analysis (``inspect.json``, Analyse
-    on the RETIS / Rates page) and a WHAM result run by hand (``wham/runav_rate.txt``, also in combo*/)."""
+    on the RETIS / Rates page), the last check of the automatic stop (``convergence.json``, the same analysis
+    made by the run's job every half hour) and a WHAM result run by hand (``wham/runav_rate.txt``, also in combo*/)."""
     found = []
+    conv = os.path.join(tdir, "convergence.json")
+    if os.path.isfile(conv):
+        try:
+            with open(conv, encoding="utf-8") as fh:
+                checks = [c for c in (json.load(fh).get("checks") or [])
+                          if c.get("status") == "ok" and c.get("rate") is not None]
+            if checks:
+                c = checks[-1]
+                found.append((os.path.getmtime(conv), {"rate_per_phase_point": float(c["rate"]),
+                                                        "source": f"{conv} (check of {c.get('time')}, {c.get('paths')} paths)",
+                                                        "rel_err": c.get("rel_err")}))
+        except (OSError, ValueError, TypeError, AttributeError):
+            pass
     cache = os.path.join(tdir, "inspect.json")
     if os.path.isfile(cache):
         try:

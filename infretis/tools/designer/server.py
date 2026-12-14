@@ -666,6 +666,51 @@ def api_analyse_all(body: Dict[str, Any], default_workdir: str, progress=None) -
     return {"runs": out}
 
 
+def api_analyse_series(body: Dict[str, Any], default_workdir: str, progress=None) -> Dict[str, Any]:
+    """Analyse every run of every temperature of the series at the same time (the rates of the Arrhenius fits): as
+    Analyse all runs in each temperature, but in one pool (as many at once as the server has cores, at most 8)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    from infretis.tools.designer import pages
+    from infretis.tools.designer import temperature as TS
+
+    base = TS.base_of(_workdir(gen.normalize(body["system"]), default_workdir))
+    items = []
+    for m in TS.members(base):
+        tdirs = os.path.join(m["workdir"], "transitions")
+        if not os.path.isdir(tdirs):
+            continue
+        sysm = gen.normalize(TS._load(m["workdir"]))   # pylint: disable=protected-access
+        for n in sorted(os.listdir(tdirs)):
+            if os.path.isfile(os.path.join(tdirs, n, "infretis.toml")):
+                items.append((m["T"], n, sysm, os.path.join(tdirs, n)))
+    say = progress or (lambda s: None)
+
+    def one(system: Dict[str, Any], tdir: str) -> Dict[str, Any]:
+        before = pages.retis_page(system, tdir)
+        if before and before.get("status") == "ok" and not before.get("stale"):
+            return {"status": "ok", "up_to_date": True, "summary": before.get("summary"), "rel_err": before.get("rel_err"),
+                    "n_paths": before.get("n_paths")}
+        res = pages.retis_page(system, tdir, compute=True)
+        out1 = {k: res.get(k) for k in ("status", "summary", "rel_err", "n_paths", "reactive")}
+        out1["error"] = res.get("analysis_error")
+        return out1
+
+    out: Dict[str, Dict[str, Any]] = {}
+    say(f"analysing {len(items)} runs in {len({i[0] for i in items})} temperatures")
+    with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 4, len(items)))) as pool:
+        futs = {pool.submit(one, s, d): (T, n) for T, n, s, d in items}
+        for k, fut in enumerate(as_completed(futs), 1):
+            T, n = futs[fut]
+            try:
+                r = fut.result()
+            except Exception as err:  # pylint: disable=broad-except
+                r = {"status": "failed", "error": str(err)[-500:]}
+            out.setdefault(TS.fmt_T(T), {})[n] = r
+            say(f"{k} of {len(items)} analysed (last: T = {TS.fmt_T(T)} {n}, {r.get('status')})")
+    return {"temperatures": out}
+
+
 def api_state_network(body: Dict[str, Any]) -> Dict[str, Any]:
     """Free energies of the states from the rates in body['status'] (the page's last Status)."""
     from infretis.tools.designer import state_network
@@ -2335,6 +2380,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.OK, api_state_network(body))
             elif self.path == "/api/analyse_all":
                 self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_analyse_all(body, self.workdir, progress), "analyse all")})
+            elif self.path == "/api/analyse_series":
+                self._json(HTTPStatus.OK, {"job": start_job(lambda progress: api_analyse_series(body, self.workdir, progress), "analyse series")})
             elif self.path == "/api/adjust_run":
                 self._json(HTTPStatus.OK, api_adjust_run(body, self.workdir))
             elif self.path == "/api/outsource_temperatures":
