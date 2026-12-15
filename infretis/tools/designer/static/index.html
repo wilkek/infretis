@@ -704,10 +704,13 @@
   html[data-theme=dark] .state rect:not(.bar) { fill:var(--sc-fill, #2a2a2a); stroke:var(--sc-line, #5a5a5a); }
   html[data-theme=dark] .state rect.bar { stroke:#1f1f1f; } html[data-theme=dark] .state rect.bar.trk { fill:#3c3c3c !important; }
   html[data-theme=dark] .state text.sub { fill:#a8a8a8; }
-  html[data-theme=dark] .state.md-failed rect:not(.bar) { fill:#3b1d1d; }
+  html[data-theme=dark] .state.md-failed rect:not(.bar) { fill:#3b1d1d; stroke:var(--bad); }
   html[data-theme=dark] .state.multi rect:not(.bar), html[data-theme=dark] .state.drop rect:not(.bar) { fill:#0b2a45; }
   html[data-theme=dark] .edge path:not(.hit) { stroke:#a0a0a0; } html[data-theme=dark] .edge.selected path:not(.hit) { stroke:var(--accent-text); }
   html[data-theme=dark] .edge.run-running path:not(.hit) { stroke:#cca700; } html[data-theme=dark] .edge.run-finished path:not(.hit) { stroke:var(--ok); }
+  /* every run colour needs its dark rule: the grey above outranks the plain .edge.run-* rules (converged and failed arrows lost their colour) */
+  html[data-theme=dark] .edge.run-converged path:not(.hit) { stroke:#1fb488; } html[data-theme=dark] .edge.run-failed path:not(.hit) { stroke:var(--bad); }
+  html[data-theme=dark] .edge.run-off path:not(.hit) { stroke:#6e6e6e; }
   html[data-theme=dark] .edge text { fill:#b8b8b8; stroke:var(--proj-canvas, #1f1f1f); } html[data-theme=dark] .edge text.tag { fill:#d4d4d4; }
   html[data-theme=dark] .edge text.caption, html[data-theme=dark] svg text.caption { fill:#a8a8a8; } html[data-theme=dark] .edge text.barrier { fill:#c586c0; }
   html[data-theme=dark] .edge text.rate.off { fill:#8b8b8b; }
