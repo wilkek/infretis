@@ -5468,10 +5468,10 @@ const SONGS = [
   { name: "Buruh Tani (Safi'i Kemamang)", n: [7,12,12,12,14,15,15,15,17,19,19,17,20,17,17,17,19,20,19,17,19,15,15,17,19,17,17,19,20,19,17,19,20,19,17,15,15,14,14,14,15,17,17,15,14,12,7,12,12,12,14,15,15,15,17,19,19,17,20,17,17,17,19,20,19,17,19,15,15,17,19,17,17,19,20,19,17,19,20,19,17,15,15,14,14,14,15,17,17,15,14,12,12,12,10,14,17,15,14,15,17,15,14,12,12,12,10,14,17,15,14,15,17,15,14,12,12,12,10,14,17,15,14,15,17,15,14,12,12,12,10,14,17,10,10,10,15,14,12,7,12,12,12,14,15,14,12,19,17,17,17,19,20,17,22,20,19,19,17,17,19,20,17,19,15,12,12,15,14,14,14,17,15,14,12], t: 0, e: 0.17, d: [1,1,1,1,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,4,1,1,1,1,1,1,1,1,4] },
 ];
 let SONG_POS = 0;
-const SONG_NOW = { id: "2026-12-15 buruh tani", name: "Buruh Tani (Safi'i Kemamang)" };   // a song asked for now: played from the next page load on (once per id)
-const SONG_NEXT = ["Buruh Tani (Safi'i Kemamang)", "Le Temps des cerises (Renard)"];   // asked-for songs: played next once, before the shuffle goes on
+const SONG_NOW = { id: "", name: "" };   // a song asked for now: played from the next page load on (once per id)
+const SONG_NEXT = [];   // asked-for songs: played next once, before the shuffle goes on
 const SONG_PAGE = Math.random().toString(36).slice(2);   // this page load
-function songNow() {   // a shuffle: every page load and every start of the server draws a melody not heard yet (asked-for ones first); within a page the song repeats; all heard, the bag starts again
+function songNow() {   // a shuffle: every page load and every start of the server draws a random melody not heard yet; within a page the song repeats; all heard, the bag starts again
   let st = {};
   try { st = JSON.parse(localStorage.getItem("designer.song") || "{}"); } catch (e) { st = {}; }
   const save = () => localStorage.setItem("designer.song", JSON.stringify(st));
