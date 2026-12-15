@@ -60,7 +60,7 @@ def test_store_and_load_roundtrip(tmp_path):
         assert frames_of(stored) == originals[path.path_number][1]
         # the original path object is untouched
         assert "load_copy" in path.phasepoints[0].config[0]
-    files = sorted(os.listdir(tmp_path / "load"))
+    files = sorted(f for f in os.listdir(tmp_path / "load") if f != "writer.lock")
     assert files == [
         "energy.txt",
         "index.txt",

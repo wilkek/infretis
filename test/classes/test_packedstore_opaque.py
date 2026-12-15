@@ -70,7 +70,7 @@ def test_opaque_store_release_recover_unpack(tmp_path):
     stored = store.store(path, cycle=1)
     assert store.opaque and store.ext == ".traj"
     # segment files were moved, renamed and the side file came along
-    assert sorted(os.listdir(load)) == [
+    assert sorted(f for f in os.listdir(load) if f != "writer.lock") == [
         "energy.txt", "index.txt", "order.txt", "traj.txt",
         "traj_000000.log", "traj_000000.traj", "traj_000001.traj",
     ]

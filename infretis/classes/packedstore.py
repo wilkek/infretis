@@ -107,6 +107,7 @@ from infretis.classes.formatter import (
     OrderPathFormatter,
     PathExtFormatter,
 )
+from infretis.classes import storelock
 from infretis.classes.path import Path
 from infretis.classes.system import System
 
@@ -403,8 +404,15 @@ class PackedStore:
         load_dir: str,
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         readonly: bool = False,
+        tool: str = "infretis run",
+        yields: bool = False,
     ) -> None:
-        """Open (and, if writable, recover) the store in ``load_dir``."""
+        """Open (and, if writable, recover) the store in ``load_dir``.
+
+        A writable store takes the writer lock first (:py:mod:`.storelock`):
+        ``tool`` names the writer in it, ``yields`` makes it give way to a
+        run (it then watches :py:meth:`yield_wanted` between its steps).
+        """
         self.load_dir = os.path.abspath(load_dir)
         self.chunk_size = int(chunk_size)
         self.readonly = readonly
@@ -429,9 +437,21 @@ class PackedStore:
         self.text_released = 0
         # sealed chunks with nothing to compress: done already, or no gain (looked at once per store object)
         self._no_gain: Set[int] = set()
+        if not readonly:
+            os.makedirs(self.load_dir, exist_ok=True)
+            storelock.acquire(self.load_dir, tool=tool, yields=yields)
         self._open()
         for note in self.notes:
             logger.warning("Packed store recovery: %s", note)
+
+    def yield_wanted(self) -> bool:
+        """A run waits for this store (a yielding tool stops after its current step)."""
+        return storelock.wanted(self.load_dir)
+
+    def close(self) -> None:
+        """Give the writer lock back (a tool that is done; a run keeps it until its process ends)."""
+        if not self.readonly:
+            storelock.release(self.load_dir)
 
     def refresh(self) -> None:
         """Re-read the index if another store object appended to it.

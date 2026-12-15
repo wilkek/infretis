@@ -45,10 +45,12 @@ import argparse
 import os
 import shutil
 import sys
+import time
 from typing import List, Optional
 
 import numpy as np
 
+from infretis.classes import storelock
 from infretis.classes.packedstore import (
     CHUNK_RE,
     PackedStore,
@@ -138,6 +140,33 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 1 if bad else 0
 
 
+RECENT_WRITE = 600.0   # s: a store written this recently may have a run from before the writer lock
+
+
+def _open_writer(load_dir: str, tool: str, force: bool = False, yields: bool = True) -> Optional[PackedStore]:
+    """The store opened for writing, or None (printed why): it is locked, or a run wrote it just now."""
+    load_dir = os.path.abspath(load_dir)
+    rec = storelock.read_lock(load_dir)
+    if rec is not None and not storelock.stale_reason(load_dir, rec) and not storelock._is_ours(rec):
+        print(f"skipped {load_dir}: in use by {storelock.describe(rec)}", file=sys.stderr)
+        return None
+    if not force and rec is None:
+        # a run started with code from before the writer lock writes without one: its index moves
+        try:
+            age = time.time() - os.stat(os.path.join(load_dir, "index.txt")).st_mtime
+        except OSError:
+            age = None
+        if age is not None and age < RECENT_WRITE:
+            print(f"skipped {load_dir}: written {age:.0f} s ago, a run may be writing it (one from before the "
+                  f"writer lock); --force to go on anyway", file=sys.stderr)
+            return None
+    try:
+        return PackedStore(load_dir, tool=tool, yields=yields)
+    except storelock.StoreLocked as err:
+        print(f"skipped {load_dir}: {err}", file=sys.stderr)
+        return None
+
+
 def cmd_pack(args: argparse.Namespace) -> int:
     """Convert a classic load directory into a packed store."""
     load_dir = os.path.abspath(args.load_dir)
@@ -151,7 +180,9 @@ def cmd_pack(args: argparse.Namespace) -> int:
     if not dirs:
         print("No path directories found.", file=sys.stderr)
         return 1
-    store = PackedStore(load_dir)
+    store = _open_writer(load_dir, "infretis-store pack", force=args.force, yields=False)
+    if store is None:
+        return 3
     aliases = []
     imported = 0
     text_only = 0
@@ -252,19 +283,28 @@ def cmd_export_h5(args: argparse.Namespace) -> int:
 
 def cmd_compact_text(args: argparse.Namespace) -> int:
     """Drop the energy / traj blocks of paths without frames."""
-    store = PackedStore(args.load_dir, readonly=bool(args.dry))
+    store = PackedStore(args.load_dir, readonly=True) if args.dry else _open_writer(args.load_dir, "infretis-store compact-text", args.force)
+    if store is None:
+        return 3
     waste, total = store.text_waste()
     print(f"energy.txt + traj.txt: {total / 2**30:.2f} GiB, about {waste / 2**30:.2f} GiB to free")
     if args.dry:
         return 0
+    if store.yield_wanted():
+        print("a run waits for this store: not compacted (the run compacts its text itself)")
+        store.close()
+        return 0
     for note in store.compact_text(force=True):
         print(note)
+    store.close()
     return 0
 
 
 def cmd_compress(args: argparse.Namespace) -> int:
     """Compress the sealed chunks of a store."""
-    store = PackedStore(args.load_dir, readonly=bool(args.dry))
+    store = PackedStore(args.load_dir, readonly=True) if args.dry else _open_writer(args.load_dir, "infretis-store compress", args.force)
+    if store is None:
+        return 3
     for note in store.notes:
         print(note)
     chunks = [c for c in sorted(store.chunk_refs) if c < store.cur_chunk
@@ -275,9 +315,13 @@ def cmd_compress(args: argparse.Namespace) -> int:
         return 0
     saved = 0
     for k, chunk in enumerate(chunks):
+        if store.yield_wanted():
+            print(f"a run waits for this store: stopped after {k}/{len(chunks)} chunks (the run compresses the rest itself)")
+            break
         gain = store.compress_chunk(chunk, level=args.level)
         saved += gain
         print(f"chunk {chunk}: saved {gain / 2**20:.1f} MiB ({k + 1}/{len(chunks)}, {saved / 2**30:.2f} GiB so far)", flush=True)
+    store.close()
     print(f"saved {saved / 2**30:.2f} GiB")
     return 0
 
@@ -296,6 +340,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("pack", help="convert a classic load directory")
     p.add_argument("load_dir")
     p.add_argument("--remove", action="store_true", help="delete the path directories after a verified import")
+    p.add_argument("--force", action="store_true", help="go on although the store was written in the last 10 min")
     p.set_defaults(func=cmd_pack)
     p = sub.add_parser("unpack", help="write classic path directories")
     p.add_argument("load_dir")
@@ -312,14 +357,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     p = sub.add_parser("compact-text", help="drop energy/traj blocks of paths without frames")
     p.add_argument("load_dir")
     p.add_argument("--dry", action="store_true", help="only report what it would free")
+    p.add_argument("--force", action="store_true", help="go on although the store was written in the last 10 min")
     p.set_defaults(func=cmd_compact_text)
     p = sub.add_parser("compress", help="compress the full chunks frame by frame (exact)")
     p.add_argument("load_dir")
     p.add_argument("--level", type=int, default=1, help="zlib level (default 1: about x2 at ~90 MB/s)")
     p.add_argument("--dry", action="store_true", help="only report what it would compress")
+    p.add_argument("--force", action="store_true", help="go on although the store was written in the last 10 min")
     p.set_defaults(func=cmd_compress)
     args = parser.parse_args(argv)
-    return args.func(args)
+    try:
+        return args.func(args)
+    finally:
+        # a tool gives the writer lock back when it is done (in a run's process it would not be called)
+        if getattr(args, "load_dir", None):
+            storelock.release(args.load_dir)
 
 
 if __name__ == "__main__":
