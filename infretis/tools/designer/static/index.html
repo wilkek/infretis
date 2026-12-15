@@ -1276,7 +1276,7 @@ function playNote(p) {
   try { bell(f, 0, 0.38, 0.13, false, 0.005, true); } catch (e) { /* no audio in this browser: silent */ }   // short and dry: a tap, not a phrase
 }
 // small phrases in C major, each with its chords (an eighth note = 0.12 s), each its own little shape:
-//   (home is not a phrase but a drum tap, playTap), generate: an arpeggio that builds up to the full chord,
+//   (home is not a phrase but a key knack, playTap), generate: an arpeggio that builds up to the full chord,
 //   go (Run MD / Run RETIS / Restart): a pickup that climbs to the fifth over I – V, tidy (repair, old folders
 //   deleted): a pentatonic run down that lands on I, stop: a calm amen cadence (IV – I), insight (analysis done):
 //   a turn up to the octave, open (another project): so do mi over I, a step higher per warmer temperature of a series, converged: the fanfare of a finished lesson, IV – V – I under a run up to the
@@ -1298,21 +1298,21 @@ const MOTIF = {
               [24, 2 * E8, 2.0, 0.1, true], ...chord([-24, -12, -5, 4, 7, 12, 16], 2 * E8, 2.2, 0.026),
               [28, 3 * E8, 0.9, 0.03], [31, 3.5 * E8, 0.9, 0.03], [36, 4 * E8, 1.2, 0.032], [40, 4.5 * E8, 1.4, 0.026]],
 };
-// the home button: a short soft drum tap like a key click (a wooden tock: a sine thump that drops in pitch, a
-// faint click of filtered noise on top), dry, about 0.15 s, so it never sounds like a phrase or an error
+// the home button: a crisp key knack (a sharp click of bright noise over a short woody tock that drops in pitch),
+// dry and about 60 ms, so it never sounds like a phrase or an error
 function playTap() {
   if (!soundOn()) return;
   try {
     audioOut(); const dest = AUDIO._dry, t = AUDIO.currentTime + 0.02, r = AUDIO.sampleRate;
     const o = AUDIO.createOscillator(), og = AUDIO.createGain();
-    o.type = "sine"; o.frequency.setValueAtTime(420, t); o.frequency.exponentialRampToValueAtTime(190, t + 0.05);
-    og.gain.setValueAtTime(0.0001, t); og.gain.exponentialRampToValueAtTime(0.22, t + 0.002); og.gain.exponentialRampToValueAtTime(0.0001, t + 0.14);
-    o.connect(og); og.connect(dest); o.start(t); o.stop(t + 0.16);
-    const n = Math.floor(0.02 * r), buf = AUDIO.createBuffer(1, n, r), d = buf.getChannelData(0);
-    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n) ** 3;
-    const src = AUDIO.createBufferSource(), bp = AUDIO.createBiquadFilter(), ng = AUDIO.createGain();
-    src.buffer = buf; bp.type = "bandpass"; bp.frequency.value = 2600; bp.Q.value = 1.2; ng.gain.value = 0.1;
-    src.connect(bp); bp.connect(ng); ng.connect(dest); src.start(t);
+    o.type = "triangle"; o.frequency.setValueAtTime(1500, t); o.frequency.exponentialRampToValueAtTime(700, t + 0.025);
+    og.gain.setValueAtTime(0.0001, t); og.gain.exponentialRampToValueAtTime(0.2, t + 0.001); og.gain.exponentialRampToValueAtTime(0.0001, t + 0.05);
+    o.connect(og); og.connect(dest); o.start(t); o.stop(t + 0.06);
+    const n = Math.floor(0.012 * r), buf = AUDIO.createBuffer(1, n, r), d = buf.getChannelData(0);
+    for (let i = 0; i < n; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / n) ** 4;
+    const src = AUDIO.createBufferSource(), hp = AUDIO.createBiquadFilter(), ng = AUDIO.createGain();
+    src.buffer = buf; hp.type = "highpass"; hp.frequency.value = 3000; ng.gain.value = 0.35;
+    src.connect(hp); hp.connect(ng); ng.connect(dest); src.start(t);
   } catch (e) { /* no audio in this browser: silent */ }
 }
 function playMotif(name, shift = 0) {
