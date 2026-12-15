@@ -327,7 +327,7 @@ def code_reads_mixed_rows(tdir: str) -> bool:
         f = os.path.join(r, "infretis", "classes", "packedstore.py")
         if os.path.isfile(f):
             with open(f, encoding="utf-8") as fh:
-                return FIXED_MARK in fh.read()
+                return FIXED_MARK in fh.read().lower()
     return False
 
 

@@ -1175,6 +1175,16 @@ def test_stop_when_converged(tmp_path, monkeypatch):
     assert C.converged([h(100, .2), h(200, .2), h(200, .2), h(300, .2)], .05, 3, 10) is None        # no new paths
     assert C.converged([h(100, .2, 3), h(200, .2, 3), h(300, .2, 3), h(400, .2, 3)], .05, 3, 10) is None  # few reactive
     assert C.converged([h(100, .2, 20, False)] * 4, .05, 3, 10) is None                             # not production
+    # the block error has to be below converge_max_err (default 40 %), the skipped start has to suffice
+    stable = [h(100, 1.5), h(200, 1.5), h(300, 1.51), h(400, 1.5)]
+    assert C.converged(stable, .05, 3, 10) and C.converged(stable, .05, 3, 10, 0.4) is None
+    assert C.DEFAULTS["converge_max_err"] == 0.4
+    low = [h(100, .3), h(200, .3), h(300, .3), dict(h(400, .3), skip_ok=False)]
+    assert C.converged(low, .05, 3, 10, 0.4) is None
+    low[-1].update(skip_ok=True, skip_text="the second half agrees")
+    assert "below 40 %" in C.converged(low, .05, 3, 10, 0.4) and "second half agrees" in C.converged(low, .05, 3, 10, 0.4)
+    low[-1]["skip_ok"] = None                                                                    # no verdict: no block
+    assert C.converged(low, .05, 3, 10, 0.4)
 
     s = system(workdir=str(tmp_path))
     for t in s["transitions"]:
@@ -1570,6 +1580,16 @@ def test_analysis_converged_rule(tmp_path):
         (tmp_path / "inspect.json").write_text(json.dumps(res))
     put(0.3, 1.1)
     assert "block error 30 %" in G.analysis_converged(str(tmp_path))
+    put(0.45, 1.1)
+    assert G.analysis_converged(str(tmp_path)) is None          # block error above converge_max_err (40 %)
+    res = json.loads((tmp_path / "inspect.json").read_text())
+    (tmp_path / "infretis.toml").write_text("[infinit]\nsteps_per_iter = [10, 20, 1000]\ncstep = 2\n"
+                                            "[designer]\nconverge_max_err = 0.5\n")
+    assert "block error 45 % (< 50 %)" in G.analysis_converged(str(tmp_path))   # the run's own limit
+    res["skip_check"] = {"ok": False}
+    (tmp_path / "inspect.json").write_text(json.dumps(res))
+    assert G.analysis_converged(str(tmp_path)) is None          # the start of the run still biases the rate
+    (tmp_path / "infretis.toml").write_text("[infinit]\nsteps_per_iter = [10, 20, 1000]\ncstep = 2\n")
     put(0.6, 1.1)
     assert G.analysis_converged(str(tmp_path)) is None          # block error too large
     put(0.3, 1.5)
@@ -1812,6 +1832,49 @@ def test_generate_computes_the_order_parameters_on_the_md(tmp_path):
     assert any(m.startswith("λ on the state MDs (MD page)") for m in r["made"]), r["made"]
     st = S.api_md_stats({"system": s}, str(tmp_path))                     # cached: no compute flag needed
     assert st["bound_to_free"]["keys"]["a"]["frames_total"] == 25 and not st["bound_to_free"].get("needs_compute")
+
+
+def test_skip_verdict():
+    """Rate of the second half of the paths against the rate without the first 10 %: nested, so the spread of the
+    difference is sqrt(err_half^2 - err^2) (at least err_half / 2)."""
+    from infretis.tools.designer import pages as P
+
+    ok = P.skip_verdict(1e-8, 0.2, 1.2e-8, 0.3)
+    assert ok["ok"] is True and abs(ok["z"] - np.log(1.2) / (0.3 ** 2 - 0.2 ** 2) ** 0.5) < 1e-12
+    bad = P.skip_verdict(1e-8, 0.1, 3e-8, 0.15)
+    assert bad["ok"] is False and bad["z"] > 2 and "still biases" in bad["text"]
+    assert P.skip_verdict(1e-8, 0.2, 0.0, None)["ok"] is None and P.skip_verdict(None, None, 1e-8, 0.2)["ok"] is None
+    assert abs(P.skip_verdict(1e-8, 0.3, 1.1e-8, 0.3)["z"] - np.log(1.1) / 0.15) < 1e-12   # equal errors: err_half / 2
+
+
+def test_regenerate_unconverges_a_run_stopped_above_the_error_limit(tmp_path, monkeypatch):
+    """A run that the automatic stop stopped at a block error above converge_max_err (an older rule) is flagged;
+    Regenerate (settings) sets its converged.json aside, so Run RETIS continues it with the automatic stop."""
+    import tomli
+
+    monkeypatch.setattr(G, "job_active", lambda folder: None)
+    s = system(workdir=str(tmp_path))
+    for t in s["transitions"]:
+        t["interfaces"] = [0.8, 2.9] if t["id"] == "t1" else [-2.9, -0.8]
+    G.generate(s, str(tmp_path))
+    run = tmp_path / "transitions" / "bound_to_free"
+    (run / "load").mkdir()
+    conv = {"reason": "stable", "checks": [{"rel_err": 1.53, "paths": 900, "reactive": 30}]}
+    (run / "converged.json").write_text(json.dumps(conv))
+    assert "153 %, above 40 %" in G.stale_converged(str(run))
+    assert G.status(s, str(tmp_path))["bound_to_free"]["converged_stale"]
+    assert G.stale_converged(str(run), 2.0) is None
+    plan = S.api_regenerate({"system": s, "mode": "settings", "names": ["bound_to_free"], "dry": True}, str(tmp_path))
+    it = [x for x in plan["items"] if x["name"] == "bound_to_free"][0]
+    assert it["ok"] and "no longer counts" in it["action"] and (run / "converged.json").exists()
+    S.api_regenerate({"system": s, "mode": "settings", "names": ["bound_to_free"], "dry": False}, str(tmp_path))
+    assert not (run / "converged.json").exists() and not (run / "autostop_off").exists()
+    assert [f for f in os.listdir(run) if f.startswith("converged_")] and not G.run_converged(str(run))
+    assert tomli.load(open(run / "infretis.toml", "rb"))["designer"]["converge_max_err"] == 0.4
+    # below the limit it stays converged
+    conv["checks"][0]["rel_err"] = 0.3
+    (run / "converged.json").write_text(json.dumps(conv))
+    assert G.stale_converged(str(run)) is None
 
 
 def test_regenerate_clears_every_inspection_request(tmp_path, monkeypatch):

@@ -1118,6 +1118,47 @@ def run_anew(workdir: str, run: str) -> str:
     return aside
 
 
+SKIP_CHECK = {"min_paths": 200, "skip": 0.5, "z": 2.0}
+
+
+def skip_verdict(rate: Optional[float], rel: Optional[float], rate_h: Optional[float],
+                 rel_h: Optional[float]) -> Dict[str, Any]:
+    """Compare the rate without the first 10 % of the paths (the analysis) with the rate of the second half alone.
+
+    If the paths of the start were not yet in equilibrium, dropping more of them moves the rate beyond its
+    error. The two are nested (the second half is part of the 90 %), so the spread of their difference is
+    sqrt(err_half^2 - err^2), at least half of err_half (block errors are noisy). ok: |z| <= 2; None: no verdict."""
+    out: Dict[str, Any] = {"skip": SKIP_CHECK["skip"], "rate_half": rate_h, "rel_err_half": rel_h, "z": None, "ok": None}
+    if not rate or rate <= 0 or rel is None:
+        out["text"] = "no rate yet"
+        return out
+    if not rate_h or rate_h <= 0 or rel_h is None:
+        out["text"] = "the second half of the paths has no reactive path yet (no verdict)"
+        return out
+    sig = max(rel_h ** 2 - rel ** 2, 0.25 * rel_h ** 2) ** 0.5
+    z = float(np.log(rate_h / rate) / sig)
+    out["z"], out["ok"] = z, abs(z) <= SKIP_CHECK["z"]
+    head = (f"the second half of the paths alone gives {100 * (rate_h / rate - 1):+.0f} % "
+            f"(± {100 * rel_h:.0f} %, z = {z:+.1f})")
+    out["text"] = (head + ": the start of the run does not bias the rate" if out["ok"] else
+                   head + ": the start of the run still biases the rate; more paths dilute it (10 % are skipped)")
+    return out
+
+
+def _skip_check(work: str, n: int, rate: Optional[float], rel: Optional[float]) -> Dict[str, Any]:
+    """skip_verdict from a second inft wham on the same data that skips the first half."""
+    proc = subprocess.run(["inft", "wham", "-toml", "all.toml", "-data", "all.txt", "-nskip",
+                           str(int(n * SKIP_CHECK["skip"])), "-folder", "wham_half"],
+                          cwd=work, capture_output=True, text=True, timeout=1800)
+    w = os.path.join(work, "wham_half")
+    if proc.returncode != 0 or not os.path.isfile(os.path.join(w, "runav_rate.txt")):
+        return {"ok": None, "text": "the check without the first half failed: " + (proc.stderr or proc.stdout)[-300:]}
+    r = _table(os.path.join(w, "runav_rate.txt"))
+    rate_h = float(r[-1, 2]) if r.size and r.shape[1] > 2 else None
+    rel_h = (_err_avg(os.path.join(w, "errRATE.txt")) + [None, None])[1]
+    return skip_verdict(rate, rel, rate_h, rel_h)
+
+
 def run_wham(system: Dict[str, Any], tdir: str) -> Dict[str, Any]:
     """inft wham on the round wham_input picks; the results reduced to plain lists."""
     if not os.path.isdir(os.path.join(tdir, "load")):
@@ -1178,6 +1219,8 @@ def run_wham(system: Dict[str, Any], tdir: str) -> Dict[str, Any]:
         last = lambda a: float(a[-1, 2]) if a.size and a.shape[1] > 2 else None  # noqa: E731
         out["summary"] = {"rate": last(rate), "flux": last(flux),
                           "pcross_b": float(pc[-1, 1]) if pc.size else None}
+        if not combo and n >= SKIP_CHECK["min_paths"]:   # does the skipped start (10 %) suffice?
+            out["skip_check"] = _skip_check(work, n, out["summary"]["rate"], out["rel_err"]["rate"])
         eng = system["engine"]
         try:
             from infretis.tools.designer.engines import ENGINES
@@ -1209,7 +1252,8 @@ INPLACE_TOML = [("zero_momentum", ("simulation", "tis_set", "zero_momentum")),
                 ("delete_old", ("output", "delete_old")),  # setting keep_frames
                 ("stop_when_converged", ("designer", "stop_when_converged")),
                 ("converge_every", ("designer", "converge_every")), ("converge_tol", ("designer", "converge_tol")),
-                ("converge_checks", ("designer", "converge_checks"))]
+                ("converge_checks", ("designer", "converge_checks")),
+                ("converge_max_err", ("designer", "converge_max_err"))]
 KEPT_IN_PLACE = ("kept as they are: workers, seed, storage, order parameter/safeguard and interfaces (Start anew for "
                  "those); the CV columns of the CV library follow the settings (λ does not change)")
 
@@ -1395,6 +1439,12 @@ def _regen_run_plan(system: Dict[str, Any], spec: Dict[str, Any], tdir: str, mod
     if fail and not fail["inspected"]:
         item["ok"] = True
         item["action"] += f"; the failed job {fail['job']} ({fail['reason'] or fail['state']}) counts as inspected"
+    # stopped as converged under an older rule (block error above converge_max_err): no longer converged
+    stale = gen.stale_converged(tdir, _get(new, ("designer", "converge_max_err")))
+    if stale:
+        item["ok"] = item["_unconverge"] = True
+        item["action"] += (f"; its automatic stop no longer counts ({stale}): converged.json is kept as "
+                           "converged_<time>.json and Run RETIS continues the run, with the automatic stop")
     item["note"] = KEPT_IN_PLACE + ("; " + item["cv_note"] if item.get("cv_note") else "")
     return item
 
@@ -1488,6 +1538,13 @@ def regenerate(system: Dict[str, Any], workdir: str, mode: str, names: Optional[
                     with open(os.path.join(d, "adjustments.log"), "a", encoding="utf-8") as fh:
                         fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + "  regenerate (settings): " + "; ".join(it["changes"]) + "\n")
                 it["done"] = ("applied: " + "; ".join(it["changes"])) if it["changes"] else "settings already applied"
+                if it.get("_unconverge") and os.path.isfile(os.path.join(d, "converged.json")):
+                    kept = f"converged_{stamp}.json"
+                    os.replace(os.path.join(d, "converged.json"), os.path.join(d, kept))
+                    with open(os.path.join(d, "adjustments.log"), "a", encoding="utf-8") as fh:
+                        fh.write(time.strftime("%Y-%m-%d %H:%M:%S") + f"  regenerate (settings): converged.json -> {kept} "
+                                 "(stopped above converge_max_err): not converged\n")
+                    it["done"] += f"; converged.json kept as {kept}: not converged anymore, Run RETIS continues it"
             # written anew or with new settings: that answers a failed last job (the old log can stay in a folder
             # written anew in place), so Run RETIS / Run MD take it at once, without a separate inspection
             fail = gen.failure(d) if os.path.isdir(d) else None

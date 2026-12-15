@@ -178,7 +178,7 @@ def test_generate_and_regenerate_with_cvs(tmp_path, monkeypatch):
     tomli_w.dump(before, open(run2 / "restart.toml", "wb"))
     s2["cvs"] = [{"name": "x0", "kind": "distance", "atoms": "1 2"}]
     it = {i["name"]: i for i in P.regenerate(s2, str(tmp_path / "b"), "settings", dry=True)["items"]}["bound_to_free"]
-    assert it["ok"] and any("CV columns none -> x0" in c for c in it["changes"])
+    assert it["ok"] and any("CV columns none -> x0" in c for c in it["changes"]), (it["action"], it.get("cv_note"))
     P.regenerate(s2, str(tmp_path / "b"), "settings", names=["bound_to_free"], dry=False)
     for f in ("infretis.toml", "restart.toml"):
         c = tomli.load(open(run2 / f, "rb"))

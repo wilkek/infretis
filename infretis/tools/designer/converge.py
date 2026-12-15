@@ -9,7 +9,9 @@ as the RETIS page (inft wham on the current round) and notes the relative block
 error of the rate in ``convergence.json``. In the production round, with at least
 ``converge_min_reactive`` reactive paths, the run has converged when the block
 error changed by less than ``converge_tol`` (relative) from one check to the next
-``converge_checks`` times in a row, each check with new paths. It then writes
+``converge_checks`` times in a row, each check with new paths, the last one is below
+``converge_max_err`` (0.4 = 40 %) and the skipped start of the paths suffices (the rate
+of the second half alone agrees with it, pages.skip_verdict). It then writes
 ``converged.json`` and stops the job (scancel of its own SLURM job; infretis keeps
 restart.toml after every move, so Restart continues the run if wanted). Only the
 checks of the current job count: a restarted run needs new stable checks.
@@ -26,7 +28,8 @@ from typing import Any, Dict, List, Optional
 
 import tomli
 
-DEFAULTS = {"converge_every": 30.0, "converge_tol": 0.05, "converge_checks": 3, "converge_min_reactive": 10}
+DEFAULTS = {"converge_every": 30.0, "converge_tol": 0.05, "converge_checks": 3, "converge_min_reactive": 10,
+            "converge_max_err": 0.4}
 
 
 def logical_abspath(path: str) -> str:
@@ -70,8 +73,10 @@ def in_production(tdir: str) -> bool:
     return bool(rounds) and int(inf.get("cstep", -1)) >= len(rounds) - 1
 
 
-def converged(history: List[Dict[str, Any]], tol: float, checks: int, min_reactive: int) -> Optional[str]:
-    """Why the checks of this job show a block error that does not move anymore (None: not yet)."""
+def converged(history: List[Dict[str, Any]], tol: float, checks: int, min_reactive: int,
+              max_err: Optional[float] = None) -> Optional[str]:
+    """Why the checks of this job show a block error that does not move anymore, below max_err, with a skipped
+    start that suffices (None: not yet). A check whose skip test has no verdict (skip_ok None) does not block."""
     good = [h for h in history if h.get("production") and h.get("rel_err") is not None
             and h.get("reactive", 0) >= min_reactive]
     if len(good) < checks + 1:
@@ -82,9 +87,18 @@ def converged(history: List[Dict[str, Any]], tol: float, checks: int, min_reacti
             return None
         if abs(b["rel_err"] - a["rel_err"]) > tol * a["rel_err"]:
             return None
+    if max_err is not None and last[-1]["rel_err"] > max_err:
+        return None
+    if last[-1].get("skip_ok") is False:
+        return None
     errs = ", ".join(f"{100 * h['rel_err']:.1f} %" for h in last)
-    return (f"the block error of the rate changed by less than {100 * tol:.0f} % in {checks} checks in a row "
-            f"({errs}; {last[-1]['paths']} paths, {last[-1]['reactive']} reactive)")
+    why = (f"the block error of the rate changed by less than {100 * tol:.0f} % in {checks} checks in a row "
+           f"({errs}; {last[-1]['paths']} paths, {last[-1]['reactive']} reactive)")
+    if max_err is not None:
+        why += f", below {100 * max_err:.0f} %"
+    if last[-1].get("skip_ok"):
+        why += f"; {last[-1].get('skip_text')}"
+    return why
 
 
 def check(tdir: str) -> Dict[str, Any]:
@@ -97,6 +111,10 @@ def check(tdir: str) -> Dict[str, Any]:
     entry = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "production": in_production(tdir), "status": res.get("status"),
              "source": res.get("source"), "paths": int(res.get("n_paths") or 0), "reactive": int(res.get("reactive") or 0),
              "rel_err": (res.get("rel_err") or {}).get("rate"), "rate": (res.get("summary") or {}).get("rate")}
+    sc = res.get("skip_check")
+    if sc:
+        entry.update({"skip_ok": sc.get("ok"), "skip_z": sc.get("z"), "rate_half": sc.get("rate_half"),
+                      "skip_text": sc.get("text")})
     return entry
 
 
@@ -150,7 +168,7 @@ def watch(tdir: str, pid: Optional[int] = None, once: bool = False) -> Optional[
         saved["settings"] = s
         with open(hist_file, "w", encoding="utf-8") as fh:
             json.dump(saved, fh, indent=1)
-        why = converged(mine, s["converge_tol"], s["converge_checks"], s["converge_min_reactive"])
+        why = converged(mine, s["converge_tol"], s["converge_checks"], s["converge_min_reactive"], s["converge_max_err"])
         if why:
             with open(os.path.join(tdir, "converged.json"), "w", encoding="utf-8") as fh:
                 json.dump({"time": entry["time"], "job": job, "reason": why, "checks": mine[-(s["converge_checks"] + 1):]},

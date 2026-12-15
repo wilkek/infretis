@@ -74,6 +74,7 @@ DEFAULTS = {
     "converge_every": 30,           # minutes between two checks
     "converge_tol": 0.05,           # relative change of the block error that counts as "does not move"
     "converge_checks": 3,           # that many stable checks in a row
+    "converge_max_err": 0.4,        # and the block error below this (relative)
     "md_time": "24:00:00",
     "probe_nsteps": 500,
     "probe_subcycles": "",
@@ -175,12 +176,19 @@ SETTINGS_HELP = {
     "stop_when_converged": "Stop a run by itself once the relative block error of its rate does not move anymore (yes, "
                            "default): run.sh checks it every converge_every minutes in the production round (the RETIS "
                            "page's analysis; at least 10 reactive paths) and stops the job after converge_checks checks in "
-                           "a row that changed it by less than converge_tol, noting why in converged.json. Run RETIS skips "
+                           "a row that changed it by less than converge_tol, with the error below converge_max_err and "
+                           "a skipped start that suffices, noting why in converged.json. Run RETIS skips "
                            "a converged run; ▶ Restart on its RETIS sheet continues it without this stop (to get the "
                            "error further down).",
     "converge_every": "Minutes between two convergence checks of a running run (each is an inft wham on its data).",
     "converge_tol": "Relative change of the rate's block error between two checks that counts as 'does not move' (0.05 = 5 %).",
     "converge_checks": "Number of stable checks in a row (each with new paths) before a run is stopped as converged.",
+    "converge_max_err": "The automatic stop also needs the rate's relative block error below this (0.4 = 40 %): a "
+                        "block error that stopped moving at 150 % is not a result yet. Each check also tests the "
+                        "skipped start of the run (the first 10 % of the paths): the rate of the second half of "
+                        "the paths alone must agree with it (within 2 sigma), else the start still biases the "
+                        "rate and the run goes on. A run stopped earlier above this error counts as not "
+                        "converged once Regenerate (settings) applies it: Run RETIS continues it.",
     "forbid_other_states": "Safeguard (default yes): a trial path of a run that enters another state of the scheme (neither "
                            "its start state nor one of its end states, e.g. mono9 in the run free -> mono7) is rejected. Each "
                            "other state is recognised by the order parameter of an arrow that ends in it (90 % of the way "
@@ -731,7 +739,7 @@ def build_config(system: Dict[str, Any], spec: Dict[str, Any], op_section: Dict[
                 "interface_margin": float(s["interface_margin"]), "md_skip": float(s["md_skip"]),
                 "stop_when_converged": str(s.get("stop_when_converged", "yes")).lower() not in ("no", "false", "0"),
                 "converge_every": float(s["converge_every"]), "converge_tol": float(s["converge_tol"]),
-                "converge_checks": int(s["converge_checks"])}
+                "converge_checks": int(s["converge_checks"]), "converge_max_err": float(s["converge_max_err"])}
     if t.get("lambda_b") not in (None, "") and not spec.get("override"):
         designer["lambda_b_hand"] = float(t["lambda_b"])   # place_interfaces keeps it (lambda_A from the MD)
     mirror = mirror_of(system, spec)
@@ -2132,14 +2140,41 @@ def job_active(folder: str) -> Optional[Dict[str, Any]]:
 
 
 # when the rate of a run's last analysis counts as converged (the rule of the hand-made rate figures)
-CONVERGED_RULE = {"max_rel_err": 0.5, "tail": 0.2, "max_drift": 0.3, "min_reactive": 100}
+CONVERGED_RULE = {"tail": 0.2, "max_drift": 0.3, "min_reactive": 100}
+
+
+def run_max_err(tdir: str) -> float:
+    """The block error a run must be below to count as converged: its [designer] converge_max_err, else the default."""
+    from infretis.tools.designer import converge
+
+    try:
+        return float(converge.settings(tdir)["converge_max_err"])
+    except (OSError, ValueError, KeyError):
+        return float(converge.DEFAULTS["converge_max_err"])
+
+
+def stale_converged(tdir: str, max_err: Optional[float] = None) -> Optional[str]:
+    """Why the run's converged.json no longer counts (stopped above converge_max_err: the given one, else the run's,
+    or while the skipped start still biased the rate), else None."""
+    conv = run_converged(tdir)
+    if not conv:
+        return None
+    last = (conv.get("checks") or [{}])[-1]
+    err = last.get("rel_err")
+    max_err = run_max_err(tdir) if max_err is None else float(max_err)
+    if err is not None and err > max_err:
+        return f"it stopped at a block error of {100 * err:.0f} %, above {100 * max_err:.0f} %"
+    if last.get("skip_ok") is False:
+        return "it stopped while the start of the run still biased the rate"
+    return None
 
 
 def analysis_converged(tdir: str) -> Optional[str]:
     """Why the rate of the run's last analysis (inspect.json, the RETIS page's Analyse) counts as converged, else None.
 
-    In the production round, with the block error of the rate below 50 %, the running average over the last 20 % of
-    the paths within 30 % of the final value and at least 100 reactive paths. Unlike the automatic stop (converge.py,
+    In the production round, with the block error of the rate below the run's converge_max_err (default 40 %), the
+    running average over the last 20 % of the paths within 30 % of the final value, at least 100 reactive paths and
+    no sign that the skipped start of the run still biases the rate (skip_check). Unlike the automatic stop (converge.py,
     which needs checks of its own job) it works on any run, also a linked one or one that keeps running."""
     r = CONVERGED_RULE
     try:
@@ -2154,13 +2189,16 @@ def analysis_converged(tdir: str) -> Optional[str]:
     rel = (res.get("rel_err") or {}).get("rate")
     reactive = int(res.get("reactive") or 0)
     pts = [(float(x), float(y)) for x, y in (res.get("rate") or []) if x is not None and y is not None]
-    if not rate or rate <= 0 or rel is None or rel >= r["max_rel_err"] or reactive < r["min_reactive"] or len(pts) < 5:
+    max_err = run_max_err(tdir)
+    if not rate or rate <= 0 or rel is None or rel >= max_err or reactive < r["min_reactive"] or len(pts) < 5:
+        return None
+    if (res.get("skip_check") or {}).get("ok") is False:
         return None
     tail = [y for x, y in pts if x >= (1 - r["tail"]) * pts[-1][0]]
     drift = max(abs(y - rate) for y in tail) / rate
     if drift >= r["max_drift"]:
         return None
-    return (f"block error {100 * rel:.0f} % (< {100 * r['max_rel_err']:.0f} %), the running rate stayed within "
+    return (f"block error {100 * rel:.0f} % (< {100 * max_err:.0f} %), the running rate stayed within "
             f"{100 * drift:.0f} % of its final value over the last {100 * r['tail']:.0f} % of the paths, "
             f"{reactive} reactive paths ({res.get('source', 'last analysis')})")
 
@@ -2197,6 +2235,7 @@ def status(system: Dict[str, Any], workdir: str) -> Dict[str, Any]:
                                 "to": [st[x]["name"] for x in spec["targets"]],
                                 "op": (spec["op"] or {}).get("label", ""), "workers": s.get("workers"),
                                 "excluded": excluded(t), "outcome": run_outcome(tdir), "converged": run_converged(tdir),
+                                "converged_stale": stale_converged(tdir),
                                 "autostop_off": os.path.isfile(os.path.join(tdir, "autostop_off")),
                                 "linked": linked_run(tdir)}
         if info["exists"] and os.path.isfile(os.path.join(tdir, "infretis.toml")):
