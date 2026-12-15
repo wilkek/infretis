@@ -5469,11 +5469,11 @@ const SONGS = [
 ];
 let SONG_POS = 0;
 const SONG_NEXT = ["Buruh Tani (Safi'i Kemamang)", "Le Temps des cerises (Renard)"];   // asked-for songs: played next once, before the shuffle goes on
-function songNow() {   // a shuffle: a new melody (one not heard yet) after each finished song and at every start of the server; all heard, the bag starts again
+function songNow() {   // a shuffle: every start of the server draws a melody not heard yet (asked-for ones first); the song repeats until then; all heard, the bag starts again
   let st = {};
   try { st = JSON.parse(localStorage.getItem("designer.song") || "{}"); } catch (e) { st = {}; }
   const start = SERVER_START || st.start || "first";   // the server's start once known (no second draw while it loads)
-  if (st.start !== start || st.done || !SONGS.some(x => x.name === st.name)) {
+  if (st.start !== start || !SONGS.some(x => x.name === st.name)) {
     let played = (st.played || []).filter(n => SONGS.some(x => x.name === n));
     const queued = st.queued || [], wish = SONG_NEXT.find(n => !queued.includes(n) && SONGS.some(x => x.name === n));
     let pool = SONGS.filter(x => !played.includes(x.name) && x.name !== st.name);
@@ -5483,9 +5483,6 @@ function songNow() {   // a shuffle: a new melody (one not heard yet) after each
     localStorage.setItem("designer.song", JSON.stringify(st)); SONG_POS = 0;
   }
   return SONGS.find(x => x.name === st.name);
-}
-function songDone() {   // the last note of the song: the next click draws a new one
-  try { const st = JSON.parse(localStorage.getItem("designer.song") || "{}"); st.done = true; localStorage.setItem("designer.song", JSON.stringify(st)); } catch (e) { /* silent */ }
 }
 const PAGE_LOADED = Date.now();
 // in rhythm: every note has its length (d, in eighths of e seconds) and the tempo follows the hand: the pace of the
@@ -5508,7 +5505,7 @@ function logoNote() {
     bell(NOTE(n), at, ring, 0.1, false, 0.006); bell(NOTE(n - 12), at, ring, 0.025, false, 0.01);
   } catch (e2) { /* silent */ }
   SONG_POS++;
-  if (SONG_POS % song.n.length === 0) { log("♪ " + song.name, "ok"); songDone(); }
+  if (SONG_POS % song.n.length === 0) log("♪ " + song.name, "ok");
 }
 const brand = document.querySelector("header .brand");
 brand.onclick = logoNote; brand.style.cursor = "pointer";
