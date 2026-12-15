@@ -502,8 +502,17 @@ Workflow on the page:
    analysis and notes the rate's relative block error in `convergence.json`.
    In the production round, with at least 10 reactive paths, it stops the job
    (scancel) once that error changed by less than `converge_tol` (5 %) in
-   `converge_checks` (3) checks in a row, each with new paths, and writes why
-   in `converged.json`. Run RETIS skips a converged run; ▶ Continue on its
+   `converge_checks` (3) checks in a row, each with new paths, the last one
+   below `converge_max_err` (40 %), and the skipped start of the run suffices,
+   and writes why in `converged.json`. The skip check: the analysis drops the
+   first 10 % of the production paths; a second `inft wham` on the second
+   half alone must give a rate within 2 sigma of it (nested samples: sigma =
+   sqrt(err_half^2 - err^2), at least err_half / 2), else the start still
+   biases the rate and the run goes on (more paths dilute the start). The
+   RETIS sheet shows the result as "start of the run". A run stopped under an
+   older rule above `converge_max_err` is flagged; Regenerate (settings) sets
+   its `converged.json` aside and Run RETIS continues it with the automatic
+   stop. Run RETIS skips a converged run; ▶ Continue on its
    RETIS sheet runs it on without the automatic stop (`autostop_off`), to get
    the error further down. Regenerate (apply the current settings) brings
    the new run.sh and these settings to runs that have started.

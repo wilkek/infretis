@@ -536,11 +536,14 @@ def _rows(path: str) -> int:
 
 
 def setup_combination(tdir: str) -> Optional[Dict[str, Any]]:
-    """In the setup rounds of infinit: the rounds so far combined, as infinit does it after each round
-    (combo_<cstep> = rounds 0 .. cstep-1, plus the running round); None in production, before the first round
-    and when lambda_A / lambda_B moved (infinit then starts the combination anew, so does this).
+    """In the setup rounds of infinit: the rounds so far combined, as infinit combines them after each round, but in
+    time order (round 0, 1, ..., the running round) instead of infinit's interleaved combo_<cstep>.txt, so that the
+    running averages, the block errors and a skipped start follow the order in which the paths were made. Round r
+    is infretis_<r+1>.toml + infretis_data_<r+1>.txt; the start of each round is skipped as infinit does ([infinit]
+    skip x its paths). Only the rounds since lambda_A / lambda_B last moved (infinit then starts the combination
+    anew, so does this). None in production, before the first round and when there is nothing to combine.
 
-    Returns {tomls, datas, skip, what} for inftools' combine_data."""
+    Returns {tomls, datas, skip, what} for inftools' combine_data (keep_order)."""
     cur_toml = os.path.join(tdir, "restart.toml")
     if not os.path.isfile(cur_toml):
         cur_toml = os.path.join(tdir, "infretis.toml")
@@ -551,26 +554,35 @@ def setup_combination(tdir: str) -> Optional[Dict[str, Any]]:
     cstep = int(inf.get("cstep", -1))
     if cstep < 0 or not rounds or cstep >= len(rounds) - 1:
         return None                                    # not started, or production: that round alone
+    frac = float(inf.get("skip", 0.1))
+    ri = (cfg.get("simulation") or {}).get("interfaces") or []
+    done = []                                          # (round, toml, data, rows), newest first
+    for r in range(cstep - 1, -1, -1):
+        rtoml, rdata = os.path.join(tdir, f"infretis_{r + 1}.toml"), os.path.join(tdir, f"infretis_data_{r + 1}.txt")
+        if not (os.path.isfile(rtoml) and os.path.isfile(rdata)):
+            break
+        with open(rtoml, "rb") as fh:
+            ci = ((tomli.load(fh).get("simulation") or {}).get("interfaces")) or []
+        if len(ci) < 2 or len(ri) < 2 or abs(ci[0] - ri[0]) > 1e-12 or abs(ci[-1] - ri[-1]) > 1e-12:
+            break                                      # lambda_A / lambda_B moved: the rounds before do not combine
+        n = _rows(rdata)
+        if n - int(n * frac) >= 1:
+            done.append((r, rtoml, rdata, n))
+    done.reverse()
+    tomls = [d[1] for d in done]
+    datas = [d[2] for d in done]
+    skip = [int(d[3] * frac) for d in done]
+    parts = [f"round {d[0]}" for d in done]
     data = os.path.join(tdir, (cfg.get("output") or {}).get("data_file", "infretis_data.txt"))
     n_cur = _rows(data) if os.path.isfile(data) else 0
-    ctoml, cdata = os.path.join(tdir, f"combo_{cstep}.toml"), os.path.join(tdir, f"combo_{cstep}.txt")
-    tomls, datas, skip, parts = [], [], [], []
-    if os.path.isfile(ctoml) and os.path.isfile(cdata) and _rows(cdata) >= 2:
-        with open(ctoml, "rb") as fh:
-            ci = (tomli.load(fh).get("simulation") or {}).get("interfaces") or []
-        ri = (cfg.get("simulation") or {}).get("interfaces") or []
-        if len(ci) >= 2 and len(ri) >= 2 and abs(ci[0] - ri[0]) < 1e-12 and abs(ci[-1] - ri[-1]) < 1e-12:
-            tomls.append(ctoml); datas.append(cdata); skip.append(0)
-            parts.append(f"rounds 0-{cstep - 1}" if cstep > 1 else "round 0")
     if n_cur >= 2:
         tomls.append(cur_toml); datas.append(data)
-        # the start of a round is skipped as infinit does ([infinit] skip x the steps done in it)
-        skip.append(int(int((cfg.get("current") or {}).get("cstep", 0)) * float(inf.get("skip", 0.1))))
+        skip.append(int(int((cfg.get("current") or {}).get("cstep", 0)) * frac))
         parts.append(f"running round {cstep} ({n_cur} paths)")
-    if not tomls or (len(tomls) == 1 and tomls[0] == cur_toml):
+    if len(tomls) < 2:
         return None                                    # nothing to combine with: the running round alone
     return {"tomls": tomls, "datas": datas, "skip": skip,
-            "what": "setup rounds combined: " + " + ".join(parts) + f" of {len(rounds) - 1} setup rounds"}
+            "what": "setup rounds combined in time order: " + ", ".join(parts) + f" of {len(rounds) - 1} setup rounds"}
 
 
 def wham_input(tdir: str) -> Optional[Tuple[str, str, str]]:
@@ -799,7 +811,11 @@ def _combo_work(tdir: str, combo: Dict[str, Any], work: str) -> Tuple[Dict[str, 
     from inftools.tistools.combine_results import combine_data
 
     with contextlib.redirect_stdout(io.StringIO()):
-        combine_data(tomls=combo["tomls"], datas=combo["datas"], skip=combo["skip"], out=os.path.join(work, "all"))
+        try:   # time order (inftools_packed); older inftools only interleave the rounds
+            combine_data(tomls=combo["tomls"], datas=combo["datas"], skip=combo["skip"], out=os.path.join(work, "all"),
+                         keep_order=True)
+        except TypeError:
+            combine_data(tomls=combo["tomls"], datas=combo["datas"], skip=combo["skip"], out=os.path.join(work, "all"))
     with open(os.path.join(work, "all.toml"), "rb") as fh:
         cfg = tomli.load(fh)
     cfg.setdefault("simulation", {})["load_dir"] = os.path.join(tdir, "load")

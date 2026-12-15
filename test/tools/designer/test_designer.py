@@ -2005,3 +2005,42 @@ def test_play_slurm_job_state_and_fine(tmp_path, monkeypatch):
     # a job squeue no longer knows is gone
     S._write_state(8799, {**st, "jobid": "43"})
     assert S._where(S._read_state(8799)) == "gone"
+
+
+def test_setup_combination_keeps_the_time_order(tmp_path):
+    """The setup rounds are combined in time order (round 0, 1, ..., the running round) from the per-round files,
+    each with the start infinit skips; rounds before a move of lambda_A / lambda_B are left out."""
+    import tomli_w
+    from inftools.misc.data_helper import data_reader
+
+    from infretis.tools.designer import pages as P
+
+    def data(name, pns, intf):
+        ne = len(intf)
+        rows = []
+        for pn in pns:
+            frac = ["1.0", "1.0"] + ["----"] * (ne - 2)
+            rows.append("\t" + "\t".join([str(pn), "5", "0.5"] + frac + frac) + "\t")
+        (tmp_path / name).write_text("# xxx\n" + "\n".join(rows) + "\n")
+
+    def toml(name, intf, cstep, done=0, data_file=None):
+        c = {"simulation": {"interfaces": intf}, "infinit": {"steps_per_iter": [10, 10, 10, 10, 100], "cstep": cstep,
+             "skip": 0.1}, "current": {"cstep": done}, "output": {"data_file": data_file or "infretis_data.txt"}}
+        tomli_w.dump(c, open(tmp_path / name, "wb"))
+
+    old, new = [0.0, 0.5, 1.0], [0.0, 0.3, 0.6, 1.0]
+    toml("infretis_1.toml", [0.0, 0.5, 1.2], 0)          # round 0 ended at another lambda_B: not combined
+    data("infretis_data_1.txt", range(0, 10), [0.0, 0.5, 1.2])
+    toml("infretis_2.toml", old, 1, data_file="infretis_data_2.txt")
+    data("infretis_data_2.txt", range(100, 120), old)
+    toml("infretis_3.toml", new, 2, data_file="infretis_data_3.txt")
+    data("infretis_data_3.txt", range(200, 230), new)
+    toml("restart.toml", new, 3, done=10, data_file="infretis_data_4.txt")
+    data("infretis_data_4.txt", range(300, 310), new)
+    combo = P.setup_combination(str(tmp_path))
+    assert [os.path.basename(t) for t in combo["tomls"]] == ["infretis_2.toml", "infretis_3.toml", "restart.toml"]
+    assert combo["skip"] == [2, 3, 1] and "time order" in combo["what"] and "round 0" not in combo["what"]
+    cfg, n = P._combo_work(str(tmp_path), combo, str(tmp_path))
+    pns = [int(p["pn"]) for p in data_reader(str(tmp_path / "all.txt"))]
+    assert pns == list(range(102, 120)) + list(range(203, 230)) + list(range(301, 310)) and n == len(pns)
+    assert cfg["simulation"]["interfaces"] == [0.0, 0.3, 0.5, 0.6, 1.0]
