@@ -5470,22 +5470,27 @@ const SONGS = [
 let SONG_POS = 0;
 const SONG_NOW = { id: "2026-12-15 buruh tani", name: "Buruh Tani (Safi'i Kemamang)" };   // a song asked for now: played from the next page load on (once per id)
 const SONG_NEXT = ["Buruh Tani (Safi'i Kemamang)", "Le Temps des cerises (Renard)"];   // asked-for songs: played next once, before the shuffle goes on
-function songNow() {   // a shuffle: every start of the server draws a melody not heard yet (asked-for ones first); the song repeats until then; all heard, the bag starts again
+const SONG_PAGE = Math.random().toString(36).slice(2);   // this page load
+function songNow() {   // a shuffle: every page load and every start of the server draws a melody not heard yet (asked-for ones first); within a page the song repeats; all heard, the bag starts again
   let st = {};
   try { st = JSON.parse(localStorage.getItem("designer.song") || "{}"); } catch (e) { st = {}; }
-  const start = SERVER_START || st.start || "first";   // the server's start once known (no second draw while it loads)
+  const save = () => localStorage.setItem("designer.song", JSON.stringify(st));
   if (SONG_NOW.id && st.now !== SONG_NOW.id && SONGS.some(x => x.name === SONG_NOW.name)) {   // asked for right now: switch once, at the next page load
-    st = { ...st, start, now: SONG_NOW.id, name: SONG_NOW.name, played: (st.played || []).filter(n => n !== SONG_NOW.name).concat([SONG_NOW.name]), queued: (st.queued || []).concat([SONG_NOW.name]) };
-    localStorage.setItem("designer.song", JSON.stringify(st)); SONG_POS = 0;
+    st = { ...st, page: SONG_PAGE, start: SERVER_START || "pending", now: SONG_NOW.id, name: SONG_NOW.name,
+           played: (st.played || []).filter(n => n !== SONG_NOW.name).concat([SONG_NOW.name]), queued: [...new Set((st.queued || []).concat([SONG_NOW.name]))] };
+    save(); SONG_POS = 0;
   }
-  if (st.start !== start || !SONGS.some(x => x.name === st.name)) {
+  if (st.start === "pending" && SERVER_START && st.page === SONG_PAGE) { st.start = SERVER_START; save(); }   // the server's start came in after the draw: no second draw for it
+  const restarted = SERVER_START && st.start && st.start !== "pending" && st.start !== SERVER_START;
+  if (st.page !== SONG_PAGE || restarted || !SONGS.some(x => x.name === st.name)) {
     let played = (st.played || []).filter(n => SONGS.some(x => x.name === n));
     const queued = st.queued || [], wish = SONG_NEXT.find(n => !queued.includes(n) && SONGS.some(x => x.name === n));
     let pool = SONGS.filter(x => !played.includes(x.name) && x.name !== st.name);
     if (!pool.length) { played = []; pool = SONGS.filter(x => x.name !== st.name); }
     const pick = wish ? SONGS.find(x => x.name === wish) : pool[Math.floor(Math.random() * pool.length)];
-    st = { start, name: pick.name, played: played.filter(n => n !== pick.name).concat([pick.name]), queued: wish ? queued.concat([wish]) : queued };
-    localStorage.setItem("designer.song", JSON.stringify(st)); SONG_POS = 0;
+    st = { page: SONG_PAGE, start: SERVER_START || "pending", now: st.now, name: pick.name,
+           played: played.filter(n => n !== pick.name).concat([pick.name]), queued: wish ? queued.concat([wish]) : queued };
+    save(); SONG_POS = 0;
   }
   return SONGS.find(x => x.name === st.name);
 }
