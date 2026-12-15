@@ -229,7 +229,7 @@ def md_temperature(mdir: str, fr: Dict[str, Any], engine: Dict[str, Any]) -> Tup
     if not oxdna and str(settings.get("units", "lj")).lower() != "lj":
         return None, "no temperature: velocities in non-reduced units are not converted"
     from infretis.classes.engines.lammps import read_lammpstrj_full
-    from infretis.classes.packedstore import idx_file_of
+    from infretis.classes.packedstore import idx_file_of, read_frame_text, zidx_file_of
 
     mass = float(settings.get("mass", 3.1575 if oxdna else 1.0))
     temps: List[Optional[float]] = []
@@ -239,12 +239,16 @@ def md_temperature(mdir: str, fr: Dict[str, Any], engine: Dict[str, Any]) -> Tup
         in_file[fname] = max(in_file.get(fname, 0), int(idx) + 1)
     for fname, idx in fr["frames"][::every]:
         path = os.path.join(mdir, fname)
+        packed = os.path.isfile(idx_file_of(path)) or os.path.isfile(zidx_file_of(path))
         if fname not in natoms:
-            with open(path, encoding="utf-8") as fh:
-                head = [fh.readline() for _ in range(4)]
+            if packed:   # a packed chunk (maybe compressed): the header of its first frame
+                head = read_frame_text(path, 0, 0).splitlines()[:4]
+            else:
+                with open(path, encoding="utf-8") as fh:
+                    head = [fh.readline() for _ in range(4)]
             natoms[fname] = int(head[3])
         try:
-            if os.path.isfile(idx_file_of(path)):   # a packed chunk: one seek through its .idx table
+            if packed:   # a packed chunk: one seek through its table
                 _, _, vel, _, _ = read_lammpstrj_full(path, int(idx), natoms[fname])
             else:   # a plain dump: never read it from the top for every frame (an 11 GB MD took hours)
                 vel = _velocities_near(path, int(idx), in_file[fname], natoms[fname])

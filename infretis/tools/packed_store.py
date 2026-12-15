@@ -8,6 +8,7 @@ Usage::
     infretis-store unpack LOAD_DIR PN [PN ...] [--out DIR] [--start A] [--stop B]
     infretis-store export-h5 LOAD_DIR OUT.h5 [--no-traj]
     infretis-store compact-text LOAD_DIR [--dry]
+    infretis-store compress LOAD_DIR [--level N] [--dry]
 
 ``pack`` converts a classic ``load`` directory (one directory per path)
 into a packed store in the same directory. Symbolic links between path
@@ -28,6 +29,12 @@ segment files the selected steps refer to are copied as they are.
 paths whose frames are gone (``order.txt`` stays whole; see
 :py:meth:`PackedStore.compact_text`); infretis does this by itself at a start
 when it pays off. Never run it on the load directory of a running simulation.
+
+``compress`` compresses every full (sealed) chunk frame by frame (zlib;
+the frames read back bit for bit, see :py:meth:`PackedStore.compress_chunk`);
+infretis does one chunk per stored path by itself (``[output]
+compress_chunks = false`` turns it off). Use it for the chunks a run left
+before that. Never run it on the load directory of a running simulation.
 
 ``export-h5`` writes the text blocks into a HDF5 archive with the layout
 ``inft store_txt`` produces (``{pn}/order.txt`` etc.), for the analysis
@@ -119,7 +126,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     sizes = {}
     for entry in os.scandir(store.load_dir):
         match = CHUNK_RE.match(entry.name)
-        if match and match.group(2) != ".idx":
+        if match and match.group(2) == store.ext:
             sizes[int(match.group(1))] = entry.stat().st_size
     for chunk in sorted(sizes):
         refs = store.chunk_refs.get(chunk, set())
@@ -255,6 +262,26 @@ def cmd_compact_text(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_compress(args: argparse.Namespace) -> int:
+    """Compress the sealed chunks of a store."""
+    store = PackedStore(args.load_dir, readonly=bool(args.dry))
+    for note in store.notes:
+        print(note)
+    chunks = [c for c in sorted(store.chunk_refs) if c < store.cur_chunk
+              and os.path.isfile(store.chunk_idx_file(c)) and os.path.isfile(store.chunk_file(c))]
+    total = sum(os.path.getsize(store.chunk_file(c)) for c in chunks)
+    print(f"{len(chunks)} sealed chunks to compress, {total / 2**30:.2f} GiB")
+    if args.dry:
+        return 0
+    saved = 0
+    for k, chunk in enumerate(chunks):
+        gain = store.compress_chunk(chunk, level=args.level)
+        saved += gain
+        print(f"chunk {chunk}: saved {gain / 2**20:.1f} MiB ({k + 1}/{len(chunks)}, {saved / 2**30:.2f} GiB so far)", flush=True)
+    print(f"saved {saved / 2**30:.2f} GiB")
+    return 0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     """Run the tool."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
@@ -286,6 +313,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     p.add_argument("load_dir")
     p.add_argument("--dry", action="store_true", help="only report what it would free")
     p.set_defaults(func=cmd_compact_text)
+    p = sub.add_parser("compress", help="compress the full chunks frame by frame (exact)")
+    p.add_argument("load_dir")
+    p.add_argument("--level", type=int, default=1, help="zlib level (default 1: about x2 at ~90 MB/s)")
+    p.add_argument("--dry", action="store_true", help="only report what it would compress")
+    p.set_defaults(func=cmd_compress)
     args = parser.parse_args(argv)
     return args.func(args)
 

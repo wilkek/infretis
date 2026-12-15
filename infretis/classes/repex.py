@@ -585,6 +585,29 @@ class REPEX_state:
             logger.warning("could not remove %s: %s", path_dir, err)
 
 
+    def compress_store(self, protect=None):
+        """Compress one sealed chunk of the packed store ([output] compress_chunks, on by default).
+
+        Chunks used by locked paths (out at a worker) wait. A failure (a full
+        disk) leaves the chunk as it was and does not stop the run.
+        Returns the bytes saved.
+        """
+        from infretis.classes.packedstore import COMPRESS_LEVEL  # pylint: disable=import-outside-toplevel
+
+        out = self.config.get("output", {})
+        if not out.get("compress_chunks", True):
+            return 0
+        if protect is None:
+            protect = self.locked_paths()
+        try:
+            return self.pstore.compress_sealed(
+                protect=protect, max_chunks=1,
+                level=int(out.get("compress_level", COMPRESS_LEVEL)),
+            )
+        except Exception as err:  # pylint: disable=broad-except
+            logger.warning("Packed store compression failed, nothing changed (%s)", err)
+            return 0
+
     def compact_store(self, protect=None):
         """Compact the packed store and update the paths held in memory.
 
@@ -1295,6 +1318,9 @@ class REPEX_state:
         # released paths can leave chunks mostly unused: copy what is live
         if self.storage == "packed" and self.pstore.compact_due:
             self.compact_store()
+        # full chunks shrink to about half: one per stored path, ~3 s per 256 MB
+        if self.storage == "packed":
+            self.compress_store()
 
         # record weights
         locked_trajs = self.locked_paths()

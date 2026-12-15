@@ -65,6 +65,19 @@ energy block. The new files are written next to the old ones, a journal
 (``compact_text.json``) names them, and they replace the old ones in one
 roll-forward step that the next writable open completes after a crash.
 
+Compressed chunks: a chunk that is full (sealed: only the current chunk is
+ever appended to) can be compressed frame by frame with zlib
+(:py:meth:`PackedStore.compress_chunk`; infretis does one per stored path,
+``[output] compress_chunks``). The file keeps its name; it starts with
+``ZMAGIC`` and holds one zlib stream per frame, and ``traj_000123.zdx``
+lists the offset and length of each stream in place of the ``.idx``. Every
+frame decompresses to its exact original bytes (checked before the swap), so
+a reader sees no difference: :py:func:`read_frame_text` looks at the first
+bytes of the file. The swap writes both files under temporary names, renames
+the ``.zdx`` first and the chunk second, then deletes the ``.idx``; the next
+writable open completes or undoes a swap that stopped in between. Text
+frames of oxDNA dumps shrink to about half.
+
 Trajectory formats whose frames cannot be byte-copied (binary formats such
 as ASE ``.traj`` or GROMACS ``.trr``) use the *opaque* mode: every segment
 file written by the engine is moved into the load directory as its own
@@ -80,6 +93,7 @@ import io
 import logging
 import os
 import re
+import zlib
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -125,6 +139,10 @@ INDEX_HEADER = (
     " the frames of pn were copied, its traj.txt block is now traj_beg..traj_end)\n"
 )
 TEXT_FORMATS = (".lammpstrj", ".xyz")
+ZMAGIC = b"# infretis packed chunk, zlib frames v1\n"   # first bytes of a compressed chunk
+ZIDX_EXT = ".zdx"                     # its table: offset and length of each compressed frame
+COMPRESS_MIN_GAIN = 0.05              # a chunk is only swapped when it shrinks by this share
+COMPRESS_LEVEL = 1                    # zlib level: x1.96 on oxDNA dumps at ~90 MB/s (level 6: x2.05, 37 MB/s)
 TEXT_JOURNAL = "compact_text.json"   # compact_text: the new files that replace the old ones
 RELEASED_FRAMES = "released-frames"  # the (missing) frame file of a released path's short traj.txt block
 COMPACT_TEXT_MIN = 1 << 28           # compact_text at a start: at least 256 MiB to gain ...
@@ -213,21 +231,52 @@ def idx_file_of(traj_file: str) -> str:
     return os.path.splitext(traj_file)[0] + ".idx"
 
 
+def zidx_file_of(traj_file: str) -> str:
+    """Return the name of the ``.zdx`` table of a compressed chunk."""
+    return os.path.splitext(traj_file)[0] + ZIDX_EXT
+
+
+def is_compressed(traj_file: str) -> bool:
+    """True when ``traj_file`` is a compressed chunk (it starts with ``ZMAGIC``)."""
+    try:
+        with open(traj_file, "rb") as fh:
+            return fh.read(len(ZMAGIC)) == ZMAGIC
+    except OSError:
+        return False
+
+
 def read_frame_text(traj_file: str, idx: int, frame_lines: int) -> str:
     """Return the text of frame ``idx`` of a text trajectory.
 
     A chunk of the packed store is read with one seek through its
-    ``.idx`` table; any other file is read by skipping lines.
+    ``.idx`` table (a compressed chunk through its ``.zdx`` table, the frame
+    decompressed); any other file is read by skipping lines. A chunk that is
+    compressed while it is read (the old file open, its ``.idx`` just gone)
+    is opened again.
     """
-    idx_file = idx_file_of(traj_file)
-    if os.path.isfile(idx_file):
-        table = chunk_offsets(idx_file)
-        if idx < len(table):
-            offset, length = table[idx]
-            with open(traj_file, "rb") as fh:
+    for attempt in range(3):
+        with open(traj_file, "rb") as fh:
+            if fh.read(len(ZMAGIC)) == ZMAGIC:
+                table = chunk_offsets(zidx_file_of(traj_file))
+                if idx >= len(table):
+                    raise IndexError(f"Frame {idx} not in {traj_file} ({len(table)})")
+                offset, length = table[idx]
                 fh.seek(int(offset))
-                return fh.read(int(length)).decode("utf-8")
-        raise IndexError(f"Frame {idx} not in {traj_file} ({len(table)})")
+                return zlib.decompress(fh.read(int(length))).decode("utf-8")
+            idx_file = idx_file_of(traj_file)
+            if os.path.isfile(idx_file):
+                try:
+                    table = chunk_offsets(idx_file)
+                except FileNotFoundError:
+                    continue   # compressed just now: open the new file
+                if idx < len(table):
+                    offset, length = table[idx]
+                    fh.seek(int(offset))
+                    return fh.read(int(length)).decode("utf-8")
+                raise IndexError(f"Frame {idx} not in {traj_file} ({len(table)})")
+            if os.path.isfile(zidx_file_of(traj_file)) and attempt < 2:
+                continue   # the swap is under way: the compressed file is about to appear
+        break
     lines: List[str] = []
     with open(traj_file, encoding="utf-8") as fh:
         for _ in range(idx * frame_lines):
@@ -375,6 +424,8 @@ class PackedStore:
         self._index_size = -1
         # set by a release: compact() has something to look at
         self.compact_due = True
+        # sealed chunks with nothing to compress: done already, or no gain (looked at once per store object)
+        self._no_gain: Set[int] = set()
         self._open()
         for note in self.notes:
             logger.warning("Packed store recovery: %s", note)
@@ -473,6 +524,12 @@ class PackedStore:
             _fsync_dir(self.load_dir)
         last_good = self._read_index()
         if not self.readonly:
+            self._finish_compression()
+            if (self.ext is not None and not self.opaque
+                    and is_compressed(self.chunk_file(self.cur_chunk))):
+                # a sealed chunk is never appended to again (a larger chunk_size than when it rolled)
+                self.notes.append(f"Chunk {self.cur_chunk} is compressed: new frames go to chunk {self.cur_chunk + 1}")
+                self.cur_chunk, self.cur_end, self.cur_nframes = self.cur_chunk + 1, 0, 0
             self._recover(last_good)
         self._index_size = os.path.getsize(self.index_file)
         self._index_ino = os.stat(self.index_file).st_ino
@@ -576,15 +633,8 @@ class PackedStore:
         ):
             if not os.path.isfile(name) or os.path.getsize(name) < span[1]:
                 return False
-        if rec.chunk_end > 0:
-            chunk = self.chunk_file(rec.chunk)
-            idx = self.chunk_idx_file(rec.chunk)
-            if not os.path.isfile(chunk) or not os.path.isfile(idx):
-                return False
-            if os.path.getsize(chunk) < rec.chunk_end:
-                return False
-            if len(_read_idx_lines(idx)) < rec.chunk_nframes:
-                return False
+        if rec.chunk_end > 0 and not self._chunk_complete(rec.chunk, rec.chunk_end, rec.chunk_nframes):
+            return False
         if rec.pn not in self.released:
             for chunk in rec.uses:
                 if not os.path.isfile(self.chunk_file(chunk)):
@@ -596,16 +646,25 @@ class PackedStore:
         pn, span, (chunk, chunk_end, nframes), _ = _parse_move(text)
         if not os.path.isfile(self.traj_file) or os.path.getsize(self.traj_file) < span[1]:
             return False
-        if chunk_end > 0:
-            cfile, idx = self.chunk_file(chunk), self.chunk_idx_file(chunk)
-            if not os.path.isfile(cfile) or not os.path.isfile(idx):
-                return False
-            if os.path.getsize(cfile) < chunk_end or len(_read_idx_lines(idx)) < nframes:
-                return False
+        if chunk_end > 0 and not self._chunk_complete(chunk, chunk_end, nframes):
+            return False
         rec = self.records.get(pn)
         if rec is not None and self._holders(pn):
             return all(os.path.isfile(self.chunk_file(c)) for c in rec.uses)
         return True
+
+    def _chunk_complete(self, chunk: int, chunk_end: int, nframes: int) -> bool:
+        """Check that a chunk holds ``nframes`` frames (``chunk_end`` bytes when it is not compressed)."""
+        cfile = self.chunk_file(chunk)
+        if not os.path.isfile(cfile):
+            return False
+        if is_compressed(cfile):
+            zdx = zidx_file_of(cfile)
+            return os.path.isfile(zdx) and len(_read_idx_lines(zdx)) >= nframes
+        idx = self.chunk_idx_file(chunk)
+        if not os.path.isfile(idx):
+            return False
+        return os.path.getsize(cfile) >= chunk_end and len(_read_idx_lines(idx)) >= nframes
 
     def _read_index(self) -> int:
         """Parse the commit log. Return the byte end of the last good line.
@@ -1154,7 +1213,7 @@ class PackedStore:
             if not os.path.isfile(cfile):
                 continue
             size = os.path.getsize(cfile)
-            table = chunk_offsets(self.chunk_idx_file(chunk))
+            table, _ = self._chunk_table(chunk)
             if any(i >= len(table) for i in idxs):
                 logger.warning("Packed store: chunk %i lacks frames, not compacted", chunk)
                 continue
@@ -1189,7 +1248,7 @@ class PackedStore:
                     )
                 for chunk, _, _ in chosen:
                     src = self.chunk_file(chunk)
-                    table = chunk_offsets(self.chunk_idx_file(chunk))
+                    table, packed = self._chunk_table(chunk)
                     moved: Dict[int, Tuple[str, int]] = {}
                     with open(src, "rb") as fh:
                         for i in sorted(used[chunk]):
@@ -1198,6 +1257,9 @@ class PackedStore:
                             data = fh.read(length)
                             if len(data) != length:
                                 raise IOError(f"Frame {i} of {src} is incomplete")
+                            if packed:
+                                data = zlib.decompress(data)
+                                length = len(data)
                             out.write(data)
                             out_idx.write(f"{self.cur_end} {length}\n")
                             moved[i] = (dst, self.cur_nframes)
@@ -1262,6 +1324,146 @@ class PackedStore:
             self.cur_end = 0
             self.cur_nframes = 0
         return remap
+
+    # ------------------------------------------------------------------
+    # compressed chunks
+    # ------------------------------------------------------------------
+    def _chunk_table(self, chunk: int) -> Tuple[np.ndarray, bool]:
+        """(offset, length) table of a chunk's frames and whether they are compressed."""
+        cfile = self.chunk_file(chunk)
+        if is_compressed(cfile):
+            return chunk_offsets(zidx_file_of(cfile)), True
+        return chunk_offsets(self.chunk_idx_file(chunk)), False
+
+    def _finish_compression(self) -> None:
+        """Complete or undo a compression that stopped during its swap; remove its temporary files."""
+        if self.ext is None or self.opaque:
+            return
+        changed = False
+        for entry in list(os.scandir(self.load_dir)):
+            name = entry.name
+            if name.endswith((".ztmp", ZIDX_EXT + ".tmp")) and name.startswith("traj_"):
+                os.remove(entry.path)
+                changed = True
+                continue
+            match = CHUNK_RE.match(name)
+            if match is None or match.group(2) != ZIDX_EXT:
+                continue
+            cfile = self.chunk_file(int(match.group(1)))
+            idx = self.chunk_idx_file(int(match.group(1)))
+            if not os.path.isfile(cfile):
+                continue
+            if is_compressed(cfile):
+                if os.path.isfile(idx):   # stopped after the chunk was swapped: the old table goes
+                    os.remove(idx)
+                    _IDX_CACHE.pop(idx, None)
+                    changed = True
+                    self.notes.append(f"Completed the compression of {os.path.basename(cfile)}")
+            else:   # stopped before the chunk was swapped: it stays as it is
+                os.remove(entry.path)
+                changed = True
+                self.notes.append(f"Undid the compression of {os.path.basename(cfile)} (it was not swapped yet)")
+        if changed:
+            _fsync_dir(self.load_dir)
+
+    def compressible(self, protect: Iterable[int] = ()) -> List[int]:
+        """Sealed chunks (before the current one) that are not compressed yet, oldest first.
+
+        Chunks a path of ``protect`` uses (out at a worker) wait, as in compaction.
+        """
+        if self.readonly or self.opaque or self.ext is None:
+            return []
+        busy: Set[int] = set()
+        for p in protect:
+            rec = self.records.get(self.aliases.get(int(p), int(p)))
+            if rec is not None:
+                busy.update(rec.uses)
+        out = []
+        for chunk, refs in sorted(self.chunk_refs.items()):
+            if chunk >= self.cur_chunk or not refs or chunk in busy or chunk in self._no_gain:
+                continue
+            if os.path.isfile(self.chunk_idx_file(chunk)) and os.path.isfile(self.chunk_file(chunk)):
+                out.append(chunk)
+            else:   # compressed already (or gone): not looked at again
+                self._no_gain.add(chunk)
+        return out
+
+    def compress_chunk(self, chunk: int, level: int = COMPRESS_LEVEL) -> int:
+        """Compress a sealed chunk frame by frame; return the bytes it saved (0: left as it was).
+
+        Every compressed frame is decompressed and compared with the original
+        before the swap. A failure (full disk, short read) leaves the chunk as
+        it was and removes the temporary files.
+        """
+        if self.readonly:
+            raise PermissionError("Store opened read-only")
+        if self.opaque or self.ext is None or chunk >= self.cur_chunk:
+            raise ValueError(f"Chunk {chunk} is not a sealed text chunk")
+        cfile, idx = self.chunk_file(chunk), self.chunk_idx_file(chunk)
+        if is_compressed(cfile) or not os.path.isfile(idx):
+            return 0
+        zdx = zidx_file_of(cfile)
+        ctmp, ztmp = cfile + ".ztmp", zdx + ".tmp"
+        table = _read_idx_lines(idx)
+        size = os.path.getsize(cfile)
+        if len(table) and int(table[-1][0] + table[-1][1]) > size:
+            logger.warning("Packed store: chunk %i is shorter than its table, not compressed", chunk)
+            self._no_gain.add(chunk)
+            return 0
+        try:
+            pos = len(ZMAGIC)
+            with open(cfile, "rb") as src, open(ctmp, "wb") as out, open(ztmp, "w", encoding="utf-8") as out_idx:
+                out.write(ZMAGIC)
+                for off, length in table:
+                    src.seek(int(off))
+                    data = src.read(int(length))
+                    comp = zlib.compress(data, level)
+                    if len(data) != int(length) or zlib.decompress(comp) != data:
+                        raise IOError(f"frame at {off} of {cfile} did not survive compression")
+                    out.write(comp)
+                    out_idx.write(f"{pos} {len(comp)}\n")
+                    pos += len(comp)
+                out.flush()
+                os.fsync(out.fileno())
+                out_idx.flush()
+                os.fsync(out_idx.fileno())
+            if pos > (1 - COMPRESS_MIN_GAIN) * size:
+                os.remove(ctmp)
+                os.remove(ztmp)
+                self._no_gain.add(chunk)
+                return 0
+            os.replace(ztmp, zdx)
+            _fsync_dir(self.load_dir)
+            os.replace(ctmp, cfile)
+            os.remove(idx)
+            _fsync_dir(self.load_dir)
+        except BaseException:
+            for tmp in (ctmp, ztmp):
+                if os.path.isfile(tmp):
+                    os.remove(tmp)
+            if os.path.isfile(zdx) and not is_compressed(cfile):
+                os.remove(zdx)
+            raise
+        _IDX_CACHE.pop(idx, None)
+        _IDX_CACHE.pop(zdx, None)
+        return size - pos
+
+    def compress_sealed(
+        self, protect: Iterable[int] = (), max_chunks: int = 1, level: int = COMPRESS_LEVEL
+    ) -> int:
+        """Compress up to ``max_chunks`` sealed chunks; return the bytes saved."""
+        saved = 0
+        for chunk in self.compressible(protect)[: max(0, int(max_chunks))]:
+            t_0 = time.time()
+            size = os.path.getsize(self.chunk_file(chunk))
+            gain = self.compress_chunk(chunk, level=level)
+            saved += gain
+            if gain:
+                logger.info(
+                    "Packed store: compressed chunk %i, %.1f MB -> %.1f MB (%.1f s).",
+                    chunk, size / 1e6, (size - gain) / 1e6, time.time() - t_0,
+                )
+        return saved
 
     def _moved_block(
         self, pn: int, remap: Dict[str, Dict[int, Tuple[str, int]]]
@@ -1460,7 +1662,7 @@ class PackedStore:
             raise NotImplementedError(
                 f"Frames of {self.ext} files cannot be read as text"
             )
-        if os.path.isfile(idx_file_of(filename)):
+        if os.path.isfile(idx_file_of(filename)) or os.path.isfile(zidx_file_of(filename)):
             return read_frame_text(filename, idx, 0)
         return read_frame_text(filename, idx, frame_lines_of(filename))
 
