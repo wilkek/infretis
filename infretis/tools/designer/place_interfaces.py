@@ -289,8 +289,10 @@ def md_signature(rundir: str) -> str:
         h.update(key.encode())
         if os.path.isdir(mdir):
             for f in sorted(os.listdir(mdir)):
-                # md_skip.json is applied when the cache is read (summarize): dragging the skip line needs no new evaluation
-                if f.lower().endswith(exts) and not f.startswith("probe") and f != "md_skip.json":
+                # md_skip.json is applied when the cache is read (summarize): dragging the skip line needs no new evaluation;
+                # the caches the evaluation writes itself (md_lambdas.*, .md_frames_summary.json) are no change of the MD
+                if (f.lower().endswith(exts) and not f.startswith(("probe", ".", "md_lambdas"))
+                        and f != "md_skip.json"):
                     st = os.stat(os.path.join(mdir, f))
                     h.update(f"{f}:{st.st_size}:{st.st_mtime}".encode())
     return h.hexdigest()
