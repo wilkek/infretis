@@ -136,10 +136,17 @@ while True:
                 # NOTE: Writing atoms removes all results from
                 # the calculator (and therefore atoms)!
                 atoms.wrap()
+                if hasattr(dyn, "export_state"):
+                    # exact-mtk: the extended MTK state travels with the frame
+                    dyn.export_state(atoms)
                 traj.write(atoms, forces=forces, energy=energy, stress=stress)
                 system.pos = atoms.positions
                 system.vel = atoms.get_velocities()
-                system.box = atoms.cell.diagonal()
+                if hasattr(dyn, "export_state"):
+                    # full cell: it tilts under exact-mtk
+                    system.box = atoms.cell.array.copy()
+                else:
+                    system.box = atoms.cell.diagonal()
                 order = order_function.calculate(system)
                 msg_file.write(
                     f'{step_nr} {" ".join([str(j) for j in order])}'

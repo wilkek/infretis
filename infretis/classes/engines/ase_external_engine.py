@@ -18,6 +18,11 @@ from ase.md.velocitydistribution import (
 from ase.md.verlet import VelocityVerlet
 from ase.md.nose_hoover_chain import MTKNPT
 from infretis.classes.engines.enginebase import EngineBase
+from infretis.classes.engines.exact_mtk import (
+    ExactMTKNPT,
+    negate_state,
+    redraw_state,
+)
 from infretis.classes.formatter import FileIO
 from infretis.classes.path import Path as InfPath
 from infretis.classes.system import System
@@ -72,12 +77,20 @@ class ASEExternalEngine(EngineBase):
         python: str = "python",
         exe_path: Union[str, Path] = Path(".").resolve(),
         sleep: float = 0.1,
+        tdamp: float = -1.0,
+        pdamp: float = -1.0,
     ):
         """
         Initialize the ase engine.
 
         langevin_fixcm: removes center of mass motion. Should not be used for
             low dimensional systems like double well.
+        integrator: "exact-mtk" is the full-cell MTK NPT integrator with
+            the barostat fixes of exact_mtk.py (6 cell degrees of freedom,
+            extended state carried along the paths). "full-mtk" is ASE's
+            MTKNPT as it is, kept for runs that were started with it.
+        tdamp, pdamp: thermostat and barostat damping times in fs for the
+            two MTK integrators (default 100 and 1000 timesteps).
 
         """
         super().__init__("ASE external engine", timestep, subcycles)
@@ -101,6 +114,7 @@ class ASEExternalEngine(EngineBase):
         integrator_map = {
             "langevin": Langevin,
             "full-mtk": MTKNPT,     #allows angles and box to fluctuate 
+            "exact-mtk": ExactMTKNPT,  # full-mtk with the barostat fixes
             "velocityverlet": VelocityVerlet,
             "external": ExternalIntegrator,
         }
@@ -120,7 +134,14 @@ class ASEExternalEngine(EngineBase):
                 "friction": langevin_friction / units.fs,
                 "fixcm": langevin_fixcm,
             }
-        elif integrator == "full-mtk":
+        elif integrator in ("full-mtk", "exact-mtk"):
+            if integrator == "full-mtk":
+                logger.warning(
+                    "integrator 'full-mtk' is ASE's MTKNPT as it is: it "
+                    "thermostats the cell momentum as 9 degrees of freedom "
+                    "(it has 6) and every MD segment restarts the barostat "
+                    "and thermostat at rest. Use 'exact-mtk' for new runs."
+                )
             self.integrator_settings = {
                 "timestep": self.timestep * units.fs,
                 "temperature_K": self.temperature,
@@ -133,6 +154,10 @@ class ASEExternalEngine(EngineBase):
                 "pchain": 5,
                 # "fixcm": True,  # TODO: make this a parameter
             }
+            if tdamp > 0:
+                self.integrator_settings["tdamp"] = tdamp * units.fs
+            if pdamp > 0:
+                self.integrator_settings["pdamp"] = pdamp * units.fs
         elif integrator == "velocityverlet":
             self.integrator_settings = {
                 "timestep": self.timestep * units.fs,
@@ -160,9 +185,19 @@ class ASEExternalEngine(EngineBase):
         return (
             atoms.positions,
             atoms.get_velocities(),
-            atoms.cell.diagonal(),
+            self._box(atoms),
             None,
         )
+
+    def _box(self, atoms) -> np.ndarray:
+        """Box for the order parameter.
+
+        The full 3x3 cell with exact-mtk (the cell tilts), else the three
+        cell lengths as before.
+        """
+        if self.integrator_name == "exact-mtk":
+            return np.array(atoms.cell.array)
+        return atoms.cell.diagonal()
 
     def set_mdrun(self, md_items: Dict) -> None:
         """Set worker stuff if needed."""
@@ -185,12 +220,12 @@ class ASEExternalEngine(EngineBase):
         atoms = read(initial_conf)
         if isinstance(atoms, list):
             atoms = atoms[0]
-        # TODO: Fix box stuff, now it only takes lengths and not angles
+        # box: cell lengths only, the full cell with exact-mtk
         order = self.calculate_order(
             system,
             xyz=atoms.positions,
             vel=atoms.get_velocities(),
-            box=atoms.cell.diagonal(),
+            box=self._box(atoms),
         )
 
         msg_file.write(
@@ -250,6 +285,15 @@ class ASEExternalEngine(EngineBase):
             # TODO: should we preserve temperature or not?
             # The other engines do not bother to preserve the temperature
             Stationary(atoms, preserve_temperature=False)
+            if self.integrator_name == "exact-mtk":
+                logger.warning(
+                    "exact-mtk assumes 3N particle degrees of freedom: "
+                    "set zero_momentum = false in [simulation.tis_set]."
+                )
+        if self.integrator_name == "exact-mtk":
+            # the barostat and thermostat momenta are drawn with the
+            # particle velocities at a shooting point
+            redraw_state(atoms, self.integrator_settings)
 
         conf_out = os.path.join(self.exe_dir, "genvel.traj")
         atoms.write(conf_out)
@@ -273,4 +317,6 @@ class ASEExternalEngine(EngineBase):
             atoms = atoms[0]
         vel = atoms.get_velocities()
         atoms.set_velocities(-vel)
+        # the extended MTK momenta of exact-mtk reverse with the velocities
+        negate_state(atoms.info)
         write(outfile, atoms)
