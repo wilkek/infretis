@@ -162,3 +162,27 @@ def test_cli_compress(tmp_path, capsys):
     store = PackedStore(tmp_path / "load", readonly=True)
     for pn, frames in want.items():
         assert texts(store, pn) == frames
+
+
+def test_text_compaction_during_a_run_is_triggered_by_released_text(tmp_path):
+    store = PackedStore(tmp_path / "load", chunk_size=10**9)
+    for pdir in PATH_DIRS:
+        path = load_path(str(pdir))
+        path.path_number = int(pdir.name)
+        store.store(path, cycle=0)
+    store.chunk_size = 1
+    path = load_path(str(PATH_DIRS[0]))
+    path.path_number = 40
+    store.store(path, cycle=1)          # rolls: chunk 0 is sealed
+    assert store.text_released == 0 and not store.text_compaction_due(min_bytes=1, fraction=0.0)
+    keep = int(PATH_DIRS[0].name)
+    want = texts(store, keep)
+    for pdir in PATH_DIRS[1:]:
+        store.release("load", int(pdir.name))
+    store.release("load", 40)
+    assert store.text_released > 0
+    assert store.text_compaction_due(min_bytes=1, fraction=0.0)
+    assert not store.text_compaction_due()            # far below 1 GiB
+    store.compact_text(force=True)
+    assert store.text_released == 0
+    assert texts(store, keep) == want

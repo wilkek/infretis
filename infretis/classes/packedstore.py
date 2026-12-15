@@ -147,6 +147,7 @@ TEXT_JOURNAL = "compact_text.json"   # compact_text: the new files that replace 
 RELEASED_FRAMES = "released-frames"  # the (missing) frame file of a released path's short traj.txt block
 COMPACT_TEXT_MIN = 1 << 28           # compact_text at a start: at least 256 MiB to gain ...
 COMPACT_TEXT_FRACTION = 0.3          # ... and at least this share of energy.txt + traj.txt
+COMPACT_TEXT_RUN_MIN = 1 << 30       # during a run: once the released text reaches 1 GiB (and the share above)
 
 
 def frame_lines_of(filename: str) -> int:
@@ -424,6 +425,8 @@ class PackedStore:
         self._index_size = -1
         # set by a release: compact() has something to look at
         self.compact_due = True
+        # energy/traj text of paths released since the last compact_text (an estimate: a pinned chunk keeps it)
+        self.text_released = 0
         # sealed chunks with nothing to compress: done already, or no gain (looked at once per store object)
         self._no_gain: Set[int] = set()
         self._open()
@@ -1161,6 +1164,9 @@ class PackedStore:
             return
         self._index_append(f"R {pn}\n")
         self._mark_released(pn)
+        rec = self.records.get(self.aliases.get(pn, pn))
+        if rec is not None and not self._holders(rec.pn):
+            self.text_released += (rec.energy[1] - rec.energy[0]) + (rec.traj[1] - rec.traj[0])
         self._gc()
         self.compact_due = True
 
@@ -1517,6 +1523,14 @@ class PackedStore:
                 kept += 120 + rec.length // 50   # the short traj.txt block
         return max(0, total - kept), total
 
+    def text_compaction_due(self, min_bytes: int = COMPACT_TEXT_RUN_MIN,
+                            fraction: float = COMPACT_TEXT_FRACTION) -> bool:
+        """Cheap check during a run: has enough energy/traj text been released for compact_text?"""
+        if self.readonly or self.text_released < min_bytes:
+            return False
+        total = sum(os.path.getsize(f) for f in (self.energy_file, self.traj_file) if os.path.isfile(f))
+        return self.text_released >= fraction * max(total, 1)
+
     def compact_text(
         self,
         force: bool = False,
@@ -1531,6 +1545,7 @@ class PackedStore:
         if self.readonly:
             raise PermissionError("Store opened read-only")
         waste, total = self.text_waste()
+        self.text_released = 0   # counted again from here
         if not force and (waste < min_bytes or waste < fraction * max(total, 1)):
             return []
         t_0 = time.time()

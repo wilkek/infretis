@@ -608,6 +608,26 @@ class REPEX_state:
             logger.warning("Packed store compression failed, nothing changed (%s)", err)
             return 0
 
+    def compact_text_store(self):
+        """Rewrite energy.txt / traj.txt without the text of released paths once enough of it piled up
+        ([output] compact_text, on by default; it is done at every start as well). A failure (a full
+        disk) leaves the files as they were and does not stop the run."""
+        if not self.config.get("output", {}).get("compact_text", True) or not self.pstore.text_compaction_due():
+            return
+        from infretis.classes.packedstore import ENERGY_FILE, INDEX_FILE, TEXT_JOURNAL, TRAJ_FILE  # pylint: disable=import-outside-toplevel
+
+        try:
+            for note in self.pstore.compact_text():
+                logger.info("Packed store: %s", note)
+        except Exception as err:  # pylint: disable=broad-except
+            load = self.pstore.load_dir
+            if not os.path.isfile(os.path.join(load, TEXT_JOURNAL)):   # not swapped yet: the new files go
+                for name in (ENERGY_FILE, TRAJ_FILE, INDEX_FILE):
+                    tmp = os.path.join(load, name + ".new")
+                    if os.path.isfile(tmp):
+                        os.remove(tmp)
+            logger.warning("Packed store text compaction failed (%s)", err)
+
     def compact_store(self, protect=None):
         """Compact the packed store and update the paths held in memory.
 
@@ -1321,6 +1341,7 @@ class REPEX_state:
         # full chunks shrink to about half: one per stored path, ~3 s per 256 MB
         if self.storage == "packed":
             self.compress_store()
+            self.compact_text_store()
 
         # record weights
         locked_trajs = self.locked_paths()
