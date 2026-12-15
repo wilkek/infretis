@@ -851,10 +851,10 @@
     </div>
     <svg id="svg" xmlns="http://www.w3.org/2000/svg">
       <defs>
-        <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+        <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerUnits="userSpaceOnUse" markerWidth="17" markerHeight="17" orient="auto-start-reverse">
           <path d="M0,0 L10,5 L0,10 z" fill="#334155"></path>
         </marker>
-        <marker id="arrow-sel" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+        <marker id="arrow-sel" viewBox="0 0 10 10" refX="10" refY="5" markerUnits="userSpaceOnUse" markerWidth="17" markerHeight="17" orient="auto-start-reverse">
           <path d="M0,0 L10,5 L0,10 z" style="fill:var(--accent)"></path>
         </marker>
       </defs>
@@ -1526,6 +1526,7 @@ function arrowPath(a, b, bend, insetA = true, insetB = true) {
   return { d: `M${x1},${y1} Q${mx},${my} ${x2},${y2}`, mx, my, x1, y1, x2, y2, ux, uy, bend };
 }
 // every arrow head in the colour of its arrow (run state, selection): one marker per colour, made on first use
+// (the heads have one size in pixels, markerUnits userSpaceOnUse: a thick arrow (converged, selected) keeps the same head)
 function colorArrowHeads(root) {
   const defs = $("#svg defs"), base = document.getElementById("arrow");
   // read every colour first, then write: a write between two reads makes the browser restyle the whole page
